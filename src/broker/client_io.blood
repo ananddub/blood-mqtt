@@ -86,6 +86,97 @@ fn greet(
     }
 }
 
+/// What handling the bytes in an inbox led to.
+enum Step {
+    /// There may be more whole packets.
+    More,
+    /// The rest has not arrived.
+    Waiting,
+    /// The connection is closing or gone.
+    Closed,
+}
+
+/// Reads once from a connection into its inbox. False when there is nothing new
+/// to act on; a connection that ended is left and written to.
+fn read_bytes(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    l.scratch.clear()
+    let sockets = Vec.view_linear(l.sockets)
+    let count: Option<u64> = try {
+        Option.Some(std.sys.Net.recv_upto(sockets[i], mut l.scratch, READ_BYTES)?)
+    } catch {
+        std.sys.IoError { path, kind } => if kind == std.sys.IoKind.WouldBlock { Option.None } else { Option.Some(0u64) },
+    }
+    let .Some(got) = count else { return false }
+    if got == 0u64 {
+        leave(mut l, broker, i, false)
+        write_client(mut l, broker, i)
+        return false
+    }
+    l.clients[i].inbox.push(l.scratch.view_of())
+    true
+}
+
+/// Takes the CONNECT that must come first; it says which version the rest of
+/// the connection speaks.
+fn handle_connect(mut l: Loop, broker: std.sync.Mutex<Broker>, options: ServerOptions, i: u64) -> Step
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let first: Vec<blood_mqtt.transport.Received> = Vec.new()
+    let bad = try {
+        if blood_mqtt.transport.buffered_as(mut l.clients[i].inbox, options.max_packet, blood_mqtt.codec.Version.V311)?
+            is .Some(received)
+        {
+            first.push(move received)
+        }
+        false
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => true,
+    }
+    if !bad && first.is_empty() { return Step.Waiting }
+    l.clients[i].last_packet_ns = std.perf.now_ns()
+    if bad || !greet(mut l, broker, i, first[0u64]) {
+        // A refusal is in the channel.
+        begin_close(mut l, i)
+        write_client(mut l, broker, i)
+        return Step.Closed
+    }
+    Step.More
+}
+
+/// Hands the broker one batch of the packets that follow CONNECT.
+fn handle_packets(
+    mut l: Loop,
+    broker: std.sync.Mutex<Broker>,
+    options: ServerOptions,
+    i: u64,
+    mut batch: Vec<blood_mqtt.transport.Received>,
+) -> Step needs { std.sys.Net, std.sys.Poll } {
+    batch.clear()
+    let conn = l.clients[i].conn
+    let version = l.clients[i].version
+    let answers = std.num.max(options.queue / 4u64, 1u64)
+    let bad = gather(mut l.clients[i].inbox, options.max_packet, version, answers, mut batch)
+    if batch.is_empty() && bad.is_none() { return Step.Waiting }
+    let next = Next.Continue
+    if !batch.is_empty() {
+        l.clients[i].last_packet_ns = std.perf.now_ns()
+        next = broker.with { mut b => handle_batch(mut b, conn, batch.view_of()) }
+    }
+    match next {
+        Next.Continue => {
+            if bad is .Some(reason) {
+                let _told = broker.with { mut b => b.reject(conn, reason) }
+                leave(mut l, broker, i, false)
+            }
+        }
+        Next.Goodbye => leave(mut l, broker, i, true),
+        Next.Violation => leave(mut l, broker, i, false),
+    }
+    // Between batches, so that queues do not fill while there is more to read.
+    deliver_ready(mut l, broker)
+    Step.More
+}
+
 /// Reads once from a connection and acts on every packet that is now whole.
 fn read_client(
     mut l: Loop,
@@ -95,71 +186,23 @@ fn read_client(
 ) needs { std.sys.Net, std.sys.Poll } {
     let .Some(i) = l.at.lookup(id) else { return }
     if l.clients[i].closing_ns != 0u64 { return }
-    l.scratch.clear()
-    let sockets = Vec.view_linear(l.sockets)
-    let count: Option<u64> = try {
-        Option.Some(std.sys.Net.recv_upto(sockets[i], mut l.scratch, READ_BYTES)?)
-    } catch {
-        std.sys.IoError { path, kind } => if kind == std.sys.IoKind.WouldBlock { Option.None } else { Option.Some(0u64) },
-    }
-    let .Some(got) = count else { return }
-    if got == 0u64 {
-        leave(mut l, broker, i, false)
-        write_client(mut l, broker, i)
-        return
-    }
-    l.clients[i].inbox.push(l.scratch.view_of())
+    if !read_bytes(mut l, broker, i) { return }
 
     let batch: Vec<blood_mqtt.transport.Received> = Vec.new()
     loop {
         // Delivering may have closed connections, so find this one again.
         let .Some(at) = l.at.lookup(id) else { return }
         if l.clients[at].closing_ns != 0u64 { return }
-        batch.clear()
-        if l.clients[at].conn == 0u64 {
-            // CONNECT says which version the rest of the connection speaks.
-            let bad = try {
-                if blood_mqtt.transport.buffered_as(mut l.clients[at].inbox, options.max_packet, blood_mqtt.codec.Version.V311)?
-                    is .Some(first)
-                {
-                    batch.push(move first)
-                }
-                false
-            } catch {
-                blood_mqtt.codec.CodecError { fault } => true,
-            }
-            if !bad && batch.is_empty() { break }
-            l.clients[at].last_packet_ns = std.perf.now_ns()
-            if bad || !greet(mut l, broker, at, batch[0u64]) {
-                // A refusal is in the channel.
-                begin_close(mut l, at)
-                write_client(mut l, broker, at)
-                return
-            }
-            continue
+        let step = if l.clients[at].conn == 0u64 {
+            handle_connect(mut l, broker, options, at)
+        } else {
+            handle_packets(mut l, broker, options, at, mut batch)
         }
-        let conn = l.clients[at].conn
-        let version = l.clients[at].version
-        let answers = std.num.max(options.queue / 4u64, 1u64)
-        let bad = gather(mut l.clients[at].inbox, options.max_packet, version, answers, mut batch)
-        if batch.is_empty() && bad.is_none() { break }
-        let next = Next.Continue
-        if !batch.is_empty() {
-            l.clients[at].last_packet_ns = std.perf.now_ns()
-            next = broker.with { mut b => handle_batch(mut b, conn, batch.view_of()) }
+        match step {
+            Step.More => {}
+            Step.Waiting => break,
+            Step.Closed => return,
         }
-        match next {
-            Next.Continue => {
-                if bad is .Some(reason) {
-                    let _told = broker.with { mut b => b.reject(conn, reason) }
-                    leave(mut l, broker, at, false)
-                }
-            }
-            Next.Goodbye => leave(mut l, broker, at, true),
-            Next.Violation => leave(mut l, broker, at, false),
-        }
-        // Between batches, so that queues do not fill while there is more to read.
-        deliver_ready(mut l, broker)
     }
     if l.at.lookup(id) is .Some(at) {
         l.clients[at].inbox.trim()

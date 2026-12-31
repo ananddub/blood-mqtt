@@ -67,39 +67,17 @@ pub fn Broker.connect_as(
         refuse(move sink, version, code)
         return .None
     }
-    // Taking over ends the old connection first, which publishes its will.
-    if session_named(b, connect.client_id) is .Some(i) {
-        let old = b.sessions[i].conn
-        if old != 0u64 {
-            let _told = b.reject(old, blood_mqtt.codec.REASON_SESSION_TAKEN_OVER)
-            b.drop_connection(old)
-        }
-    }
-
-    let resumed: Option<u64> = .None
-    if session_named(b, connect.client_id) is .Some(i) {
-        if connect.clean_session { end_session(mut b, i) } else { resumed = .Some(b.sessions[i].key) }
-    }
+    let resumed = take_over(mut b, connect)
 
     let conn = next_number(mut b)
     b.link_at.insert(conn, Vec.len_linear(b.links))
     Vec.push_linear(mut b.links, Link { conn, version, sink })
     let present = resumed.is_some()
 
+    let terms = terms_of(connect, version)
     let client_id = connect.client_id.clone()
     let properties: Vec<blood_mqtt.codec.Property> = Vec.new()
-    let receive_max = 65535u64
-    let max_packet = 268_435_460u64
-    let expiry_s: u32 = if connect.clean_session { 0u32 } else { FOREVER }
     if version.is_v5() {
-        expiry_s = session_expiry(connect.properties) ?? 0u32
-        for i in 0u64..connect.properties.len() {
-            match connect.properties[i] {
-                blood_mqtt.codec.Property.ReceiveMaximum { value } => { receive_max = value.to_u64() }
-                blood_mqtt.codec.Property.MaximumPacketSize { value } => { max_packet = value.to_u64() }
-                _ => {}
-            }
-        }
         properties.push(blood_mqtt.codec.Property.MaximumQos { value: 1u8 })
         properties.push(blood_mqtt.codec.Property.SubscriptionIdAvailable { value: 0u8 })
         properties.push(blood_mqtt.codec.Property.SharedAvailable { value: 0u8 })
@@ -116,37 +94,90 @@ pub fn Broker.connect_as(
     )
 
     let key: u64 = resumed ?? next_number(mut b)
-    if !present {
-        b.session_at.insert(key, b.sessions.len())
-        b.sessions.push(Session {
-            key,
-            client_id,
-            owner: connect.username.clone(),
-            expiry_s,
-            gone_at_ns: 0u64,
-            pending_will: .None,
-            will_due_ns: 0u64,
-            version,
-            receive_max,
-            max_packet,
-            conn: 0u64,
-            will: .None,
-            last_packet_id: 0u16,
-            inflight: Vec.new(),
-            queued: Vec.new(),
-        })
-    }
+    if !present { open_session(mut b, key, move client_id, connect.username.clone(), version) }
     let .Some(i) = session_keyed(b, key) else { return .Some(conn) }
     b.sessions[i].conn = conn
     b.key_on.insert(conn, key)
     b.sessions[i].version = version
-    b.sessions[i].expiry_s = expiry_s
-    b.sessions[i].receive_max = receive_max
-    b.sessions[i].max_packet = max_packet
+    b.sessions[i].expiry_s = terms.expiry_s
+    b.sessions[i].receive_max = terms.receive_max
+    b.sessions[i].max_packet = terms.max_packet
     b.sessions[i].will = connect.will.clone()
     // Back in time: the delayed will is not sent.
     b.sessions[i].pending_will = .None
+    resume_delivery(mut b, i)
+    .Some(conn)
+}
 
+/// Ends the connection that holds `connect`'s client id, which publishes its
+/// will. Returns the key of the session to resume, after dropping it when a
+/// clean one was asked for.
+fn take_over(mut b: Broker, connect: blood_mqtt.codec.Connect) -> Option<u64> {
+    if session_named(b, connect.client_id) is .Some(i) {
+        let old = b.sessions[i].conn
+        if old != 0u64 {
+            let _told = b.reject(old, blood_mqtt.codec.REASON_SESSION_TAKEN_OVER)
+            b.drop_connection(old)
+        }
+    }
+    let .Some(i) = session_named(b, connect.client_id) else { return .None }
+    if connect.clean_session {
+        end_session(mut b, i)
+        return .None
+    }
+    .Some(b.sessions[i].key)
+}
+
+/// What a CONNECT asks of its session.
+struct Terms {
+    expiry_s: u32,
+    receive_max: u64,
+    max_packet: u64,
+}
+
+fn terms_of(connect: blood_mqtt.codec.Connect, version: blood_mqtt.codec.Version) -> Terms {
+    let terms = Terms {
+        expiry_s: if connect.clean_session { 0u32 } else { FOREVER },
+        receive_max: 65535u64,
+        max_packet: 268_435_460u64,
+    }
+    if version.is_v5() {
+        terms.expiry_s = session_expiry(connect.properties) ?? 0u32
+        for i in 0u64..connect.properties.len() {
+            match connect.properties[i] {
+                blood_mqtt.codec.Property.ReceiveMaximum { value } => { terms.receive_max = value.to_u64() }
+                blood_mqtt.codec.Property.MaximumPacketSize { value } => { terms.max_packet = value.to_u64() }
+                _ => {}
+            }
+        }
+    }
+    terms
+}
+
+/// Adds an empty session; `connect_as` then fills in what CONNECT asked for.
+fn open_session(mut b: Broker, key: u64, move client_id: str, move owner: Option<str>, version: blood_mqtt.codec.Version) {
+    b.session_at.insert(key, b.sessions.len())
+    b.sessions.push(Session {
+        key,
+        client_id,
+        owner,
+        expiry_s: 0u32,
+        gone_at_ns: 0u64,
+        pending_will: .None,
+        will_due_ns: 0u64,
+        version,
+        receive_max: 65535u64,
+        max_packet: 0u64,
+        conn: 0u64,
+        will: .None,
+        last_packet_id: 0u16,
+        inflight: Vec.new(),
+        queued: Vec.new(),
+    })
+}
+
+/// Sends a resumed session what it is still owed.
+fn resume_delivery(mut b: Broker, i: u64) {
     // What no longer fits in the client's window waits again, in order.
     while b.sessions[i].inflight.len() > window_of(b, i) {
         let .Some(last) = Vec.try_remove(mut b.sessions[i].inflight, b.sessions[i].inflight.len() - 1u64) else { break }
@@ -159,7 +190,6 @@ pub fn Broker.connect_as(
         resend(mut b, i, j, std.perf.now_ns())
     }
     pump(mut b, i)
-    .Some(conn)
 }
 
 /// Removes a session for good, which publishes a will still waiting out its delay.

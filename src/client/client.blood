@@ -183,19 +183,8 @@ pub fn run_with_notices(
     report
 }
 
-/// One connection. `stop` belongs to this connection and is cancelled when it
-/// ends; cancelling `user_stop` cancels it too. `resend` is published first.
-/// The channels stay open.
-fn run_session(
-    options: Options,
-    resend: [blood_mqtt.codec.Publish],
-    outbox: std.sync.Channel<Command>,
-    inbox: std.sync.Channel<blood_mqtt.codec.Packet>,
-    notices: std.sync.Channel<Notice>,
-    stop: std.tasks.CancelSource,
-    user_stop: std.tasks.CancelSource,
-) -> Report needs { blood_mqtt.transport.Transport, std.tasks.Tasks } {
-    let link = Link {
+fn new_link(options: Options) -> Link {
+    Link {
         version: options.version,
         tick: std.sync.Atomic.new(tick_ns(options.connect.keep_alive)),
         receive_max: std.sync.Atomic.new(65535u64),
@@ -208,46 +197,34 @@ fn run_session(
         goodbye: std.tasks.CancelSource.new(),
         written: std.tasks.CancelSource.new(),
     }
-    let max_packet = options.max_packet
+}
 
-    let unacked = scope {
-        let reader = fork { read_loop(max_packet, link, inbox, notices, stop) }
-        let writer = fork {
-            let left = write_loop(options, resend, link, outbox, stop)
-            std.tasks.CancelSource.cancel(link.written)
-            left
+/// Waits for CONNACK, within `connect_timeout_ms`, and then for the session to
+/// be asked to stop.
+fn watch_session(options: Options, link: Link, stop: std.tasks.CancelSource, user_stop: std.tasks.CancelSource)
+    needs { std.tasks.Tasks }
+{
+    let deadline = std.perf.now_ns() + options.connect_timeout_ms * 1_000_000u64
+    while !link.connected.is_cancelled() && !stop.is_cancelled() {
+        if user_stop.is_cancelled() {
+            std.tasks.CancelSource.cancel(stop)
+        } else if std.perf.now_ns() >= deadline {
+            finish(End.ConnectTimeout, link, stop)
+        } else {
+            let _woken = std.tasks.CancelToken.wait_timeout(std.tasks.CancelSource.token(link.connected), SLICE_NS)
         }
-        let keeper = fork { keep_alive_loop(link, stop) }
-
-        let deadline = std.perf.now_ns() + options.connect_timeout_ms * 1_000_000u64
-        while !link.connected.is_cancelled() && !stop.is_cancelled() {
-            if user_stop.is_cancelled() {
-                std.tasks.CancelSource.cancel(stop)
-            } else if std.perf.now_ns() >= deadline {
-                finish(End.ConnectTimeout, link, stop)
-            } else {
-                let _woken = std.tasks.CancelToken.wait_timeout(std.tasks.CancelSource.token(link.connected), SLICE_NS)
-            }
-        }
-        while !stop.is_cancelled() {
-            if user_stop.is_cancelled() {
-                std.tasks.CancelSource.cancel(stop)
-            } else {
-                let _woken = std.tasks.CancelToken.wait_timeout(std.tasks.CancelSource.token(stop), SLICE_NS)
-            }
-        }
-        // The writer flushes and says goodbye, or gives up on an error.
-        let _flushed = std.tasks.CancelToken.wait_timeout(
-            std.tasks.CancelSource.token(link.written),
-            options.drain_timeout_ms * 1_000_000u64 + STALL_GRACE_NS,
-        )
-        // Wakes the reader, and a writer stuck on a full send buffer.
-        std.tasks.CancelToken.cancel(std.tasks.scope_token())
-        std.tasks.Task.join_ok(move reader)
-        std.tasks.Task.join_ok(move keeper)
-        std.tasks.Task.join_ok(move writer)
     }
+    while !stop.is_cancelled() {
+        if user_stop.is_cancelled() {
+            std.tasks.CancelSource.cancel(stop)
+        } else {
+            let _woken = std.tasks.CancelToken.wait_timeout(std.tasks.CancelSource.token(stop), SLICE_NS)
+        }
+    }
+}
 
+/// Releases what the session's tasks shared and says how it ended.
+fn report_of(move link: Link, move unacked: Vec<blood_mqtt.codec.Publish>) -> Report {
     let Link {
         version, tick, receive_max, writes, pongs, delivering, acks, ended, connected, goodbye, written,
     } = link
@@ -262,4 +239,44 @@ fn run_session(
     std.tasks.CancelSource.close(move goodbye)
     std.tasks.CancelSource.close(move written)
     Report { end, unacked, connections }
+}
+
+/// One connection. `stop` belongs to this connection and is cancelled when it
+/// ends; cancelling `user_stop` cancels it too. `resend` is published first.
+/// The channels stay open.
+fn run_session(
+    options: Options,
+    resend: [blood_mqtt.codec.Publish],
+    outbox: std.sync.Channel<Command>,
+    inbox: std.sync.Channel<blood_mqtt.codec.Packet>,
+    notices: std.sync.Channel<Notice>,
+    stop: std.tasks.CancelSource,
+    user_stop: std.tasks.CancelSource,
+) -> Report needs { blood_mqtt.transport.Transport, std.tasks.Tasks } {
+    let link = new_link(options)
+    let max_packet = options.max_packet
+
+    let unacked = scope {
+        let reader = fork { read_loop(max_packet, link, inbox, notices, stop) }
+        let writer = fork {
+            let left = write_loop(options, resend, link, outbox, stop)
+            std.tasks.CancelSource.cancel(link.written)
+            left
+        }
+        let keeper = fork { keep_alive_loop(link, stop) }
+
+        watch_session(options, link, stop, user_stop)
+        // The writer flushes and says goodbye, or gives up on an error.
+        let _flushed = std.tasks.CancelToken.wait_timeout(
+            std.tasks.CancelSource.token(link.written),
+            options.drain_timeout_ms * 1_000_000u64 + STALL_GRACE_NS,
+        )
+        // Wakes the reader, and a writer stuck on a full send buffer.
+        std.tasks.CancelToken.cancel(std.tasks.scope_token())
+        std.tasks.Task.join_ok(move reader)
+        std.tasks.Task.join_ok(move keeper)
+        std.tasks.Task.join_ok(move writer)
+    }
+
+    report_of(move link, move unacked)
 }
