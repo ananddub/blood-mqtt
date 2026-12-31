@@ -5,32 +5,43 @@
 <h1 align="center">blood-mqtt</h1>
 
 <p align="center">
-  <strong>Ultra-lightweight, high-throughput MQTT 3.1.1 &amp; 5.0 broker and client library written in Blood.</strong><br/>
-  QoS 0 / 1 / 2 · TCP · TLS &amp; mTLS · WebSockets · Topic ACL &amp; Rate Limiting · Prometheus Metrics · Multi-core Sharding
+  <strong>An MQTT 3.1.1 and 5.0 broker and client library written in Blood.</strong><br/>
+  QoS 0/1/2 · TCP, TLS/mTLS and WebSocket · Topic ACL and rate limiting · Prometheus metrics
 </p>
 
 ---
 
-## Highlights
+## Specifications
 
-- **Tiny Footprint:** **1.1 MB** native binary (`--release --lto full`), **15.4 MB** `FROM scratch` Docker image, **~4.3 MiB** startup RSS.
-- **High Throughput:** **3.11M – 3.83M msg/sec** peak fan-out on **1 CPU core / 1 GB RAM** (`emqtt_bench`, 200 subscribers, 10M fan-out messages).
-- **Full Protocol Core:** MQTT **3.1.1** and **5.0**, **QoS 0, 1, and 2** (full 4-step handshake + persistent offline queue up to 1,000 messages/session).
-- **Compile-Time Safety:** Built with Blood's `linear` types (enforced ACKs and session cleanup), `scope`/`fork` structured concurrency, and `std.sys.Poll` (`epoll`).
-- **Verified:** **191 / 191** tests passing, **0** `blood lint` findings.
-
-## Benchmark (1 CPU Core, 1 GB RAM)
-
-Tested with `emqx/emqtt-bench` (`--network host`, 200 subscribers, 20 publishers, 50,000 QoS 0 messages = 10M fan-out):
-
-| Metric | `blood-mqtt` |
+| | |
 |---|---|
-| **Peak Fan-out Rate** | **3.11M – 3.83M msg/sec** |
-| **Peak RAM (`VmHWM`)** | **135.4 – 141.2 MiB** |
-| **Docker Image (`FROM scratch`)** | **15.4 MB** |
-| **Idle CPU (900 clients)** | **0.01s CPU / 10s** |
+| **Protocols** | MQTT 3.1.1 and 5.0, QoS 0, 1 and 2 |
+| **Throughput** | 3.1–3.8M msg/s QoS 0 fan-out on 1 CPU core |
+| **Memory** | ~4.3 MiB resident when idle with no clients |
+| **Transports** | TCP, TLS, mutual TLS, WebSocket |
+| **Access control** | Topic ACL, publish rate limiting |
+| **Observability** | Prometheus `GET /metrics` |
+| **Scaling** | One event loop by default, or one per CPU (`--shards 0`) |
+| **Size** | 1.1 MB binary, 15.4 MB container image |
 
-Building requires Blood (`0.0.28+`) and OpenSSL 3.0+ (`libssl`, `libcrypto`).
+## Benchmark
+
+QoS 0 fan-out on 1 CPU core and 1 GB RAM, measured with
+[`emqtt-bench`](https://github.com/emqx/emqtt-bench) over host networking:
+200 subscribers, 20 publishers, 50,000 published messages (10 million
+deliveries).
+
+| Metric | Result |
+|---|---|
+| Peak delivery rate | 3.11M – 3.83M msg/s |
+| Peak memory (`VmHWM`) | 135 – 141 MiB |
+
+Results depend on hardware, payload and subscriber count.
+
+## Requirements
+
+Building from source needs Blood 0.0.28 or later and OpenSSL 3.0 or later
+(`libssl`, `libcrypto`). The Docker build needs neither on the host.
 
 ## Docker
 
