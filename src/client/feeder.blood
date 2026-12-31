@@ -8,10 +8,10 @@ fn feed_loop(outbox: std.sync.Channel<Command>, link: Link) {
     let asked = false
     while !link.written.is_cancelled() {
         if !asked {
-            asked = link.wanted.recv_timeout(SLICE_NS) is .Ok(_)
+            asked = link.wanted.recv_timeout(IDLE_SLICE_NS) is .Ok(_)
             continue
         }
-        match outbox.recv_timeout(SLICE_NS) {
+        match outbox.recv_timeout(IDLE_SLICE_NS) {
             .Ok(command) => {
                 let _passed = link.signals.send(Signal.Queued { command })
                 asked = false

@@ -208,3 +208,26 @@ test "mqtt 3.1.1: session qos 2: inbound packet id 0 is refused" {
     assert refused && s.received.count == 0u64
     let _bye = finish(move s)
 }
+
+test "mqtt 3.1.1: session: packet id bitmaps are allocated at the first claim" {
+    let s = start("a")
+    let _sent = publish_qos0(mut s)
+    assert s.ids.used.is_empty() && s.received.used.is_empty()
+    assert !is_in_use(s.ids, 1u16)
+    let pending = send_exactly_once(mut s)
+    assert publish_id_of(pending) == 1u16 && is_in_use(s.ids, 1u16)
+    assert s.ids.used.len() == ID_WORDS && s.received.used.is_empty()
+    completed(released(move pending, mut s), mut s)
+    let _bye = finish(move s)
+}
+
+fn publish_qos0(mut s: MqttSession) -> bool {
+    match send_qos(mut s, 0u8) {
+        Sent.Untracked { wire } => true,
+        Sent.Tracked { wire, pending } => {
+            settle(move pending, mut s)
+            assert false
+            false
+        }
+    }
+}

@@ -203,3 +203,55 @@ test "mqtt 5.0: codec: a property that cannot be written leaves the output untou
     assert refused
     assert out.len() == 1u64
 }
+
+test "mqtt 5.0: codec: push_publish_qos12 appends what encode writes" {
+    let message = hi_message()
+    let same_bytes = try {
+        let out = std.bytes.Bytes.new()
+        let fits = push_publish_qos12(
+            mut out, message.topic, message.payload.view_of(),
+            PublishHead { qos: 1u8, packet_id: 7u16, retain: false, dup: false }, Version.V5,
+            message.properties.view_of(), Option.None, LIMIT,
+        )?
+        fits && same(out.view_of(), encode_as(Packet.Publish { publish: hi_message() }, Version.V5, Extras {})?)
+    } catch {
+        CodecError { fault } => false,
+    }
+    assert same_bytes
+    let flagged = try {
+        let out = std.bytes.Bytes.new()
+        let fits = push_publish_qos12(mut out, "t", [], PublishHead { qos: 2u8, packet_id: 0x1234u16, retain: true, dup: true }, Version.V311, [], Option.None, LIMIT)?
+        fits && same(out.view_of(), [0x3Du8, 5u8, 0u8, 1u8, 0x74u8, 0x12u8, 0x34u8])
+    } catch {
+        CodecError { fault } => false,
+    }
+    assert flagged
+}
+
+/// True when the call wrote nothing: it either refused or did not fit.
+fn writes_nothing(topic: str, qos: u8, packet_id: u16, max_size: u64) -> bool {
+    let out = std.bytes.Bytes.new()
+    let written = try {
+        push_publish_qos12(mut out, topic, [1u8], PublishHead { qos, packet_id, retain: false, dup: false }, Version.V311, [], Option.None, max_size)?
+    } catch {
+        CodecError { fault } => false,
+    }
+    !written && out.is_empty()
+}
+
+test "mqtt 5.0: codec: push_publish_qos12 leaves the buffer alone when it cannot write" {
+    assert writes_nothing("t", 0u8, 1u16, LIMIT)
+    assert writes_nothing("t", 3u8, 1u16, LIMIT)
+    assert writes_nothing("t", 1u8, 0u16, LIMIT)
+    assert writes_nothing("a/+", 1u8, 1u16, LIMIT)
+    assert writes_nothing("", 1u8, 1u16, LIMIT)
+    assert writes_nothing("t", 1u8, 1u16, 7u64)
+}
+
+test "mqtt 5.0: codec: wildcard and empty topic names are refused on decode" {
+    // PUBLISH to "+", to "#", to "" with no alias, and to U+0000.
+    assert refused5([0x30u8, 4u8, 0u8, 1u8, 0x2Bu8, 0u8])
+    assert refused5([0x30u8, 4u8, 0u8, 1u8, 0x23u8, 0u8])
+    assert refused5([0x30u8, 3u8, 0u8, 0u8, 0u8])
+    assert refused5([0x30u8, 4u8, 0u8, 1u8, 0u8, 0u8])
+}

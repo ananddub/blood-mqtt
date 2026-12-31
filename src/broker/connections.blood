@@ -100,6 +100,16 @@ fn rearm(mut l: Loop, i: u64) -> bool needs { std.sys.Poll } {
     }
 }
 
+/// The capacity of a connection's channel: at most `queue`, and growing to it.
+///
+/// `std.sync.Channel.new` gives a capacity that is a power of two (up to 4096) a
+/// ring with every slot allocated up front, about 4 KiB at 128; any other bound
+/// gets a queue that allocates as it fills. So one place is given up.
+fn outbox_capacity(queue: u64) -> u64 {
+    // Below 4 the ring is tiny, and one less would be another power of two.
+    if queue >= 4u64 && (queue & (queue - 1u64)) == 0u64 { queue - 1u64 } else { queue }
+}
+
 /// Takes the waiting connections, as far as `max_connections` allows.
 fn accept_clients(mut l: Loop, listener: std.os.Fd, options: ServerOptions) needs { std.sys.Net, std.sys.Poll } {
     let limit = std.num.max(options.max_connections, 1u64)
@@ -127,7 +137,7 @@ fn accept_clients(mut l: Loop, listener: std.os.Fd, options: ServerOptions) need
             continue
         }
         Vec.push_linear(mut l.sockets, move socket)
-        Vec.push_linear(mut l.outboxes, std.sync.Channel.new<Vec<u8>>(options.queue))
+        Vec.push_linear(mut l.outboxes, std.sync.Channel.new<Vec<u8>>(outbox_capacity(options.queue)))
         l.at.insert(l.last_id, l.clients.len())
         l.clients.push(Client {
             id: l.last_id,

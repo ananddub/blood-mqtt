@@ -217,3 +217,29 @@ test "transport inbox: fill_from tells an empty socket from a closed one" {
         assert inbox.len() == 0u64
     }
 }
+
+test "transport inbox: trim keeps a busy buffer and frees it after a small read" {
+    let inbox = Inbox.new()
+    let large = Vec.filled<u8>(65_536u64, 0u8)
+    inbox.push(large.view_of())
+    inbox.start = inbox.bytes.len()
+    let cap = inbox.bytes.cap()
+    inbox.trim()
+    assert inbox.bytes.cap() == cap
+    inbox.push(PINGREQ)
+    inbox.trim()
+    // Undecoded bytes are never dropped.
+    assert inbox.len() == 2u64
+    inbox.start = inbox.bytes.len()
+    inbox.trim()
+    assert inbox.bytes.cap() <= 16_384u64
+}
+
+test "transport inbox: trim frees a buffer over the kept size" {
+    let inbox = Inbox.new()
+    let huge = Vec.filled<u8>(200_000u64, 0u8)
+    inbox.push(huge.view_of())
+    inbox.start = inbox.bytes.len()
+    inbox.trim()
+    assert inbox.bytes.cap() <= 16_384u64
+}

@@ -91,6 +91,8 @@ struct Session {
     armed: u64,
     /// The topic aliases the client has set on this connection.
     aliases: std.Map<u16, str>,
+    /// Topics this connection has published to, and whether the rules let it.
+    may_write: std.Map<str, bool>,
 }
 
 /// What one event loop has to write. A broker that is not sharded has one.
@@ -332,9 +334,13 @@ fn remove_session(mut b: Broker, i: u64) {
     if b.name_at.lookup(client_id) is .Some(named) {
         if named == key { let _name = b.name_at.remove(client_id) }
     }
+    // Cached targets name sessions by their place. Neither the one going nor the
+    // one taking its place is in a list unless it has subscriptions.
+    let last = b.sessions.len() - 1u64
+    if b.router.has_filters(key) || b.router.has_filters(b.sessions[last].key) {
+        b.targets.remove_session(i, last)
+    }
     b.router.remove_client(key)
-    // Cached targets name sessions by their place.
-    b.targets.clear()
     let _on = b.key_on.remove(conn)
     let _at = b.session_at.remove(key)
     let _stalled = b.stalled.remove(key)

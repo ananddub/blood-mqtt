@@ -38,8 +38,12 @@
 //   keepalive.blood, reconnect.blood
 namespace blood_mqtt.client
 
-/// How often the writer looks at `stop` and at its retry deadlines.
+/// How often a task looks around while something is about to happen: connecting,
+/// stopping, or a handshake the reader is waiting on.
 const SLICE_NS: u64 = 10_000_000u64
+/// The same for a settled session, where data wakes a task at once and this only
+/// bounds how late `user_stop` or a retry deadline is noticed.
+const IDLE_SLICE_NS: u64 = 100_000_000u64
 /// Extra time, after `drain_timeout_ms`, before a stalled send is interrupted.
 const STALL_GRACE_NS: u64 = 1_000_000_000u64
 
@@ -57,6 +61,10 @@ pub struct Options {
     /// Subscribed right after every CONNACK, so a reconnect restores them.
     subscriptions: Vec<blood_mqtt.codec.Subscription> = Vec.new(),
     version: blood_mqtt.codec.Version = blood_mqtt.codec.Version.V311,
+    /// 3.1.1 only: how many QoS 1 and 2 publishes may be unacknowledged, each
+    /// of which is kept in memory. 0 counts as 1. A 5.0 session follows the
+    /// broker's Receive Maximum instead.
+    max_inflight: u64 = 1024u64,
 }
 
 /// A CONNACK, PUBACK, PUBREC, PUBREL, PUBCOMP, SUBACK, UNSUBACK or DISCONNECT
@@ -103,6 +111,8 @@ enum Signal {
     Queued { command: Command },
     /// The feeder found `outbox` closed.
     OutboxClosed,
+    /// `stop` was cancelled: look now.
+    Wake,
 }
 
 /// Why a session ended.
@@ -213,10 +223,17 @@ pub fn run_with_notices(
 }
 
 fn new_link(options: Options) -> Link {
+    let window: u64 = if options.version.is_v5() {
+        65535u64
+    } else if options.max_inflight == 0u64 {
+        1u64
+    } else {
+        options.max_inflight
+    }
     Link {
         version: options.version,
         tick: std.sync.Atomic.new(tick_ns(options.connect.keep_alive)),
-        receive_max: std.sync.Atomic.new(65535u64),
+        receive_max: std.sync.Atomic.new(window),
         writes: std.sync.Atomic.new(0u64),
         pongs: std.sync.Atomic.new(0u64),
         delivering: std.sync.Atomic.new(0u64),
@@ -249,9 +266,11 @@ fn watch_session(options: Options, link: Link, stop: std.tasks.CancelSource, use
         if user_stop.is_cancelled() {
             std.tasks.CancelSource.cancel(stop)
         } else {
-            let _woken = std.tasks.CancelToken.wait_timeout(std.tasks.CancelSource.token(stop), SLICE_NS)
+            let _woken = std.tasks.CancelToken.wait_timeout(std.tasks.CancelSource.token(stop), IDLE_SLICE_NS)
         }
     }
+    // The writer may be asleep on its signals. A full queue means it is not.
+    let _woken = link.signals.try_send(Signal.Wake)
 }
 
 /// Releases what the session's tasks shared and says how it ended.

@@ -262,6 +262,10 @@ fn Router.subscriptions_of(r: Router, client: u64) -> Vec<Wanted> {
     found
 }
 
+fn Router.has_filters(r: Router, client: u64) -> bool {
+    r.filters.contains(client)
+}
+
 /// Whether `matches_from` for this publisher may differ from `matches`.
 fn Router.has_no_local(r: Router, client: u64) -> bool {
     r.no_local.contains(client)

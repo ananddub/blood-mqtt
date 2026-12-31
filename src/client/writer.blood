@@ -142,7 +142,8 @@ fn write_loop(
         // Nothing more is ready: send what has gathered before sleeping.
         w.problem = Batch.flush(mut w.batch)
         if w.problem.is_some() { break }
-        match link.signals.recv_timeout(SLICE_NS) {
+        let nap = writer_nap(closing, Flights.len(w.flights), w.retry_ns)
+        match link.signals.recv_timeout(nap) {
             .Ok(signal) => take_signal(mut w, move signal, link, stop, waiting),
             .Err(_) => {
                 // Nothing queued and nothing in flight: the clean stop is complete.
@@ -151,6 +152,14 @@ fn write_loop(
         }
     }
     end_writer(move w, resend, link, stop)
+}
+
+/// How long an idle writer sleeps if nothing signals it. Publishes in flight
+/// shorten it, so that a short `retry_ms` is still kept to.
+fn writer_nap(closing: bool, in_flight: u64, retry_ns: u64) -> u64 {
+    if closing { return SLICE_NS }
+    if in_flight == 0u64 { return IDLE_SLICE_NS }
+    std.num.max(SLICE_NS, std.num.min(IDLE_SLICE_NS, retry_ns / 4u64))
 }
 
 /// Keeps a command that was taken from `outbox` but never sent, so that a QoS 1
@@ -244,6 +253,8 @@ fn take_signal(mut w: Writer, move signal: Signal, link: Link, stop: std.tasks.C
         }
         // The next turn of the loop sees the closed `outbox` and stops.
         Signal.OutboxClosed => w.asked = false,
+        // The next turn of the loop sees `stop`.
+        Signal.Wake => {}
     }
 }
 

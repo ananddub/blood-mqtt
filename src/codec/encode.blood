@@ -82,6 +82,39 @@ fn push_publish(
     true
 }
 
+/// The fixed header fields and packet id of a QoS 1 or 2 PUBLISH.
+@derive(Copy)
+pub struct PublishHead {
+    /// 1 or 2.
+    qos: u8,
+    /// Non-zero.
+    packet_id: u16,
+    retain: bool,
+    dup: bool,
+}
+
+/// `push_publish_qos0` for QoS 1 and 2: appends a PUBLISH to `out` from borrowed
+/// parts. `expiry` replaces the
+/// seconds of a message expiry property. False, with `out` untouched, if the
+/// packet would be longer than `max_size`; a failure leaves it untouched too.
+pub fn push_publish_qos12(
+    mut out: std.bytes.Bytes,
+    topic: str,
+    payload: [u8],
+    head: PublishHead,
+    version: Version,
+    properties: [Property],
+    expiry: Option<u32>,
+    max_size: u64,
+) -> bool fails { CodecError } {
+    malformed_unless((head.qos == 1u8 || head.qos == 2u8) && head.packet_id != 0u16)?
+    check_publish_topic(topic, version, properties)?
+    let first = 0x30u8 | (head.qos << 1u8)
+    if head.dup { first = first | 0x08u8 }
+    if head.retain { first = first | 0x01u8 }
+    push_publish(mut out, first, topic, head.packet_id, payload, version, properties, expiry, max_size)?
+}
+
 fn encode_publish(p: Publish, version: Version) -> Vec<u8> fails { CodecError } {
     malformed_unless(p.qos <= 2u8)?
     check_publish_topic(p.topic, version, p.properties.view_of())?
@@ -187,6 +220,14 @@ fn push_reason(mut body: std.bytes.Bytes, place: u8, extras: Extras) fails { Cod
 /// PUBACK, PUBREC, PUBREL, PUBCOMP and (in 3.1.1) UNSUBACK carry a packet id,
 /// and in 5.0 possibly a reason.
 fn encode_ack(first_byte: u8, packet_id: u16, version: Version, extras: Extras) -> Vec<u8> fails { CodecError } {
+    // With no reason to say the packet is always four bytes: one buffer, no body.
+    if !version.is_v5() || (extras.reason_code == REASON_SUCCESS && extras.properties.is_empty()) {
+        let out = std.bytes.Bytes.with_capacity(4u64)
+        out.push_byte(first_byte)
+        out.push_byte(2u8)
+        push_packet_id(mut out, packet_id)?
+        return std.bytes.Bytes.into_vec(move out)
+    }
     let body = std.bytes.Bytes.new()
     push_packet_id(mut body, packet_id)?
     if version.is_v5() { push_reason(mut body, first_byte >> 4u8, extras)? }

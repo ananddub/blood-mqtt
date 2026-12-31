@@ -4,18 +4,40 @@ namespace blood_mqtt.broker
 /// Whether the access rules let session `i` read or write `topic`.
 fn may(b: Broker, i: u64, access: AclAccess, topic: str) -> bool {
     let .Some(acl) = b.config.acl else { return true }
-    acl.permits(acl_user(b, i), b.sessions[i].client_id, access, topic)
+    // With no users configured any name is taken at its word, so it counts as
+    // none. The owner is passed where it is: a copy would be made per message.
+    if b.config.users.is_empty() {
+        acl.permits(.None, b.sessions[i].client_id, access, topic)
+    } else {
+        acl.permits(b.sessions[i].owner, b.sessions[i].client_id, access, topic)
+    }
+}
+
+/// Most topics, and the longest, one session's write answers are kept for.
+const ACL_CACHED_TOPICS: u64 = 32u64
+const ACL_CACHED_TOPIC_BYTES: u64 = 256u64
+
+/// `may` write, remembered for the connection. The rules, the session's owner
+/// and its client id do not change while it lasts, so an answer stays right.
+fn may_publish(mut b: Broker, i: u64, topic: str) -> bool {
+    if b.config.acl is .None { return true }
+    if b.sessions[i].may_write.lookup(topic) is .Some(known) { return known }
+    let allowed = may(b, i, AclAccess.Write, topic)
+    if topic.len() <= ACL_CACHED_TOPIC_BYTES {
+        // Topic names are the publisher's choice, so the table starts over when full.
+        if b.sessions[i].may_write.len() >= ACL_CACHED_TOPICS { b.sessions[i].may_write = std.Map.new() }
+        b.sessions[i].may_write.insert(topic.clone(), allowed)
+    }
+    allowed
 }
 
 fn may_subscribe(b: Broker, i: u64, filter: str) -> bool {
     let .Some(acl) = b.config.acl else { return true }
-    acl.permits_filter(acl_user(b, i), b.sessions[i].client_id, filter)
-}
-
-/// The session's user as the rules may trust it: with no users configured,
-/// any name is taken at its word, so it counts as none.
-fn acl_user(b: Broker, i: u64) -> Option<str> {
-    if b.config.users.is_empty() { .None } else { b.sessions[i].owner.clone() }
+    if b.config.users.is_empty() {
+        acl.permits_filter(.None, b.sessions[i].client_id, filter)
+    } else {
+        acl.permits_filter(b.sessions[i].owner, b.sessions[i].client_id, filter)
+    }
 }
 
 /// `subscribe_as` without 5.0 options.
@@ -76,7 +98,7 @@ pub fn Broker.subscribe_as(
         let qos: u8 = if subscriptions[n].qos > 2u8 { 2u8 } else { subscriptions[n].qos }
         let options: u8 = if v5 && !extras.options.is_empty() { extras.options[n] } else { 0u8 }
         let existed = b.router.subscribe_with(key, filter, qos, options)
-        b.targets.clear()
+        subscription_changed(mut b, filter)
         codes.push(qos)
         b.changed = true
         // Retained messages are not sent to shared subscriptions.
@@ -110,7 +132,8 @@ pub fn Broker.unsubscribe(mut b: Broker, conn: u64, packet_id: u16, filters: [st
     for n in 0u64..filters.len() {
         let existed = b.router.unsubscribe(key, filters[n])
         b.changed = true
-        b.targets.clear()
+        // Only a filter it had, which was checked when it subscribed.
+        if existed && blood_mqtt.codec.is_valid_topic_filter(filters[n]) { subscription_changed(mut b, filters[n]) }
         reason_codes.push(if existed { blood_mqtt.codec.REASON_SUCCESS } else { blood_mqtt.codec.REASON_NO_SUBSCRIPTION_EXISTED })
     }
     enqueue_with(mut b, conn, blood_mqtt.codec.Packet.Unsuback { packet_id }, blood_mqtt.codec.Extras { reason_codes })
@@ -152,7 +175,7 @@ fn accept_publish(mut b: Broker, conn: u64, i: u64, publish: blood_mqtt.codec.Pu
         if !v5 { return Next.Violation }
         return answer_publish(mut b, conn, 2u8, publish.packet_id, blood_mqtt.codec.REASON_QUOTA_EXCEEDED)
     }
-    if !may(b, i, AclAccess.Write, publish.topic) && blood_mqtt.codec.is_valid_topic_name(publish.topic) {
+    if !may_publish(mut b, i, publish.topic) && blood_mqtt.codec.is_valid_topic_name(publish.topic) {
         // 3.1.1 acknowledges and drops; 5.0 is told why.
         if publish.qos == 0u8 { return Next.Continue }
         let reason: u8 = if v5 { blood_mqtt.codec.REASON_NOT_AUTHORIZED } else { 0u8 }

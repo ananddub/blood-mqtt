@@ -81,8 +81,9 @@ pub fn Broker.connect_as(
         refuse(move sink, version, if version.is_v5() { blood_mqtt.codec.REASON_RATE_EXCEEDED } else { UNAVAILABLE })
         return .None
     }
+    // Nothing cached changes: a new session subscribes to nothing, a resumed one
+    // keeps what it had, and `remove_session` sees to one that is dropped.
     let resumed = take_over(mut b, connect)
-    b.targets.clear()
 
     let conn = next_number(mut b)
     b.link_at.insert(conn, Vec.len_linear(b.links))
@@ -208,6 +209,7 @@ fn open_session(mut b: Broker, key: u64, move client_id: str, move owner: Option
         bucket: TokenBucket.new(0u64, 0u64, 0u64),
         armed: 0u64,
         aliases: std.Map.new(),
+        may_write: std.Map.new(),
     })
 }
 
@@ -247,7 +249,6 @@ fn end_session(mut b: Broker, i: u64) {
 
 /// Frees the connection; a session that does not outlive it goes too.
 fn end_connection(mut b: Broker, conn: u64) {
-    b.targets.clear()
     flush(mut b, conn)
     // Its channel is about to close.
     if link_of(b, conn) is .Some(i) {
@@ -258,6 +259,7 @@ fn end_connection(mut b: Broker, conn: u64) {
     if session_on(b, conn) is .Some(i) {
         b.sessions[i].conn = 0u64
         b.sessions[i].aliases.clear()
+        b.sessions[i].may_write = std.Map.new()
         b.changed = true
         let _on = b.key_on.remove(conn)
         b.sessions[i].gone_at_ns = std.perf.now_ns()

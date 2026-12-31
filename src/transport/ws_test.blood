@@ -162,3 +162,17 @@ test "ws frame: an oversized control frame is not encoded" {
     assert result.err() is .Some(.BadControl)
     assert out.is_empty()
 }
+
+test "ws frame: unmasking is right for every tail length" {
+    for size in 0u64..40u64 {
+        let payload: Vec<u8> = Vec.new()
+        for i in 0u64..size { payload.push((i * 7u64 % 251u64).to_u8()) }
+        let out = std.bytes.Bytes.new()
+        ws_encode_frame(true, WsOpcode.Binary, payload.view_of(), .Some(KEY), mut out)?
+        let decoded = ws_decode_frame(out.view_of(), WsRole.Server, size)?
+        assert decoded is .Complete { .. }
+        if decoded is .Complete { frame, .. } {
+            assert std.bytes.eq(frame.payload.view_of(), payload.view_of())
+        }
+    }
+}

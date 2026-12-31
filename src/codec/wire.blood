@@ -89,13 +89,28 @@ fn read_binary(mut r: Reader, body: [u8]) -> Vec<u8> fails { CodecError } {
 
 /// A length-prefixed UTF-8 string without U+0000.
 fn read_string(mut r: Reader, body: [u8]) -> str fails { CodecError } {
+    let text = read_utf8(mut r, body)?
+    malformed_unless(!marks_of(text).nul)?
+    text
+}
+
+/// `read_string` for a topic name, which has no wildcards either, scanned once.
+/// It may be empty: the caller says whether that is allowed.
+fn read_topic(mut r: Reader, body: [u8]) -> str fails { CodecError } {
+    let topic = read_utf8(mut r, body)?
+    let marks = marks_of(topic)
+    malformed_unless(!marks.nul && !marks.wildcard)?
+    topic
+}
+
+/// Length-prefixed UTF-8. The caller checks which characters it holds.
+fn read_utf8(mut r: Reader, body: [u8]) -> str fails { CodecError } {
     let count = read_u16(mut r, body)?.to_u64()
     malformed_unless(left(r, body) >= count)?
     let decoded = try { std.text.from_utf8_slice(body[r.pos..r.pos + count])? } catch {
         std.Malformed { at } => fail CodecError { fault: Fault.Malformed },
     }
     r.pos = r.pos + count
-    malformed_unless(!marks_of(decoded).nul)?
     decoded
 }
 

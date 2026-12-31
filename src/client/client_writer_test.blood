@@ -115,3 +115,89 @@ test "mqtt 3.1.1: client writer: what is still unacknowledged is resent in publi
         std.sync.Channel.release(move inbox)
     }
 }
+
+test "mqtt 3.1.1: client writer: no more than max_inflight publishes are unacknowledged" {
+    provide { blood_mqtt.transport.MockTransport, std.tasks.PoolTasks, Patient } {
+        let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+        let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+        for i in 0u64..3u64 { let _queued = outbox.send(qos1("t")) }
+        let stop = std.tasks.CancelSource.new()
+        let limited = options(0u16, 5_000u64, 5_000u64)
+        limited.max_inflight = 2u64
+
+        let report = scope {
+            let served = fork {
+                if !mock_await(1u64) { false } else {
+                    mock_reply(blood_mqtt.codec.Packet.Connack { session_present: false, return_code: 0u8 })
+                    let two = mock_await(3u64)
+                    // Ask for a PUBACK: it, and not the third publish, is next.
+                    mock_reply(blood_mqtt.codec.Packet.Publish {
+                        publish: blood_mqtt.codec.Publish {
+                            topic: "t", payload: [1u8], qos: 1u8, retain: false, dup: false, packet_id: 9u16,
+                        },
+                    })
+                    let answered = two && mock_await(4u64)
+                    let sent = mock_sent()
+                    let held = answered && sent[3u64] is .Puback
+                    mock_reply(blood_mqtt.codec.Packet.Puback { packet_id: 1u16 })
+                    let third = mock_await(5u64)
+                    for id in [2u16, 3u16] { mock_reply(blood_mqtt.codec.Packet.Puback { packet_id: id }) }
+                    outbox.close()
+                    held && third
+                }
+            }
+            let report = run(limited, outbox, inbox, stop)
+            assert std.tasks.Task.join_ok(move served)
+            report
+        }
+        assert report.end is .Stopped
+        assert report.unacked.is_empty()
+
+        std.tasks.CancelSource.close(move stop)
+        std.sync.Channel.release(move outbox)
+        std.sync.Channel.release(move inbox)
+    }
+}
+
+test "mqtt 3.1.1: client writer: messages around a large one that empties the read buffer arrive whole" {
+    provide { blood_mqtt.transport.MockTransport, std.tasks.PoolTasks, Patient } {
+        let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+        let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+        let stop = std.tasks.CancelSource.new()
+
+        let report = scope {
+            let served = fork {
+                if !mock_await(1u64) { false } else {
+                    mock_reply(blood_mqtt.codec.Packet.Connack { session_present: false, return_code: 0u8 })
+                    let _connack = inbox.recv_timeout(5_000_000_000u64)
+                    let whole = true
+                    for size in [100_000u64, 3u64, 200_000u64, 3u64] {
+                        mock_reply(blood_mqtt.codec.Packet.Publish {
+                            publish: blood_mqtt.codec.Publish {
+                                topic: "t", payload: Vec.filled(size, 7u8), qos: 0u8, retain: false, dup: false,
+                                packet_id: 0u16,
+                            },
+                        })
+                        whole = whole && match inbox.recv_timeout(5_000_000_000u64) {
+                            .Ok(packet) => match packet {
+                                blood_mqtt.codec.Packet.Publish { publish } => publish.payload.len() == size,
+                                _ => false,
+                            },
+                            .Err(_) => false,
+                        }
+                    }
+                    outbox.close()
+                    whole
+                }
+            }
+            let report = run(options(0u16, 5_000u64, 5_000u64), outbox, inbox, stop)
+            assert std.tasks.Task.join_ok(move served)
+            report
+        }
+        assert report.end is .Stopped
+
+        std.tasks.CancelSource.close(move stop)
+        std.sync.Channel.release(move outbox)
+        std.sync.Channel.release(move inbox)
+    }
+}

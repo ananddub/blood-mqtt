@@ -1,5 +1,7 @@
 // Where the last messages on a topic went, so that the next one need not be
-// routed again. Any change to sessions or subscriptions empties it.
+// routed again. A subscription that changes drops the topics its filter
+// matches; a session that is removed is taken out of the lists. Connecting and
+// disconnecting change neither.
 //
 // Its size is bounded: topic names come from publishers, who may use a new one
 // every time.
@@ -25,6 +27,8 @@ struct TargetCache {
     /// Topic name to its place in `lists`.
     at: std.Map<str, u64>,
     lists: Vec<Vec<Target>>,
+    /// The topic of each list.
+    names: Vec<str>,
     /// Targets in all lists together.
     held: u64,
 }
@@ -37,13 +41,63 @@ struct Resolved {
 }
 
 fn TargetCache.new() -> TargetCache {
-    TargetCache { at: std.Map.new(), lists: Vec.new(), held: 0u64 }
+    TargetCache { at: std.Map.new(), lists: Vec.new(), names: Vec.new(), held: 0u64 }
 }
 
 fn TargetCache.clear(mut c: TargetCache) {
     c.at.clear()
     c.lists.clear()
+    c.names.clear()
     c.held = 0u64
+}
+
+/// Forgets the list at `at`; the last one takes its place.
+fn TargetCache.drop_at(mut c: TargetCache, at: u64) {
+    c.held = c.held - c.lists[at].len()
+    let _at = c.at.remove(c.names[at])
+    try {
+        let _list = Vec.swap_remove(mut c.lists, at)?
+        let _name = Vec.swap_remove(mut c.names, at)?
+    } catch {
+        // The two are as long as each other, and `at` is in them.
+        std.NotFound => assert false,
+    }
+    if at < c.names.len() {
+        let moved = c.names[at].clone()
+        c.at.insert(move moved, at)
+    }
+}
+
+/// Forgets the topics `filter`, a valid topic filter, matches.
+fn TargetCache.forget_matching(mut c: TargetCache, filter: str) {
+    let at = c.names.len()
+    while at > 0u64 {
+        at = at - 1u64
+        if levels_match(filter, c.names[at]) { c.drop_at(at) }
+    }
+}
+
+/// Forgets what a change to `filter` makes stale. Members of a shared
+/// subscription are picked for each message and never cached.
+fn subscription_changed(mut b: Broker, filter: str) {
+    if share_name(filter) is .None { b.targets.forget_matching(filter) }
+}
+
+/// Takes session `gone` out of every list, and renames `moved`, which is about
+/// to take its place, to `gone`.
+fn TargetCache.remove_session(mut c: TargetCache, gone: u64, moved: u64) {
+    for at in 0u64..c.lists.len() {
+        let n = 0u64
+        while n < c.lists[at].len() {
+            if c.lists[at][n].session == gone {
+                let _target = try Vec.swap_remove(mut c.lists[at], n)
+                c.held = c.held - 1u64
+                continue
+            }
+            if c.lists[at][n].session == moved { c.lists[at][n].session = gone }
+            n = n + 1u64
+        }
+    }
 }
 
 /// The sessions subscribed to `topic`, as a message from `publisher` reaches them.
@@ -62,7 +116,8 @@ fn take_targets(mut b: Broker, publisher: u64, topic: str) -> Resolved {
         if !may(b, session, AclAccess.Read, topic) { continue }
         targets.push(Target { session, qos: found.qos, retain_as_published: found.retain_as_published })
     }
-    if !shared || targets.len() > CACHED_TARGETS { return Resolved { targets, slot: .None } }
+    // A will's topic has not been checked, and an empty one matches no filter.
+    if !shared || topic.is_empty() || targets.len() > CACHED_TARGETS { return Resolved { targets, slot: .None } }
     if b.targets.lists.len() >= CACHED_TOPICS || b.targets.held + targets.len() > CACHED_TARGETS {
         b.targets.clear()
     }
@@ -70,6 +125,7 @@ fn take_targets(mut b: Broker, publisher: u64, topic: str) -> Resolved {
     b.targets.at.insert(topic.clone(), at)
     b.targets.held = b.targets.held + targets.len()
     b.targets.lists.push(Vec.new())
+    b.targets.names.push(topic.clone())
     Resolved { targets, slot: .Some(at) }
 }
 

@@ -42,8 +42,16 @@ pub struct AclRule {
     filter: str,
 }
 
+/// An `AclRule` as `decide` reads it: its filter split into levels once.
+struct CompiledRule {
+    subject: AclSubject,
+    access: AclAccess,
+    effect: AclEffect,
+    levels: Vec<str>,
+}
+
 pub struct Acl {
-    priv rules: Vec<AclRule>,
+    priv rules: Vec<CompiledRule>,
     priv fallback: AclEffect,
 }
 
@@ -55,7 +63,8 @@ pub fn Acl.new(fallback: AclEffect) -> Acl {
 /// Appends a rule. It fails, adding nothing, if the filter is invalid.
 pub fn Acl.add(mut a: Acl, move rule: AclRule) fails { std.Malformed } {
     if !blood_mqtt.codec.is_valid_topic_filter(rule.filter) { fail std.Malformed { at: 0u64 } }
-    a.rules.push(move rule)
+    let AclRule { subject, access, effect, filter } = move rule
+    a.rules.push(CompiledRule { subject: move subject, access, effect, levels: filter.split("/") })
 }
 
 /// Whether the client may read or write the topic `name`. An invalid name is
@@ -72,7 +81,6 @@ pub fn Acl.permits_filter(a: Acl, user: Option<str>, client_id: str, filter: str
 }
 
 fn Acl.decide(a: Acl, user: Option<str>, client_id: str, access: AclAccess, topic: str) -> bool {
-    let wanted = topic.split("/")
     // '$' is 36.
     let reserved = topic.byte(0u64) == 36u8
     for i in 0u64..a.rules.len() {
@@ -82,7 +90,7 @@ fn Acl.decide(a: Acl, user: Option<str>, client_id: str, access: AclAccess, topi
             AclEffect.Allow => true,
             AclEffect.Deny => false,
         }
-        if filter_covers(a.rules[i].filter, wanted.view_of(), allows && reserved) { return allows }
+        if filter_covers(a.rules[i].levels.view_of(), topic, allows && reserved) { return allows }
     }
     match a.fallback {
         AclEffect.Allow => true,
@@ -115,17 +123,31 @@ fn names_client(subject: AclSubject, user: Option<str>, client_id: str) -> bool 
     }
 }
 
-/// Whether every name that the levels `wanted` (of a name or a filter) can match
-/// is also matched by `pattern`. With `reserved`, a wildcard at the start of
-/// `pattern` covers nothing.
-fn filter_covers(pattern: str, wanted: [str], reserved: bool) -> bool {
-    let levels = pattern.split("/")
-    for i in 0u64..levels.len() {
-        let wildcard = levels[i] == "#" || levels[i] == "+"
-        if i == 0u64 && wildcard && reserved { return false }
-        if levels[i] == "#" { return true }
-        if i >= wanted.len() || wanted[i] == "#" { return false }
-        if levels[i] != "+" && levels[i] != wanted[i] { return false }
+/// Whether the level of `text` from `from` to `end` is `level`.
+fn level_is(text: str, from: u64, end: u64, level: str) -> bool {
+    if end - from != level.len() { return false }
+    for i in 0u64..level.len() {
+        if text.byte(from + i) != level.byte(i) { return false }
     }
-    levels.len() == wanted.len()
+    true
+}
+
+/// Whether every name that `wanted` (a name or a filter) can match is also
+/// matched by the levels `pattern`. With `reserved`, a wildcard at the start of
+/// `pattern` covers nothing. `wanted` is walked in place, not split.
+fn filter_covers(pattern: [str], wanted: str, reserved: bool) -> bool {
+    let from = 0u64
+    let done = false
+    for i in 0u64..pattern.len() {
+        let wildcard = pattern[i] == "#" || pattern[i] == "+"
+        if i == 0u64 && wildcard && reserved { return false }
+        if pattern[i] == "#" { return true }
+        if done { return false }
+        let end = level_end(wanted, from)
+        // '#' (35) in `wanted` is covered only by '#'.
+        if end - from == 1u64 && wanted.byte(from) == 35u8 { return false }
+        if pattern[i] != "+" && !level_is(wanted, from, end, pattern[i]) { return false }
+        if end == wanted.len() { done = true } else { from = end + 1u64 }
+    }
+    done
 }

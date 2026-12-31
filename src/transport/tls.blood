@@ -178,6 +178,8 @@ pub shareable extern service OpenSsl {
     fn ssl_write(ssl: Ssl, @ptr bytes: [u8], len: i32) -> i32 = "SSL_write"
     fn ssl_shutdown(ssl: Ssl) -> i32 = "SSL_shutdown"
     fn shutdown_state(ssl: Ssl) -> i32 = "SSL_get_shutdown"
+    /// Plaintext already decrypted and not yet read.
+    fn ssl_pending(ssl: Ssl) -> i32 = "SSL_pending"
     fn get_error(ssl: Ssl, result: i32) -> i32 = "SSL_get_error"
     fn verify_result(ssl: Ssl) -> i64 = "SSL_get_verify_result"
 
@@ -194,6 +196,9 @@ pub shareable extern service OpenSsl {
 // Values from <openssl/ssl.h>.
 const CTRL_SET_MIN_PROTO_VERSION: i32 = 123
 const CTRL_SET_TLSEXT_HOSTNAME: i32 = 55
+const CTRL_MODE: i32 = 33
+/// Frees a connection's record buffers while it is idle, about 34 KiB.
+const MODE_RELEASE_BUFFERS: i64 = 16i64
 const TLS1_2: i64 = 771i64
 const TLS1_3: i64 = 772i64
 const VERIFY_NONE: i32 = 0
@@ -264,6 +269,8 @@ priv fn configure(ctx: SslCtx, config: TlsConfig) needs { OpenSsl } fails { TlsE
     if OpenSsl.ctx_ctrl(ctx, CTRL_SET_MIN_PROTO_VERSION, min, 0u64) != 1i64 {
         fail TlsError.Protocol { code: OpenSsl.last_error() }
     }
+    // Returns the modes now set, so there is nothing to check.
+    let _modes = OpenSsl.ctx_ctrl(ctx, CTRL_MODE, MODE_RELEASE_BUFFERS, 0u64)
     OpenSsl.ctx_set_verify(ctx, if config.verify_peer { VERIFY_REQUIRED } else { VERIFY_NONE }, 0u64)
     // A server that verifies clients must name its sessions, or resuming fails.
     if OpenSsl.ctx_session_id(ctx, std.bytes.of_str("blood-mqtt").view_of()) != 1 {
@@ -393,11 +400,18 @@ priv fn TlsHandles.feed(h: TlsHandles, bytes: [u8]) needs { OpenSsl } fails { Tl
 
 /// Moves all ciphertext OpenSSL has ready onto `out`.
 priv fn TlsHandles.drain(h: TlsHandles, mut out: std.bytes.Bytes) needs { OpenSsl } {
-    let buffer: Vec<u8> = Vec.filled<u8>(TLS_CHUNK, 0u8)
-    while OpenSsl.bio_pending(h.wbio) > 0u64 {
-        let count = OpenSsl.bio_read(h.wbio, mut buffer, TLS_CHUNK.to_i32())
-        if count <= 0 { break }
-        out.push_bytes(buffer.view_of()[0u64..count.to_u64()])
+    loop {
+        let size = std.num.min(OpenSsl.bio_pending(h.wbio), TLS_CHUNK)
+        if size == 0u64 { break }
+        // Read straight into the end of `out`: no buffer of our own, no copy.
+        let at = out.len()
+        out.resize(at + size, 0u8)
+        let count = OpenSsl.bio_read(h.wbio, mut out.slice_mut(at, at + size), size.to_i32())
+        if count <= 0 {
+            out.truncate(at)
+            break
+        }
+        out.truncate(at + count.to_u64())
     }
 }
 
@@ -417,14 +431,20 @@ priv fn TlsHandles.read(h: TlsHandles, mut into: std.bytes.Bytes, max_bytes: u64
     needs { OpenSsl }
     fails { TlsError }
 {
-    let size = std.num.min(max_bytes, TLS_CHUNK)
-    let buffer: Vec<u8> = Vec.filled<u8>(size, 0u8)
+    // Plaintext is never longer than what carries it, so `into` grows by what
+    // can arrive and not by a whole chunk. A record OpenSSL already holds part
+    // of may be longer: the rest is then pending, for the next call.
+    let ready = OpenSsl.bio_pending(h.rbio) + OpenSsl.ssl_pending(h.ssl).to_u64()
+    let size = std.num.max(std.num.min(std.num.min(max_bytes, TLS_CHUNK), ready), 1u64)
+    let at = into.len()
+    into.resize(at + size, 0u8)
     OpenSsl.clear_errors()
-    let count = OpenSsl.ssl_read(h.ssl, mut buffer, size.to_i32())
+    let count = OpenSsl.ssl_read(h.ssl, mut into.slice_mut(at, at + size), size.to_i32())
     if count > 0 {
-        into.push_bytes(buffer.view_of()[0u64..count.to_u64()])
+        into.truncate(at + count.to_u64())
         return .Data { count: count.to_u64() }
     }
+    into.truncate(at)
     let reason = OpenSsl.get_error(h.ssl, count)
     if reason == ERROR_WANT_READ { return .NeedsInput }
     if reason == ERROR_ZERO_RETURN { return .Closed }
@@ -488,6 +508,9 @@ pub struct TlsConn {
     /// Held from draining ciphertext until it is sent, so records stay in
     /// order. Take it before `engine`, never after.
     writer: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
+    /// Ciphertext just read from the socket, kept so each read reuses it. Only
+    /// the receiving task takes it, and before `engine`.
+    reader: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
 }
 
 priv fn send_cipher(fd: std.os.Fd, bytes: std.bytes.Bytes) needs { std.sys.Net } fails { TlsError } {
@@ -505,8 +528,10 @@ priv fn recv_cipher(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 needs { std
 }
 
 priv fn shake(fd: std.os.Fd, h: TlsHandles) needs { OpenSsl, std.sys.Net } fails { TlsError } {
+    let out = std.bytes.Bytes.new()
+    let input = std.bytes.Bytes.new()
     loop {
-        let out = std.bytes.Bytes.new()
+        out.clear()
         let step = try h.step()
         h.drain(mut out)
         match step {
@@ -527,7 +552,7 @@ priv fn shake(fd: std.os.Fd, h: TlsHandles) needs { OpenSsl, std.sys.Net } fails
                 fail error
             }
         }
-        let input = std.bytes.Bytes.new()
+        input.clear()
         if recv_cipher(fd, mut input)? == 0u64 {
             fail TlsError.Socket { kind: .UnexpectedEof }
         }
@@ -563,6 +588,7 @@ pub fn TlsConn.open(move fd: std.os.Fd, context: TlsContext) -> TlsConn
                 fd: move fd,
                 engine: std.sync.Shared.new_mutex<TlsHandles>(handles),
                 writer: std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new()),
+                reader: std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new()),
             }
         }
     }
@@ -619,12 +645,16 @@ priv fn TlsConn.pull(conn: TlsConn, mut into: std.bytes.Bytes, max_bytes: u64) -
             .Data { count } => return .Some(count),
             .Closed => return .Some(0u64),
             .NeedsInput => {
-                let input = std.bytes.Bytes.new()
-                // The socket closed without `close_notify`: data may be missing.
-                if recv_cipher(conn.fd, mut input)? == 0u64 { return .None }
-                std.sync.Shared.with_mutex<TlsHandles, ()>(conn.engine, |mut h: TlsHandles| {
-                    h.feed(input.view_of())?
+                let count = std.sync.Shared.with_mutex<std.bytes.Bytes, u64>(conn.reader, |mut input: std.bytes.Bytes| {
+                    input.clear()
+                    let count = recv_cipher(conn.fd, mut input)?
+                    std.sync.Shared.with_mutex<TlsHandles, ()>(conn.engine, |mut h: TlsHandles| {
+                        h.feed(input.view_of())?
+                    })
+                    count
                 })
+                // The socket closed without `close_notify`: data may be missing.
+                if count == 0u64 { return .None }
             }
         }
     }
@@ -664,10 +694,11 @@ pub fn TlsConn.close(move conn: TlsConn) needs { OpenSsl, std.sys.Net } {
         TlsError.Config { .. } | TlsError.Load { .. } | TlsError.CertificateRejected { .. }
         | TlsError.Protocol { .. } | TlsError.Socket { .. } | TlsError.OutOfMemory => false,
     }
-    let TlsConn { fd, engine, writer } = move conn
+    let TlsConn { fd, engine, writer, reader } = move conn
     std.sync.Shared.with_mutex<TlsHandles, ()>(engine, |mut h: TlsHandles| { OpenSsl.ssl_free(h.ssl) })
     std.sync.Shared.release_mutex(move engine)
     std.sync.Shared.release_mutex(move writer)
+    std.sync.Shared.release_mutex(move reader)
     std.sys.Net.close_quiet(move fd)
 }
 

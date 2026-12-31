@@ -282,6 +282,21 @@ fn ws_number(bytes: [u8]) -> u64 {
     value
 }
 
+/// XORs `payload` in place with the 4-byte `key`, eight bytes at a time.
+fn ws_unmask(mut payload: [u8], key: [u8]) {
+    let half = std.bytes.load_u32_le(key, 0u64).to_u64()
+    let word = half | (half << 32u64)
+    let size = payload.len()
+    let at = 0u64
+    while size - at >= 8u64 {
+        let mixed = std.bytes.load_u64_le(payload, at) ^ word
+        std.bytes.store_u64_le_slice(mut payload, at, mixed)
+        at = at + 8u64
+    }
+    // `at` is a multiple of 8, so the key is still in step.
+    for i in at..size { payload[i] = payload[i] ^ key[i % 4u64] }
+}
+
 /// Decodes the frame at the start of `input`, as received by `role`. A payload
 /// over `max_size` fails as soon as its length is read. After a `WsError` the
 /// stream cannot be resynchronized, so drop the connection.
@@ -317,8 +332,6 @@ pub fn ws_decode_frame(input: [u8], role: WsRole, max_size: u64) -> WsDecoded fa
     at = at + key_len
     if input.len() - at < size { return WsDecoded.NeedMore }
     let payload: Vec<u8> = input[at..at + size].to_vec()
-    if masked {
-        for i in 0u64..size { payload[i] = payload[i] ^ input[key_at + i % 4u64] }
-    }
+    if masked { ws_unmask(mut payload.view_of_mut(), input[key_at..key_at + 4u64]) }
     WsDecoded.Complete { frame: WsFrame { fin, opcode, payload: move payload }, used: at + size }
 }

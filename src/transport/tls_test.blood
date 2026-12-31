@@ -378,3 +378,33 @@ test "tls transport: a socket closed without close_notify is Truncated" {
         }
     }
 }
+
+test "tls engine: a record fed in two pieces reads whole" {
+    provide { std.sys.Host, OpenSsl } {
+        let temp = std.r#test.TempDir.with_prefix("tls")?
+        let dir = temp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        make_certs(dir)?
+        let client_context = TlsContext.new(client_config(dir, "localhost"))?
+        defer TlsContext.free(move client_context)
+        let server_context = TlsContext.new(server_config(dir))?
+        defer TlsContext.free(move server_context)
+        let client = client_context.engine()?
+        defer TlsEngine.free(move client)
+        let server = server_context.engine()?
+        defer TlsEngine.free(move server)
+        pump(client, server)?
+
+        let payload: Vec<u8> = Vec.filled<u8>(10_000u64, 0x5Au8)
+        client.write(payload.view_of())?
+        let wire = std.bytes.Bytes.new()
+        client.drain(mut wire)
+        let got = std.bytes.Bytes.new()
+        server.feed(wire.view_of()[0u64..wire.len() - 10u64])?
+        assert server.read(mut got, 65_536u64)? == TlsRead.NeedsInput
+        assert got.is_empty()
+        server.feed(wire.view_of()[wire.len() - 10u64..wire.len()])?
+        while server.read(mut got, 65_536u64)? is .Data { .. } {}
+        assert std.bytes.eq(got.view_of(), payload.view_of())
+    }
+}

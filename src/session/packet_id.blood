@@ -9,7 +9,8 @@ const ID_COUNT: u64 = 65535u64
 const FULL_WORD: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
 struct PacketIds {
-    /// Bit `id % 64` of word `id / 64` is set while `id` is in use.
+    /// Bit `id % 64` of word `id / 64` is set while `id` is in use. Empty until
+    /// the first claim, so a session that never tracks an id allocates nothing.
     used: Vec<u64>,
     count: u64,
     /// Where the search for the next free id starts.
@@ -17,7 +18,7 @@ struct PacketIds {
 }
 
 fn no_ids() -> PacketIds {
-    PacketIds { used: Vec.filled(ID_WORDS, 0u64), count: 0u64, next: 1u16 }
+    PacketIds { used: Vec.new(), count: 0u64, next: 1u16 }
 }
 
 fn id_after(id: u16) -> u16 {
@@ -29,6 +30,7 @@ fn bit_of(id: u16) -> u64 {
 }
 
 fn is_in_use(ids: PacketIds, id: u16) -> bool {
+    if ids.used.is_empty() { return false }
     (ids.used[id.to_u64() / 64u64] & bit_of(id)) != 0u64
 }
 
@@ -37,6 +39,7 @@ fn is_in_use(ids: PacketIds, id: u16) -> bool {
 fn peek_id(ids: PacketIds) -> u16 fails { SessionError } {
     if ids.count >= ID_COUNT { fail SessionError { fault: SessionFault.NoFreePacketId } }
     let id = ids.next
+    if ids.used.is_empty() { return id }
     loop {
         if ids.used[id.to_u64() / 64u64] == FULL_WORD {
             // Nothing free in this word: go on from its last id.
@@ -51,6 +54,7 @@ fn peek_id(ids: PacketIds) -> u16 fails { SessionError } {
 
 /// Marks a free id as in use. The next search starts after it.
 fn claim_id(mut ids: PacketIds, id: u16) {
+    if ids.used.is_empty() { ids.used = Vec.filled(ID_WORDS, 0u64) }
     let word = id.to_u64() / 64u64
     ids.used[word] = ids.used[word] | bit_of(id)
     ids.count = ids.count + 1u64

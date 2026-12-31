@@ -22,6 +22,8 @@ pub struct SessionError {
 
 pub linear struct MqttSession {
     client_id: str,
+    /// Marks the publishes of this session: see `token_of`.
+    token: u64,
     /// Ids of publishes that are still in flight.
     ids: PacketIds,
     /// Ids of inbound QoS 2 publishes whose PUBREL has not arrived.
@@ -60,7 +62,16 @@ pub fn open_as(connect: blood_mqtt.codec.Connect, version: blood_mqtt.codec.Vers
     let wire = blood_mqtt.codec.encode_as(
         blood_mqtt.codec.Packet.Connect { connect: connect.clone() }, version, blood_mqtt.codec.Extras {},
     )?
-    Opened { session: MqttSession { client_id, ids: no_ids(), received: no_ids(), version }, wire }
+    let token = token_of(client_id)
+    Opened { session: MqttSession { client_id, token, ids: no_ids(), received: no_ids(), version }, wire }
+}
+
+/// What a pending publish keeps to name its session, in place of a copy of the
+/// client id. It is derived from the client id, so sessions of one client share
+/// it. The fixed key makes it repeatable; it is not a secret.
+fn token_of(client_id: str) -> u64 {
+    let key = std.crypto.SipKey.from_bytes([0u8; 16])
+    std.crypto.SipKey.hash13(key, std.bytes.of_str(client_id).view_of())
 }
 
 /// `publish_with` without properties.
@@ -101,7 +112,7 @@ pub fn publish_with(
 
     claim_id(mut s.ids, packet_id)
     let pending = InFlightPublish {
-        client_id: s.client_id.clone(),
+        token: s.token,
         id: packet_id,
         wire: wire.clone(),
         version: s.version,
@@ -123,7 +134,7 @@ pub fn publish_exactly_once(
     let wire = publish_wire(s.version, topic, payload, 2u8, retain, packet_id, properties)?
     claim_id(mut s.ids, packet_id)
     let pending = AwaitingPubrec {
-        client_id: s.client_id.clone(),
+        token: s.token,
         id: packet_id,
         wire: wire.clone(),
         version: s.version,
@@ -162,7 +173,7 @@ fn publish_wire(
 pub fn disconnect(move s: MqttSession) -> Disconnected fails { blood_mqtt.codec.CodecError } {
     let count = s.ids.count
     if count > 0u64 { return Disconnected.Busy { session: s, in_flight: count } }
-    let MqttSession { client_id, ids, received, version } = s
+    let MqttSession { client_id, token, ids, received, version } = s
     Disconnected.Closed { wire: blood_mqtt.codec.encode_as(blood_mqtt.codec.Packet.Disconnect, version, blood_mqtt.codec.Extras {})? }
 }
 
@@ -172,6 +183,7 @@ pub fn disconnect(move s: MqttSession) -> Disconnected fails { blood_mqtt.codec.
 /// It lives in memory only.
 pub linear struct SuspendedSession {
     client_id: str,
+    token: u64,
     ids: PacketIds,
     received: PacketIds,
     version: blood_mqtt.codec.Version,
@@ -187,8 +199,8 @@ pub enum Resumed {
 
 /// Call instead of `discard` when the connection is lost and will be resumed.
 pub fn suspend_session(move s: MqttSession) -> SuspendedSession {
-    let MqttSession { client_id, ids, received, version } = s
-    SuspendedSession { client_id, ids, received, version }
+    let MqttSession { client_id, token, ids, received, version } = s
+    SuspendedSession { client_id, token, ids, received, version }
 }
 
 /// Continues `saved` on a new connection, in the protocol version it had. Once
@@ -207,8 +219,8 @@ pub fn resume_session(connect: blood_mqtt.codec.Connect, move saved: SuspendedSe
         blood_mqtt.codec.CodecError { fault } => Option.None,
     }
     let .Some(wire) = move encoded else { return Resumed.Refused { saved } }
-    let SuspendedSession { client_id, ids, received, version } = saved
-    Resumed.Ready { session: MqttSession { client_id, ids, received, version }, wire }
+    let SuspendedSession { client_id, token, ids, received, version } = saved
+    Resumed.Ready { session: MqttSession { client_id, token, ids, received, version }, wire }
 }
 
 /// Forgets inbound QoS 2 ids, for a broker that no longer has the session.
@@ -218,12 +230,12 @@ pub fn forget_received(mut s: MqttSession) {
 
 /// Drops a suspended session that will not be resumed.
 pub fn discard_suspended(move saved: SuspendedSession) {
-    let SuspendedSession { client_id, ids, received, version } = saved
+    let SuspendedSession { client_id, token, ids, received, version } = saved
 }
 
 /// Ends a session whose connection is gone, without building DISCONNECT. Settle
 /// its publishes first (`ack`, `retry`, `abandon` and their QoS 2 forms): none
 /// can be after this.
 pub fn discard(move s: MqttSession) {
-    let MqttSession { client_id, ids, received, version } = s
+    let MqttSession { client_id, token, ids, received, version } = s
 }

@@ -7,6 +7,8 @@ namespace blood_mqtt.transport
 
 /// Most bytes one `recv` asks the transport for.
 const READ_CHUNK: u64 = 16_384u64
+/// The largest buffer `trim` keeps for a connection that is still filling it.
+const KEEP_CAP: u64 = 131_072u64
 
 @derive(Copy)
 pub enum TransportError {
@@ -83,7 +85,7 @@ pub fn Inbox.room(inbox: Inbox, limit: u64) -> u64 {
 /// least the largest packet accepted, or such a packet can never complete.
 ///
 /// The buffer reserves room for the whole read before it knows how much will
-/// arrive, and `trim` gives back one larger than 16 KiB.
+/// arrive; see `trim` for when a large buffer is given back.
 pub fn Inbox.fill_from(mut inbox: Inbox, fd: std.os.Fd, max_bytes: u64, limit: u64) -> Fill
     needs { std.sys.Net }
     fails { TransportError }
@@ -103,11 +105,15 @@ pub fn Inbox.fill_from(mut inbox: Inbox, fd: std.os.Fd, max_bytes: u64, limit: u
 }
 
 /// Gives back a buffer that grew large, once everything in it is decoded.
+/// One of up to 128 KiB that just held more than 16 KiB is kept, so that a busy
+/// connection does not allocate on every read; the next small read frees it.
 pub fn Inbox.trim(mut inbox: Inbox) {
-    if inbox.start == inbox.bytes.len() && inbox.bytes.cap() > READ_CHUNK {
-        inbox.bytes = std.bytes.Bytes.new()
-        inbox.start = 0u64
-    }
+    let held = inbox.bytes.len()
+    let cap = inbox.bytes.cap()
+    if inbox.start != held || cap <= READ_CHUNK { return }
+    if held > READ_CHUNK && cap <= KEEP_CAP { return }
+    inbox.bytes = std.bytes.Bytes.new()
+    inbox.start = 0u64
 }
 
 /// Appends the next read to what is waiting.

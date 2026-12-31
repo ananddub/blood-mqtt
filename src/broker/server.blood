@@ -39,7 +39,8 @@ pub struct ServerOptions {
     max_packet: u64 = 1_048_576u64,
     connect_timeout_ms: u64 = 10_000u64,
     /// Writes that may wait for one connection. Each holds one packet, or the
-    /// QoS 0 messages of one batch. Every place is allocated per connection.
+    /// QoS 0 messages of one batch. Places are allocated as they are first used;
+    /// a power of two is rounded down by one for that (`outbox_capacity`).
     queue: u64 = 128u64,
     redeliver_every_ms: u64 = 500u64,
 }

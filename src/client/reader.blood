@@ -128,6 +128,17 @@ fn dispatch(
     Option.None
 }
 
+/// A PUBLISH payload this large leaves a read buffer worth giving back. Smaller
+/// traffic keeps its buffer, so that it is not allocated again for every read.
+const LARGE_PAYLOAD: u64 = 65_536u64
+
+fn is_large(packet: blood_mqtt.codec.Packet) -> bool {
+    match packet {
+        blood_mqtt.codec.Packet.Publish { publish } => publish.payload.len() >= LARGE_PAYLOAD,
+        _ => false,
+    }
+}
+
 fn read_loop(
     max_packet: u64,
     link: Link,
@@ -136,11 +147,19 @@ fn read_loop(
     stop: std.tasks.CancelSource,
 ) needs { blood_mqtt.transport.Transport } {
     let received = blood_mqtt.transport.Inbox.new()
+    let oversized = false
     loop {
         let problem: Option<End> = try {
             try {
                 let got = blood_mqtt.transport.recv_as(mut received, max_packet, link.version)?
                 let blood_mqtt.transport.Received { packet, extras, version } = got
+                if is_large(packet) { oversized = true }
+                // Before `dispatch`, which may wait a long time for `inbox`.
+                // Only an emptied buffer can be given back.
+                if oversized && received.len() == 0u64 {
+                    received.trim()
+                    oversized = false
+                }
                 dispatch(move packet, move extras, link, inbox, notices)
             } catch {
                 blood_mqtt.codec.CodecError { fault } => Option.Some(End.Protocol { fault }),

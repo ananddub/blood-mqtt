@@ -38,8 +38,8 @@ fn decode_connect(mut r: Reader, body: [u8], any_level: bool) -> (Connect, Versi
     if has_will {
         let will_properties: Vec<Property> = Vec.new()
         if v5 { will_properties = read_properties(mut r, body, IN_WILL)? }
-        let topic = read_string(mut r, body)?
-        malformed_unless(is_valid_topic_name(topic))?
+        let topic = read_topic(mut r, body)?
+        malformed_unless(!topic.is_empty())?
         let message = read_binary(mut r, body)?
         will = .Some(Will { topic, message, qos: will_qos, retain: will_retain, properties: will_properties })
     }
@@ -66,13 +66,13 @@ fn decode_publish(mut r: Reader, body: [u8], flags: u8, version: Version) -> Pub
     malformed_unless(qos != 3u8)?
     malformed_unless(qos > 0u8 || !dup)?
 
-    let topic = read_string(mut r, body)?
+    let topic = read_topic(mut r, body)?
     let packet_id = 0u16
     if qos > 0u8 { packet_id = read_packet_id(mut r, body)? }
     let properties: Vec<Property> = Vec.new()
     if version.is_v5() { properties = read_properties(mut r, body, IN_PUBLISH)? }
     let aliased = topic.is_empty() && topic_alias(properties).is_some()
-    malformed_unless(aliased || is_valid_topic_name(topic))?
+    malformed_unless(aliased || !topic.is_empty())?
     let payload = read_exact(mut r, body, left(r, body))?
 
     Publish { topic, payload, qos, retain: (flags & 0x01u8) != 0u8, dup, packet_id, properties }
