@@ -5,46 +5,54 @@
 <h1 align="center">blood-mqtt</h1>
 
 <p align="center">
-  <strong>An MQTT 3.1.1 and 5.0 broker and client library written in Blood.</strong><br/>
-  QoS 0/1/2 · TCP, TLS/mTLS and WebSocket · Topic ACL and rate limiting · Prometheus metrics
+  <strong>A small, fast MQTT 3.1.1 and 5.0 broker and client library written in Blood.</strong><br/>
+  1.1 MB binary · ~1 MiB idle in Docker · 3.1–3.8M msg/s fan-out on one core
 </p>
 
 ---
 
-## Specifications
+## Features
 
-| | |
-|---|---|
-| **Protocols** | MQTT 3.1.1 and 5.0, QoS 0, 1 and 2 |
-| **Throughput** | 3.1–3.8M msg/s QoS 0 fan-out on 1 CPU core |
-| **Memory** | ~4.3 MiB resident when idle with no clients |
-| **Transports** | TCP, TLS, mutual TLS, WebSocket |
-| **Access control** | Topic ACL, publish rate limiting |
-| **Observability** | Prometheus `GET /metrics` |
-| **Scaling** | One event loop by default, or one per CPU (`--shards 0`) |
-| **Size** | 1.1 MB binary, 15.4 MB container image |
+- **Protocol:** MQTT 3.1.1 and 5.0 with QoS 0, 1 and 2, retained messages, wills
+  and session expiry.
+- **Transports:** TCP, TLS, mutual TLS and WebSocket.
+- **Control:** topic ACL, per-connection publish rate limiting and connection
+  limits.
+- **Operations:** Prometheus `GET /metrics`, one event loop by default or one per
+  CPU (`--shards 0`), and a container image with no shell or package manager.
 
-## Benchmark
-
-QoS 0 fan-out on 1 CPU core and 1 GB RAM, measured with
-[`emqtt-bench`](https://github.com/emqx/emqtt-bench) over host networking:
-200 subscribers, 20 publishers, 50,000 published messages (10 million
-deliveries).
+## Footprint and performance
 
 | Metric | Result |
 |---|---|
-| Peak delivery rate | 3.11M – 3.83M msg/s |
-| Peak memory (`VmHWM`) | 135 – 141 MiB |
+| QoS 0 fan-out, 1 CPU core | 3.11M – 3.83M msg/s |
+| Idle memory in Docker (`docker stats`) | ~1 MiB |
+| Idle resident set, native or in Docker (`VmRSS`) | 4.33 MiB |
+| Peak memory under the benchmark load (`VmHWM`) | 135 – 141 MiB |
+| Binary (`--release --lto full`) | 1.1 MB |
+| Container image | 15.4 MB |
 
-Results depend on hardware, payload and subscriber count.
+Idle figures are for one event loop with no clients. `docker stats` counts the
+memory charged to the container; the resident set also includes shared library
+pages.
+
+### Benchmark method
+
+[`emqtt-bench`](https://github.com/emqx/emqtt-bench) over host networking, with
+the broker limited to 1 CPU core and 1 GB RAM: 200 subscribers, 20 publishers
+and 50,000 published QoS 0 messages (10 million deliveries). The throughput
+figure is the peak rate. Results depend on hardware, payload and subscriber
+count.
 
 ## Requirements
 
 Building from source needs Blood 0.0.28 or later and OpenSSL 3.0 or later
 (`libssl`, `libcrypto`). The Docker build needs neither on the host.
 
-## Docker
+## Quick start
 
+    git clone https://github.com/ananddub/blood-mqtt.git
+    cd blood-mqtt
     docker build -t dubeyanand/blood-mqtt:latest .
     docker run --rm --init -p 1883:1883 dubeyanand/blood-mqtt:latest
     docker run --rm dubeyanand/blood-mqtt:latest demo
@@ -217,3 +225,7 @@ version. `*_helpers_test.blood` holds shared test code.
   their loopback relay is bounded by the ephemeral port range, about 28,000.
 - Deadlines are kept in time buckets, so idle clients are not scanned. A million
   has not been tried.
+
+## License
+
+[MIT](LICENSE)
