@@ -1,0 +1,67 @@
+// Broker configuration and username/password authentication.
+namespace blood_mqtt.broker
+
+pub struct User {
+    name: str,
+    password: Vec<u8>,
+}
+
+pub struct Config {
+    /// With no users and `allow_anonymous` false, the broker is open. Once
+    /// there is a user, a CONNECT must name one unless `allow_anonymous`.
+    users: Vec<User> = Vec.new(),
+    allow_anonymous: bool = false,
+    /// How long a QoS 1 message waits for PUBACK before it is sent again.
+    retry_ns: u64 = 10_000_000_000u64,
+    /// QoS 1 messages awaiting PUBACK per client; the rest queue behind them.
+    max_inflight: u64 = 32u64,
+    /// QoS 1 messages queued behind the window, per client. More are dropped.
+    max_queued: u64 = 1000u64,
+    /// Stored and connected sessions together.
+    max_sessions: u64 = 1000u64,
+    max_retained: u64 = 1000u64,
+}
+
+const ACCEPTED: u8 = 0u8
+const ID_REJECTED: u8 = 2u8
+const UNAVAILABLE: u8 = 3u8
+const BAD_CREDENTIALS: u8 = 4u8
+const NOT_AUTHORIZED: u8 = 5u8
+
+/// Looks at every byte of `given`, so the time taken does not tell how much of
+/// a password was right.
+fn same_secret(given: [u8], stored: [u8]) -> bool {
+    let difference: u64 = if given.len() == stored.len() { 0u64 } else { 1u64 }
+    for i in 0u64..given.len() {
+        let other: u8 = if i < stored.len() { stored[i] } else { 0u8 }
+        if given[i] != other { difference = difference + 1u64 }
+    }
+    difference == 0u64
+}
+
+/// The CONNACK return code the credentials of `connect` earn.
+fn authenticate(config: Config, connect: blood_mqtt.codec.Connect) -> u8 {
+    if config.users.is_empty() { return ACCEPTED }
+    if connect.username is .Some(name) {
+        for user in config.users {
+            if user.name != name { continue }
+            if connect.password is .Some(secret) {
+                if same_secret(secret, user.password) { return ACCEPTED }
+            }
+        }
+        return BAD_CREDENTIALS
+    }
+    if config.allow_anonymous { ACCEPTED } else { NOT_AUTHORIZED }
+}
+
+/// A 3.1.1 CONNACK code as the 5.0 reason code that means the same.
+pub fn v5_reason(code: u8) -> u8 {
+    match code {
+        1u8 => blood_mqtt.codec.REASON_UNSUPPORTED_VERSION,
+        2u8 => blood_mqtt.codec.REASON_CLIENT_ID_NOT_VALID,
+        3u8 => blood_mqtt.codec.REASON_SERVER_UNAVAILABLE,
+        4u8 => blood_mqtt.codec.REASON_BAD_CREDENTIALS,
+        5u8 => blood_mqtt.codec.REASON_NOT_AUTHORIZED,
+        _ => code,
+    }
+}

@@ -1,0 +1,159 @@
+// Run: blood test -k transport
+namespace blood_mqtt.transport
+
+const LIMIT: u64 = 1_048_576u64
+
+const PINGREQ: [u8; 2] = [0xC0u8, 0x00u8]
+const PINGRESP: [u8; 2] = [0xD0u8, 0x00u8]
+/// PUBACK for packet id 7.
+const PUBACK_7: [u8; 4] = [0x40u8, 0x02u8, 0x00u8, 0x07u8]
+
+fn is_puback(packet: blood_mqtt.codec.Packet, wanted: u16) -> bool {
+    match packet {
+        blood_mqtt.codec.Packet.Puback { packet_id } => packet_id == wanted,
+        _ => false,
+    }
+}
+
+fn is_pingresp(packet: blood_mqtt.codec.Packet) -> bool {
+    match packet {
+        blood_mqtt.codec.Packet.Pingresp => true,
+        _ => false,
+    }
+}
+
+/// The transport error `recv_packet` fails with, if it fails with one.
+fn recv_error(mut inbox: Inbox) -> Option<TransportError> needs { Transport } {
+    try {
+        let _ignored = recv_packet(mut inbox, LIMIT)?
+        .None
+    } catch {
+        TransportError.Closed => .Some(TransportError.Closed),
+        TransportError.Truncated => .Some(TransportError.Truncated),
+        TransportError.TimedOut | TransportError.Failed { .. } => .None,
+        blood_mqtt.codec.CodecError { .. } => .None,
+    }
+}
+
+test "transport mock: send_packet writes the encoded bytes" {
+    provide { MockTransport } {
+        send_packet(blood_mqtt.codec.Packet.Pingreq)?
+        send_packet(blood_mqtt.codec.Packet.Puback { packet_id: 7u16 })?
+        let sent = MockControl.sent()
+        assert std.bytes.eq(sent, [0xC0u8, 0x00u8, 0x40u8, 0x02u8, 0x00u8, 0x07u8])
+    }
+}
+
+test "transport mock: a packet split into single bytes is reassembled" {
+    provide { MockTransport } {
+        for i in 0u64..4u64 { MockControl.feed(PUBACK_7[i..i + 1u64]) }
+        let inbox = Inbox.new()
+        assert is_puback(recv_packet(mut inbox, LIMIT)?, 7u16)
+        assert inbox.len() == 0u64
+    }
+}
+
+test "transport mock: two packets in one read come out one at a time" {
+    provide { MockTransport } {
+        MockControl.feed([0x40u8, 0x02u8, 0x00u8, 0x07u8, 0xD0u8, 0x00u8])
+        let inbox = Inbox.new()
+        assert is_puback(recv_packet(mut inbox, LIMIT)?, 7u16)
+        assert inbox.len() == 2u64
+        assert is_pingresp(recv_packet(mut inbox, LIMIT)?)
+        assert recv_error(mut inbox) is .Some(.Closed)
+    }
+}
+
+test "transport mock: a payload larger than one read arrives whole" {
+    provide { MockTransport } {
+        let payload = Vec.filled<u8>(10_000u64, 0x5Au8)
+        send_packet(blood_mqtt.codec.Packet.Publish {
+            publish: blood_mqtt.codec.Publish {
+                topic: "a/b",
+                payload: move payload,
+                qos: 0u8,
+                retain: false,
+                dup: false,
+                packet_id: 0u16,
+            },
+        })?
+        let wire = MockControl.sent()
+        MockControl.feed(wire)
+        let inbox = Inbox.new()
+        match recv_packet(mut inbox, LIMIT)? {
+            blood_mqtt.codec.Packet.Publish { publish } => assert publish.payload.len() == 10_000u64,
+            _ => assert false,
+        }
+        assert inbox.len() == 0u64
+    }
+}
+
+test "transport mock: close inside a packet is Truncated" {
+    provide { MockTransport } {
+        MockControl.feed(PUBACK_7[0u64..3u64])
+        MockControl.hang_up()
+        let inbox = Inbox.new()
+        assert recv_error(mut inbox) is .Some(.Truncated)
+    }
+}
+
+test "transport mock: sending after a close fails" {
+    provide { MockTransport } {
+        Transport.shutdown()?
+        assert MockControl.is_shut_down()
+        let closed = try {
+            Transport.send(PINGREQ)?
+            false
+        } catch {
+            TransportError.Closed => true,
+            TransportError.Truncated | TransportError.TimedOut | TransportError.Failed { .. } => false,
+        }
+        assert closed
+        assert MockControl.sent().is_empty()
+    }
+}
+
+test "transport tcp: packets cross a loopback socket, then close" {
+    provide { std.sys.Net.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = dial(std.sys.SocketAddr.localhost(port), .None)?
+
+        // The listener's backlog holds the dial and its data until `accept`, so
+        // one thread can play both ends.
+        provide { TcpTransport(move client) } {
+            send_packet(blood_mqtt.codec.Packet.Pingreq)?
+            send_packet(blood_mqtt.codec.Packet.Puback { packet_id: 7u16 })?
+            Transport.shutdown()?
+
+            let server = std.sys.Net.accept(listener)?
+            // The inner layer takes over `Transport`: this is the server end.
+            provide { TcpTransport(move server) } {
+                let inbox = Inbox.new()
+                match recv_packet(mut inbox, LIMIT)? {
+                    blood_mqtt.codec.Packet.Pingreq => {}
+                    _ => assert false,
+                }
+                assert is_puback(recv_packet(mut inbox, LIMIT)?, 7u16)
+                assert recv_error(mut inbox) is .Some(.Closed)
+            }
+        }
+    }
+}
+
+test "transport mock: buffered_as takes what one read brought, without reading" {
+    provide { MockTransport } {
+        // Two whole packets and the first byte of a third.
+        MockControl.feed([0x40u8, 0x02u8, 0x00u8, 0x07u8, 0xD0u8, 0x00u8, 0x40u8])
+        MockControl.feed([0x02u8, 0x00u8, 0x07u8])
+        let inbox = Inbox.new()
+        let first = recv_as(mut inbox, LIMIT, blood_mqtt.codec.Version.V311)?
+        assert is_puback(first.packet, 7u16)
+        assert buffered_as(mut inbox, LIMIT, blood_mqtt.codec.Version.V311)? is .Some(_)
+        assert buffered_as(mut inbox, LIMIT, blood_mqtt.codec.Version.V311)? is .None
+        assert inbox.len() == 1u64
+        assert is_puback(recv_packet(mut inbox, LIMIT)?, 7u16)
+        assert inbox.len() == 0u64
+    }
+}

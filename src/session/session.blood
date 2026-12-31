@@ -1,0 +1,158 @@
+// The client side of one MQTT connection.
+//
+// `MqttSession` is linear: the compiler refuses code that drops it, so every
+// session ends in `disconnect`. The session only builds bytes; the caller does
+// the network I/O.
+//
+// The result types (`Opened`, `Sent`, `Disconnected`, ...) are deliberately not
+// declared `linear`: that would seal them to this namespace. They still have to
+// be consumed, because they hold a linear value.
+namespace blood_mqtt.session
+
+@derive(Copy)
+pub enum SessionFault {
+    /// All 65535 packet ids belong to unacknowledged publishes.
+    NoFreePacketId,
+}
+
+@derive(Copy)
+pub struct SessionError {
+    fault: SessionFault,
+}
+
+pub linear struct MqttSession {
+    client_id: str,
+    /// Where the search for the next free packet id starts.
+    next_id: u16,
+    /// Ids of publishes that are still in flight.
+    in_use: Vec<u16>,
+    /// The protocol version PUBLISH and DISCONNECT are encoded in.
+    version: blood_mqtt.codec.Version,
+}
+
+/// A new session and the CONNECT bytes to send.
+pub struct Opened {
+    session: MqttSession,
+    wire: Vec<u8>,
+}
+
+pub enum Sent {
+    /// QoS 0: send it and forget it.
+    Untracked { wire: Vec<u8> },
+    /// QoS 1: send it, then `ack` or `retry` the pending publish.
+    Tracked { wire: Vec<u8>, pending: InFlightPublish },
+}
+
+pub enum Disconnected {
+    /// The session is over; send these DISCONNECT bytes.
+    Closed { wire: Vec<u8> },
+    /// Publishes are still in flight, so the session is handed back.
+    Busy { session: MqttSession, in_flight: u64 },
+}
+
+/// `open_as` for MQTT 3.1.1.
+pub fn open(connect: blood_mqtt.codec.Connect) -> Opened fails { blood_mqtt.codec.CodecError } {
+    open_as(connect, blood_mqtt.codec.Version.V311)?
+}
+
+pub fn open_as(connect: blood_mqtt.codec.Connect, version: blood_mqtt.codec.Version) -> Opened fails { blood_mqtt.codec.CodecError } {
+    let client_id = connect.client_id.clone()
+    let wire = blood_mqtt.codec.encode_as(
+        blood_mqtt.codec.Packet.Connect { connect: connect.clone() }, version, blood_mqtt.codec.Extras {},
+    )?
+    Opened { session: MqttSession { client_id, next_id: 1u16, in_use: Vec.new(), version }, wire }
+}
+
+fn id_after(id: u16) -> u16 {
+    // Packet id 0 is not allowed on the wire.
+    if id == 65535u16 { 1u16 } else { id + 1u16 }
+}
+
+fn is_in_use(s: MqttSession, id: u16) -> bool {
+    for i in 0u64..s.in_use.len() {
+        if s.in_use[i] == id { return true }
+    }
+    false
+}
+
+fn free_id(s: MqttSession) -> u16 fails { SessionError } {
+    if s.in_use.len() >= 65535u64 { fail SessionError { fault: SessionFault.NoFreePacketId } }
+    let id = s.next_id
+    loop {
+        if !is_in_use(s, id) { break }
+        id = id_after(id)
+    }
+    id
+}
+
+fn release_id(mut s: MqttSession, id: u16) {
+    for i in 0u64..s.in_use.len() {
+        if s.in_use[i] == id {
+            // Order does not matter: move the last id into the gap.
+            s.in_use[i] = s.in_use[s.in_use.len() - 1u64]
+            s.in_use.truncate(s.in_use.len() - 1u64)
+            return
+        }
+    }
+}
+
+/// `publish_with` without properties.
+pub fn publish(mut s: MqttSession, topic: str, payload: [u8], qos: u8, retain: bool) -> Sent
+    fails { SessionError, blood_mqtt.codec.CodecError }
+{
+    publish_with(mut s, topic, payload, qos, retain, [])?
+}
+
+/// Builds a PUBLISH. `properties` are 5.0 only: a 3.1.1 session does not send
+/// them. QoS 2 is refused by the codec as `Unsupported`.
+/// On failure the session is unchanged.
+pub fn publish_with(
+    mut s: MqttSession,
+    topic: str,
+    payload: [u8],
+    qos: u8,
+    retain: bool,
+    properties: [blood_mqtt.codec.Property],
+) -> Sent fails { SessionError, blood_mqtt.codec.CodecError } {
+    let kept: Vec<blood_mqtt.codec.Property> = Vec.new()
+    for i in 0u64..properties.len() { kept.push(properties[i].clone()) }
+    let packet_id = 0u16
+    if qos == 1u8 { packet_id = free_id(s)? }
+    let message = blood_mqtt.codec.Publish {
+        topic: topic.clone(),
+        payload: payload.to_vec(),
+        qos,
+        retain,
+        dup: false,
+        packet_id,
+        properties: kept,
+    }
+    let wire = blood_mqtt.codec.encode_as(
+        blood_mqtt.codec.Packet.Publish { publish: message.clone() }, s.version, blood_mqtt.codec.Extras {},
+    )?
+    if qos == 0u8 { return Sent.Untracked { wire } }
+
+    s.in_use.push(packet_id)
+    s.next_id = id_after(packet_id)
+    let pending = InFlightPublish {
+        client_id: s.client_id.clone(),
+        message,
+        wire: wire.clone(),
+        retries: 0u64,
+    }
+    Sent.Tracked { wire, pending }
+}
+
+/// Ends the session, unless publishes are still in flight.
+pub fn disconnect(move s: MqttSession) -> Disconnected fails { blood_mqtt.codec.CodecError } {
+    let count = s.in_use.len()
+    if count > 0u64 { return Disconnected.Busy { session: s, in_flight: count } }
+    let MqttSession { client_id, next_id, in_use, version } = s
+    Disconnected.Closed { wire: blood_mqtt.codec.encode_as(blood_mqtt.codec.Packet.Disconnect, version, blood_mqtt.codec.Extras {})? }
+}
+
+/// Ends a session whose connection is gone, without building DISCONNECT. Settle
+/// its publishes first (`ack`, `retry` or `abandon`): none can be after this.
+pub fn discard(move s: MqttSession) {
+    let MqttSession { client_id, next_id, in_use, version } = s
+}

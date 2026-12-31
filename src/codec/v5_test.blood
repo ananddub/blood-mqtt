@@ -1,0 +1,138 @@
+// MQTT 5.0 codec. Run: blood test -k "mqtt5 codec"
+namespace blood_mqtt.codec
+
+/// Encodes, decodes and encodes again: true when both encodings are the same
+/// bytes and the decoder consumed them all.
+fn round_trips(packet: Packet, move extras: Extras) -> bool {
+    try {
+        let wire = encode_as(packet, Version.V5, extras)?
+        match decode_as(wire, LIMIT, Version.V5)? {
+            Framed.NeedMore => false,
+            Framed.Complete { packet, extras, version, used } =>
+                version.is_v5() && used == wire.len() && same(encode_as(packet, Version.V5, extras)?, wire),
+        }
+    } catch {
+        CodecError { fault } => false,
+    }
+}
+
+fn encodes_to(packet: Packet, move extras: Extras, expected: [u8]) -> bool {
+    try { same(encode_as(packet, Version.V5, extras)?, expected) } catch {
+        CodecError { fault } => false,
+    }
+}
+
+fn refused5(input: [u8]) -> bool {
+    try {
+        let _ignored = decode_as(input, LIMIT, Version.V5)?
+        false
+    } catch {
+        CodecError { fault } => true,
+    }
+}
+
+fn hi_message() -> Publish {
+    Publish {
+        topic: "a/b", payload: [1u8, 2u8], qos: 1u8, retain: false, dup: false, packet_id: 7u16,
+        properties: [
+            Property.PayloadFormat { value: 1u8 },
+            Property.MessageExpiry { seconds: 60u32 },
+            Property.ContentType { value: "text/plain" },
+            Property.ResponseTopic { value: "reply/to" },
+            Property.CorrelationData { value: [9u8, 8u8] },
+            Property.UserProperty { name: "k", value: "v" },
+            Property.UserProperty { name: "k", value: "w" },
+        ],
+    }
+}
+
+test "mqtt5 codec: CONNECT bytes and version detection" {
+    let connect = Connect {
+        client_id: "c", clean_session: true, keep_alive: 30u16, will: .None,
+        username: .None, password: .None,
+        properties: [Property.SessionExpiry { seconds: 10u32 }],
+    }
+    assert encodes_to(Packet.Connect { connect }, Extras {}, [
+        0x10u8, 19u8, 0u8, 4u8, 0x4Du8, 0x51u8, 0x54u8, 0x54u8, 5u8, 2u8, 0u8, 30u8,
+        5u8, 0x11u8, 0u8, 0u8, 0u8, 10u8, 0u8, 1u8, 0x63u8,
+    ])
+}
+
+test "mqtt5 codec: CONNECT with will properties round trips, 3.1.1 decoder refuses it" {
+    let connect = Connect {
+        client_id: "c", clean_session: false, keep_alive: 0u16,
+        will: .Some(Will {
+            topic: "w", message: [1u8], qos: 1u8, retain: true,
+            properties: [Property.WillDelay { seconds: 5u32 }],
+        }),
+        username: .None, password: .Some([2u8]),
+        properties: [Property.ReceiveMaximum { value: 3u16 }, Property.MaximumPacketSize { value: 512u32 }],
+    }
+    assert round_trips(Packet.Connect { connect: connect.clone() }, Extras {})
+    let level_refused = try {
+        let wire = encode_as(Packet.Connect { connect }, Version.V5, Extras {})?
+        // Detected from the packet, whatever version the caller assumed.
+        let detected = match decode_as(wire, LIMIT, Version.V311)? {
+            Framed.NeedMore => false,
+            Framed.Complete { packet, extras, version, used } => version.is_v5(),
+        }
+        assert detected
+        fails_with(wire, Fault.BadProtocolLevel)
+    } catch {
+        CodecError { fault } => false,
+    }
+    assert level_refused
+}
+
+test "mqtt5 codec: PUBLISH and the acknowledgements round trip" {
+    assert round_trips(Packet.Publish { publish: hi_message() }, Extras {})
+    assert round_trips(Packet.Connack { session_present: true, return_code: 0u8 }, Extras {
+        properties: [
+            Property.AssignedClientId { value: "auto-1" },
+            Property.ServerKeepAlive { seconds: 9u16 },
+            Property.ReasonString { value: "ok" },
+        ],
+    })
+    assert round_trips(Packet.Puback { packet_id: 7u16 }, Extras {})
+    assert round_trips(Packet.Puback { packet_id: 7u16 }, Extras { reason_code: REASON_NO_MATCHING_SUBSCRIBERS })
+    assert round_trips(Packet.Puback { packet_id: 7u16 }, Extras {
+        reason_code: REASON_QUOTA_EXCEEDED,
+        properties: [Property.ReasonString { value: "full" }],
+    })
+    assert round_trips(
+        Packet.Subscribe { packet_id: 2u16, subscriptions: [Subscription { filter: "a/#", qos: 1u8 }] },
+        Extras { options: [NO_LOCAL | RETAIN_NEVER], properties: [Property.SubscriptionIdentifier { value: 200u64 }] },
+    )
+    assert round_trips(Packet.Suback { packet_id: 2u16, return_codes: [1u8, REASON_NOT_AUTHORIZED] }, Extras {})
+    assert round_trips(Packet.Unsubscribe { packet_id: 3u16, filters: ["a/#", "b"] }, Extras {
+        properties: [Property.UserProperty { name: "n", value: "v" }],
+    })
+    assert round_trips(Packet.Unsuback { packet_id: 3u16 }, Extras {
+        reason_codes: [REASON_SUCCESS, REASON_NO_SUBSCRIPTION_EXISTED],
+    })
+    assert round_trips(Packet.Disconnect, Extras {})
+    assert round_trips(Packet.Disconnect, Extras {
+        reason_code: REASON_DISCONNECT_WITH_WILL,
+        properties: [Property.SessionExpiry { seconds: 1u32 }],
+    })
+}
+
+test "mqtt5 codec: short forms mean success" {
+    assert encodes_to(Packet.Puback { packet_id: 7u16 }, Extras {}, [0x40u8, 2u8, 0u8, 7u8])
+    assert encodes_to(Packet.Disconnect, Extras {}, [0xE0u8, 0u8])
+}
+
+test "mqtt5 codec: bad properties and reason codes are refused" {
+    // A property that PUBACK may not carry (Server Keep Alive).
+    assert refused5([0x40u8, 7u8, 0u8, 1u8, 0u8, 3u8, 0x13u8, 0u8, 1u8])
+    // Session Expiry twice.
+    assert refused5([0xE0u8, 12u8, 0u8, 10u8, 0x11u8, 0u8, 0u8, 0u8, 1u8, 0x11u8, 0u8, 0u8, 0u8, 1u8])
+    // Unknown property id.
+    assert refused5([0xE0u8, 3u8, 0u8, 1u8, 0x7Fu8])
+    // A property block longer than the packet.
+    assert refused5([0xE0u8, 3u8, 0u8, 9u8, 0x11u8])
+    // Not a PUBACK reason code.
+    assert refused5([0x40u8, 3u8, 0u8, 1u8, 0x01u8])
+    // Reserved subscription option bits.
+    assert refused5([0x82u8, 7u8, 0u8, 1u8, 0u8, 0u8, 1u8, 0x61u8, 0x40u8])
+}

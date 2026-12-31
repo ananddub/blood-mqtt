@@ -1,0 +1,253 @@
+// Packet -> bytes.
+//
+// Every packet is: [type:4 bits | flags:4 bits] [remaining length] [body].
+// The body is built first so that its length is known.
+namespace blood_mqtt.codec
+
+fn malformed_unless(ok: bool) fails { CodecError } {
+    if !ok { fail CodecError { fault: Fault.Malformed } }
+}
+
+/// Binary data and strings are prefixed with a 2-byte big-endian length.
+fn push_binary(mut out: std.bytes.Bytes, data: [u8]) fails { CodecError } {
+    if data.len() > 65535u64 { fail CodecError { fault: Fault.TooLarge } }
+    out.push_u16_be(data.len().to_u16())
+    out.push_bytes(data)
+}
+
+fn push_string(mut out: std.bytes.Bytes, text: str) fails { CodecError } {
+    // MQTT forbids U+0000 inside strings.
+    malformed_unless(!text.contains("\0"))?
+    if text.len() > 65535u64 { fail CodecError { fault: Fault.TooLarge } }
+    out.push_u16_be(text.len().to_u16())
+    out.push_str(text)
+}
+
+fn push_packet_id(mut out: std.bytes.Bytes, id: u16) fails { CodecError } {
+    malformed_unless(id != 0u16)?
+    out.push_u16_be(id)
+}
+
+/// Fixed header followed by the body.
+fn frame(first_byte: u8, body: std.bytes.Bytes) -> Vec<u8> fails { CodecError } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(first_byte)
+    push_varint(mut out, body.len())?
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn encode_connect(c: Connect, version: Version) -> Vec<u8> fails { CodecError } {
+    let v5 = version.is_v5()
+    let flags = 0u8
+    if c.clean_session { flags = flags | 0x02u8 }
+    if c.will is .Some(will) {
+        malformed_unless(will.qos <= 2u8 && is_valid_topic_name(will.topic))?
+        flags = flags | 0x04u8 | (will.qos << 3u8)
+        if will.retain { flags = flags | 0x20u8 }
+    }
+    // 3.1.1 does not allow a password without a user name; 5.0 does.
+    malformed_unless(v5 || c.username.is_some() || c.password.is_none())?
+    if c.password.is_some() { flags = flags | 0x40u8 }
+    if c.username.is_some() { flags = flags | 0x80u8 }
+
+    let body = std.bytes.Bytes.new()
+    push_string(mut body, "MQTT")?
+    body.push_byte(if v5 { 5u8 } else { 4u8 })
+    body.push_byte(flags)
+    body.push_u16_be(c.keep_alive)
+    if v5 { push_properties(mut body, c.properties, IN_CONNECT)? }
+    push_string(mut body, c.client_id)?
+    if c.will is .Some(will) {
+        if v5 { push_properties(mut body, will.properties, IN_WILL)? }
+        push_string(mut body, will.topic)?
+        push_binary(mut body, will.message)?
+    }
+    if c.username is .Some(name) { push_string(mut body, name)? }
+    if c.password is .Some(secret) { push_binary(mut body, secret)? }
+    frame(0x10u8, body)?
+}
+
+fn has_topic_alias(properties: [Property]) -> bool {
+    for i in 0u64..properties.len() {
+        if properties[i] is .TopicAlias { return true }
+    }
+    false
+}
+
+fn encode_publish(p: Publish, version: Version) -> Vec<u8> fails { CodecError } {
+    // In 5.0 a topic alias may stand in for the name.
+    let aliased = version.is_v5() && p.topic.is_empty() && has_topic_alias(p.properties)
+    malformed_unless(p.qos <= 2u8 && (aliased || is_valid_topic_name(p.topic)))?
+    // QoS 0 is never redelivered and has no packet id.
+    malformed_unless(p.qos > 0u8 || (!p.dup && p.packet_id == 0u16))?
+
+    let first = 0x30u8 | (p.qos << 1u8)
+    if p.dup { first = first | 0x08u8 }
+    if p.retain { first = first | 0x01u8 }
+
+    let body = std.bytes.Bytes.new()
+    push_string(mut body, p.topic)?
+    if p.qos > 0u8 { push_packet_id(mut body, p.packet_id)? }
+    if version.is_v5() { push_properties(mut body, p.properties, IN_PUBLISH)? }
+    // The payload is whatever is left; it has no length prefix.
+    body.push_bytes(p.payload)
+    frame(first, body)?
+}
+
+/// Appends a QoS 0 PUBLISH to `out` without building a `Publish`, so fanning a
+/// message out copies it once. False, with `out` untouched, if the packet would
+/// be longer than `max_size`.
+pub fn push_publish_qos0(
+    mut out: std.bytes.Bytes,
+    topic: str,
+    payload: [u8],
+    retain: bool,
+    version: Version,
+    properties: [Property],
+    max_size: u64,
+) -> bool fails { CodecError } {
+    malformed_unless(is_valid_topic_name(topic) && !topic.contains("\0"))?
+    if topic.len() > 65535u64 { fail CodecError { fault: Fault.TooLarge } }
+    let v5 = version.is_v5()
+    let extra = std.bytes.Bytes.new()
+    if v5 && !properties.is_empty() { push_properties(mut extra, properties, IN_PUBLISH)? }
+    // No properties is a length of zero, one byte.
+    let bare = v5 && properties.is_empty()
+    let length: u64 = 2u64 + topic.len() + extra.len() + payload.len() + (if bare { 1u64 } else { 0u64 })
+    if length > MAX_REMAINING_LENGTH { fail CodecError { fault: Fault.TooLarge } }
+    let size = 2u64
+    let rest = length
+    while rest > 127u64 {
+        rest = rest / 128u64
+        size = size + 1u64
+    }
+    if size + length > max_size { return false }
+    out.push_byte(if retain { 0x31u8 } else { 0x30u8 })
+    push_varint(mut out, length)?
+    out.push_u16_be(topic.len().to_u16())
+    out.push_str(topic)
+    if bare { out.push_byte(0u8) }
+    out.push_bytes(extra.view_of())
+    out.push_bytes(payload)
+    true
+}
+
+fn encode_subscribe(packet_id: u16, subscriptions: [Subscription], version: Version, extras: Extras) -> Vec<u8> fails { CodecError } {
+    malformed_unless(subscriptions.len() > 0u64)?
+    let body = std.bytes.Bytes.new()
+    push_packet_id(mut body, packet_id)?
+    if version.is_v5() {
+        push_properties(mut body, extras.properties, IN_SUBSCRIBE)?
+        malformed_unless(extras.options.is_empty() || extras.options.len() == subscriptions.len())?
+    }
+    for i in 0u64..subscriptions.len() {
+        malformed_unless(subscriptions[i].qos <= 2u8 && is_valid_topic_filter(subscriptions[i].filter))?
+        push_string(mut body, subscriptions[i].filter)?
+        let options = 0u8
+        if version.is_v5() && !extras.options.is_empty() { options = extras.options[i] }
+        malformed_unless(is_valid_options(options))?
+        body.push_byte(subscriptions[i].qos | options)
+    }
+    frame(0x82u8, body)?
+}
+
+/// Only the option bits: no QoS, nothing reserved, retain handling below 3.
+fn is_valid_options(options: u8) -> bool {
+    (options & 0xC3u8) == 0u8 && (options & 0x30u8) != 0x30u8
+}
+
+fn encode_unsubscribe(packet_id: u16, filters: [str], version: Version, extras: Extras) -> Vec<u8> fails { CodecError } {
+    malformed_unless(filters.len() > 0u64)?
+    let body = std.bytes.Bytes.new()
+    push_packet_id(mut body, packet_id)?
+    if version.is_v5() { push_properties(mut body, extras.properties, IN_UNSUBSCRIBE)? }
+    for i in 0u64..filters.len() {
+        malformed_unless(is_valid_topic_filter(filters[i]))?
+        push_string(mut body, filters[i])?
+    }
+    frame(0xA2u8, body)?
+}
+
+/// 5.0 lets a reason code and properties that say nothing be left out.
+fn push_reason(mut body: std.bytes.Bytes, place: u8, extras: Extras) fails { CodecError } {
+    if extras.reason_code == REASON_SUCCESS && extras.properties.is_empty() { return }
+    malformed_unless(is_valid_reason(place, extras.reason_code))?
+    body.push_byte(extras.reason_code)
+    if !extras.properties.is_empty() { push_properties(mut body, extras.properties, place)? }
+}
+
+/// PUBACK, PUBREC, PUBREL, PUBCOMP and (in 3.1.1) UNSUBACK carry a packet id,
+/// and in 5.0 possibly a reason.
+fn encode_ack(first_byte: u8, packet_id: u16, version: Version, extras: Extras) -> Vec<u8> fails { CodecError } {
+    let body = std.bytes.Bytes.new()
+    push_packet_id(mut body, packet_id)?
+    if version.is_v5() { push_reason(mut body, first_byte >> 4u8, extras)? }
+    frame(first_byte, body)?
+}
+
+pub fn is_valid_suback_code(code: u8) -> bool {
+    code <= 2u8 || code == SUBACK_FAILURE
+}
+
+/// Encodes for MQTT 3.1.1.
+pub fn encode(packet: Packet) -> Vec<u8> fails { CodecError } {
+    encode_as(packet, Version.V311, Extras {})?
+}
+
+/// Encodes for `version`. 3.1.1 leaves out `extras` and every property. For
+/// CONNECT this also picks the protocol level.
+pub fn encode_as(packet: Packet, version: Version, extras: Extras) -> Vec<u8> fails { CodecError } {
+    let v5 = version.is_v5()
+    let body = std.bytes.Bytes.new()
+    match packet {
+        Packet.Connect { connect } => encode_connect(connect, version)?,
+        Packet.Connack { session_present, return_code } => {
+            let known = if v5 { is_valid_reason(IN_CONNACK, return_code) } else { return_code <= 5u8 }
+            // A refused connection never reports a stored session.
+            malformed_unless(known && (return_code == 0u8 || !session_present))?
+            body.push_byte(if session_present { 1u8 } else { 0u8 })
+            body.push_byte(return_code)
+            if v5 { push_properties(mut body, extras.properties, IN_CONNACK)? }
+            frame(0x20u8, body)?
+        }
+        Packet.Publish { publish } => encode_publish(publish, version)?,
+        Packet.Puback { packet_id } => encode_ack(0x40u8, packet_id, version, extras)?,
+        Packet.Pubrec { packet_id } => encode_ack(0x50u8, packet_id, version, extras)?,
+        // PUBREL is the one acknowledgement with flags 0010.
+        Packet.Pubrel { packet_id } => encode_ack(0x62u8, packet_id, version, extras)?,
+        Packet.Pubcomp { packet_id } => encode_ack(0x70u8, packet_id, version, extras)?,
+        Packet.Subscribe { packet_id, subscriptions } => encode_subscribe(packet_id, subscriptions, version, extras)?,
+        Packet.Suback { packet_id, return_codes } => {
+            malformed_unless(return_codes.len() > 0u64)?
+            push_packet_id(mut body, packet_id)?
+            if v5 { push_properties(mut body, extras.properties, IN_SUBACK)? }
+            for i in 0u64..return_codes.len() {
+                let code = return_codes[i]
+                let known = if v5 { is_valid_reason(IN_SUBACK, code) } else { is_valid_suback_code(code) }
+                malformed_unless(known)?
+                body.push_byte(code)
+            }
+            frame(0x90u8, body)?
+        }
+        Packet.Unsubscribe { packet_id, filters } => encode_unsubscribe(packet_id, filters, version, extras)?,
+        Packet.Unsuback { packet_id } => {
+            push_packet_id(mut body, packet_id)?
+            if v5 {
+                push_properties(mut body, extras.properties, IN_UNSUBACK)?
+                malformed_unless(!extras.reason_codes.is_empty())?
+                for i in 0u64..extras.reason_codes.len() {
+                    malformed_unless(is_valid_reason(IN_UNSUBACK, extras.reason_codes[i]))?
+                    body.push_byte(extras.reason_codes[i])
+                }
+            }
+            frame(0xB0u8, body)?
+        }
+        Packet.Pingreq => frame(0xC0u8, body)?,
+        Packet.Pingresp => frame(0xD0u8, body)?,
+        Packet.Disconnect => {
+            if v5 { push_reason(mut body, IN_DISCONNECT, extras)? }
+            frame(0xE0u8, body)?
+        }
+    }
+}

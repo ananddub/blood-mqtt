@@ -1,0 +1,25 @@
+// Robustness: network input must produce a result or a CodecError, never a trap.
+namespace blood_mqtt.codec
+
+fn survives(input: [u8]) -> bool {
+    try {
+        let _ignored = decode(input, 1_048_576u64)?
+        true
+    } catch {
+        CodecError { fault } => true,
+    }
+}
+
+/// Every header byte, followed by short bodies of repeated filler bytes.
+test "mqtt decode: hostile short inputs never trap" {
+    let fillers: Vec<u8> = [0x00u8, 0x01u8, 0x04u8, 0x23u8, 0x7Fu8, 0x80u8, 0xFFu8]
+    for first in 0u64..256u64 {
+        for length in 0u64..8u64 {
+            for f in 0u64..fillers.len() {
+                let input: Vec<u8> = [first.to_u8(), length.to_u8()]
+                for i in 0u64..length { input.push(fillers[f]) }
+                assert survives(input)
+            }
+        }
+    }
+}

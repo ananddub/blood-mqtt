@@ -1,0 +1,225 @@
+// MQTT 3.1.1 and 5.0 broker, with a subscriber, a publisher and a demo.
+//
+//     blood run                                 a broker on 127.0.0.1:1883
+//     blood run -- broker [port]                the same, on another port
+//     blood run -- demo                         broker, sub and pub in one process
+//     blood run -- sub <filter> [port]          print messages, reconnecting
+//     blood run -- pub <topic> <text> [port]    publish once at QoS 1
+//
+// The broker has no users configured, so anyone who can reach it may connect;
+// it listens on 127.0.0.1 only. External clients may speak MQTT 3.1.1 or
+// 5.0, with QoS 0 or 1.
+namespace blood_mqtt
+
+/// Connections the demo broker serves at once.
+pub const MAX_CLIENTS: u64 = 32_768u64
+const DEFAULT_PORT: u16 = 1883u16
+
+/// Runs an open broker (`blood_mqtt.broker`, default `Config`) on `listener`
+/// until `stop` is cancelled. Its sessions and retained messages end with it.
+pub fn serve(listener: std.os.Fd, stop: std.tasks.CancelSource) needs { std.sys.Net, std.tasks.Tasks } {
+    let broker = std.sync.Mutex.new(blood_mqtt.broker.Broker.new(blood_mqtt.broker.Config { max_sessions: MAX_CLIENTS }))
+    let options = blood_mqtt.broker.ServerOptions { max_connections: MAX_CLIENTS }
+    blood_mqtt.broker.serve(listener, broker, options, stop)
+    std.sync.Mutex.into_inner(move broker).close()
+}
+
+pub fn client_options(client_id: str, move subscriptions: Vec<blood_mqtt.codec.Subscription>) -> blood_mqtt.client.Options {
+    blood_mqtt.client.Options {
+        connect: blood_mqtt.codec.Connect {
+            client_id: client_id.clone(),
+            clean_session: true,
+            keep_alive: 30u16,
+            will: Option.None,
+            username: Option.None,
+            password: Option.None,
+        },
+        subscriptions,
+    }
+}
+
+fn wanting(filter: str) -> Vec<blood_mqtt.codec.Subscription> {
+    [blood_mqtt.codec.Subscription { filter: filter.clone(), qos: 1u8 }]
+}
+
+/// "topic: text" for a PUBLISH.
+fn describe(packet: blood_mqtt.codec.Packet) -> Option<str> {
+    match packet {
+        blood_mqtt.codec.Packet.Publish { publish } => {
+            let text = try { std.text.from_utf8_slice(publish.payload)? } catch {
+                std.Malformed { at } => "(binary)",
+            }
+            Option.Some("${publish.topic}: $text")
+        }
+        _ => Option.None,
+    }
+}
+
+/// The next packet, or `None` after 5 s or once the client has stopped.
+fn next_packet(inbox: std.sync.Channel<blood_mqtt.codec.Packet>) -> Option<blood_mqtt.codec.Packet> {
+    match inbox.recv_timeout(5_000_000_000u64) {
+        .Ok(packet) => Option.Some(packet),
+        .Err(_) => Option.None,
+    }
+}
+
+fn say(line: str) needs { std.sys.Stdio } {
+    let _written = try std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))
+}
+
+/// Publishes `text` once and returns true when the broker acknowledged it.
+pub fn publish_once(port: u16, topic: str, text: str) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let outbox: std.sync.Channel<blood_mqtt.client.Command> = std.sync.Channel.unbounded()
+    let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+    let _queued = outbox.send(blood_mqtt.client.Command.Publish {
+        topic: topic.clone(),
+        payload: std.bytes.of_str(text),
+        qos: 1u8,
+        retain: false,
+    })
+    // A closed outbox stops the client once the PUBACK is in.
+    outbox.close()
+    let stop = std.tasks.CancelSource.new()
+    let report = blood_mqtt.client.run_reconnecting(
+        std.sys.SocketAddr.localhost(port),
+        client_options("blood-mqtt-pub", []),
+        blood_mqtt.client.Reconnect { max_attempts: 5u64 },
+        outbox, inbox, stop,
+    )
+    std.tasks.CancelSource.close(move stop)
+    std.sync.Channel.release(move outbox)
+    std.sync.Channel.release(move inbox)
+    report.connections > 0u64 && report.unacked.is_empty()
+}
+
+/// Prints messages matching `filter` until `count` have arrived (0: for ever).
+fn subscribe(port: u16, filter: str, count: u64) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+    let outbox: std.sync.Channel<blood_mqtt.client.Command> = std.sync.Channel.unbounded()
+    let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+    let stop = std.tasks.CancelSource.new()
+    let options = client_options("blood-mqtt-sub-$filter", wanting(filter))
+    scope {
+        let client = fork {
+            blood_mqtt.client.run_reconnecting(
+                std.sys.SocketAddr.localhost(port), options, blood_mqtt.client.Reconnect {},
+                outbox, inbox, stop,
+            )
+        }
+        let seen = 0u64
+        while count == 0u64 || seen < count {
+            let packet: Option<blood_mqtt.codec.Packet> = try { Option.Some(inbox.recv()?) } catch {
+                std.sync.ChannelClosed => Option.None,
+            }
+            let .Some(got) = packet else { break }
+            if got is .Suback { say("subscribed to $filter") }
+            if describe(got) is .Some(line) {
+                say(line)
+                seen = seen + 1u64
+            }
+        }
+        std.tasks.CancelSource.cancel(stop)
+        let _report = std.tasks.Task.join_ok(move client)
+    }
+    std.tasks.CancelSource.close(move stop)
+    std.sync.Channel.release(move outbox)
+    std.sync.Channel.release(move inbox)
+}
+
+/// Broker, subscriber and publisher in one process.
+fn demo() needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    say("broker on 127.0.0.1:$port")
+
+    let outbox: std.sync.Channel<blood_mqtt.client.Command> = std.sync.Channel.unbounded()
+    let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+    let broker_stop = std.tasks.CancelSource.new()
+    let client_stop = std.tasks.CancelSource.new()
+    let options = client_options("blood-mqtt-sub", wanting("demo/#"))
+
+    scope {
+        let broker = fork { serve(listener, broker_stop) }
+        let subscriber = fork {
+            blood_mqtt.client.run_reconnecting(
+                std.sys.SocketAddr.localhost(port), options, blood_mqtt.client.Reconnect {},
+                outbox, inbox, client_stop,
+            )
+        }
+        // CONNACK, then SUBACK: only now is a publish sure to reach us.
+        let _connack = next_packet(inbox)
+        let _suback = next_packet(inbox)
+        say("subscribed to demo/#")
+        let texts: Vec<str> = ["hello", "from", "blood"]
+        for i in 0u64..texts.len() {
+            if !publish_once(port, "demo/greeting", texts[i]) {
+                say("publish failed")
+                break
+            }
+            let got = next_packet(inbox)
+            let .Some(packet) = got else { break }
+            if describe(packet) is .Some(line) { say("received $line") }
+        }
+        std.tasks.CancelSource.cancel(client_stop)
+        let _report = std.tasks.Task.join_ok(move subscriber)
+        std.tasks.CancelSource.cancel(broker_stop)
+        std.tasks.Task.join_ok(move broker)
+    }
+
+    std.tasks.CancelSource.close(move broker_stop)
+    std.tasks.CancelSource.close(move client_stop)
+    std.sync.Channel.release(move outbox)
+    std.sync.Channel.release(move inbox)
+}
+
+/// `args[i]` as a port, or the default when there is none.
+fn port_at(args: [str], i: u64) -> u16 fails { std.Malformed } {
+    if i >= args.len() { return DEFAULT_PORT }
+    let number = try { std.num.parse_u64(args[i])? } catch {
+        e => 0u64,
+    }
+    if number == 0u64 || number > 65535u64 { fail std.Malformed { at: 0u64 } }
+    number.to_u16()
+}
+
+fn run_command(args: [str]) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let command: str = if args.is_empty() { "broker" } else { args[0].clone() }
+    if command == "demo" {
+        demo()?
+    } else if command == "broker" {
+        let port = port_at(args, 1u64)?
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        say("broker on 127.0.0.1:$port (MQTT 3.1.1 and 5.0), Ctrl+C to stop")
+        // Never cancelled: Ctrl-C ends the process.
+        let stop = std.tasks.CancelSource.new()
+        serve(listener, stop)
+        std.tasks.CancelSource.close(move stop)
+    } else if command == "sub" && args.len() >= 2u64 {
+        subscribe(port_at(args, 2u64)?, args[1], 0u64)
+    } else if command == "pub" && args.len() >= 3u64 {
+        let ok = publish_once(port_at(args, 3u64)?, args[1], args[2])
+        say(if ok { "published" } else { "publish failed" })
+    } else {
+        say("usage: [broker [port]] | demo | sub <filter> [port] | pub <topic> <text> [port]")
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        try {
+            run_command(args)?
+            0u8
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("network error: $path $kind")
+                1u8
+            }
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("bad port number")
+                1u8
+            }
+        }
+    }
+}

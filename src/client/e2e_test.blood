@@ -1,0 +1,205 @@
+// End to end over TCP: the real client against the broker in main.blood, across
+// a broker restart, plus resending after a connection drops before PUBACK.
+//
+// Run: blood test -k "mqtt e2e"
+namespace blood_mqtt.client
+
+/// Short delays, so a test does not sit in a backoff.
+const QUICK: Reconnect = Reconnect { initial_delay_ms: 10u64, max_delay_ms: 50u64 }
+
+/// The next packet, waiting at most 5 s.
+fn arrives(inbox: std.sync.Channel<blood_mqtt.codec.Packet>) -> Option<blood_mqtt.codec.Packet> {
+    match inbox.recv_timeout(5_000_000_000u64) {
+        .Ok(packet) => Option.Some(packet),
+        .Err(_) => Option.None,
+    }
+}
+
+/// True when CONNACK and SUBACK arrive, in that order.
+fn subscribed(inbox: std.sync.Channel<blood_mqtt.codec.Packet>) -> bool {
+    let first = arrives(inbox)
+    let .Some(connack) = first else { return false }
+    let second = arrives(inbox)
+    let .Some(suback) = second else { return false }
+    connack is .Connack && suback is .Suback
+}
+
+/// Drops whatever a stopping broker still sent. It may accept the client's first
+/// redials, so call this while the port is closed.
+fn discard_stale(inbox: std.sync.Channel<blood_mqtt.codec.Packet>) {
+    while inbox.recv_timeout(200_000_000u64) is .Ok(_) {}
+}
+
+fn delivers(inbox: std.sync.Channel<blood_mqtt.codec.Packet>, topic: str, payload: [u8]) -> bool {
+    let next = arrives(inbox)
+    let .Some(packet) = next else { return false }
+    match packet {
+        blood_mqtt.codec.Packet.Publish { publish } =>
+            publish.topic == topic && publish.qos == 1u8 && std.bytes.eq(publish.payload, payload),
+        _ => false,
+    }
+}
+
+fn listen_on(port: u16) -> std.os.Fd needs { std.sys.Net } {
+    try { std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})? } catch {
+        std.sys.IoError { path, kind } => { assert false }
+    }
+}
+
+/// The port `listener` got. It cannot fail here, and a `?` in a test would leave
+/// the linear `listener` behind.
+fn port_of(listener: std.os.Fd) -> u16 needs { std.sys.Net } {
+    try { std.sys.Net.local_port(listener)? } catch {
+        std.sys.IoError { path, kind } => { assert false }
+    }
+}
+
+/// Runs a broker on `port` while publishing `text`, and returns whether the
+/// subscriber behind `inbox` got it. The broker is gone when this returns.
+fn broker_round(listener: std.os.Fd, port: u16, inbox: std.sync.Channel<blood_mqtt.codec.Packet>, text: str) -> bool
+    needs { std.sys.Net, std.tasks.Tasks }
+{
+    let stop = std.tasks.CancelSource.new()
+    let ok = scope {
+        let broker = fork { blood_mqtt.serve(listener, stop) }
+        let result = subscribed(inbox)
+            && blood_mqtt.publish_once(port, "e2e/topic", text)
+            && delivers(inbox, "e2e/topic", std.bytes.of_str(text))
+        std.tasks.CancelSource.cancel(stop)
+        std.tasks.Task.join_ok(move broker)
+        result
+    }
+    std.tasks.CancelSource.close(move stop)
+    ok
+}
+
+test "mqtt e2e: publish reaches a subscriber, also after a broker restart" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let listener = listen_on(0u16)
+        let port = port_of(listener)
+        let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+        let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+        let stop = std.tasks.CancelSource.new()
+        let options = blood_mqtt.client_options("e2e-sub", [blood_mqtt.codec.Subscription { filter: "e2e/+", qos: 1u8 }])
+
+        scope {
+            let client = fork {
+                run_reconnecting(std.sys.SocketAddr.localhost(port), options, QUICK, outbox, inbox, stop)
+            }
+            assert broker_round(listener, port, inbox, "before")
+            std.sys.Net.close_quiet(move listener)
+            discard_stale(inbox)
+
+            // Same port, new broker: it knows nothing of the old subscription.
+            let again = listen_on(port)
+            assert broker_round(again, port, inbox, "after")
+            std.sys.Net.close_quiet(move again)
+
+            std.tasks.CancelSource.cancel(stop)
+            let report = std.tasks.Task.join_ok(move client)
+            assert report.end is .Stopped
+            // More than two if the stopping broker accepted a redial.
+            assert report.connections >= 2u64
+        }
+
+        std.tasks.CancelSource.close(move stop)
+        std.sync.Channel.release(move outbox)
+        std.sync.Channel.release(move inbox)
+    }
+}
+
+/// Accepts one connection, answers CONNECT, and reads one PUBLISH. Acknowledges
+/// it only if `ack`; either way the connection then drops. Returns the payload.
+fn take_one_publish(listener: std.os.Fd, ack: bool) -> Vec<u8> needs { std.sys.Net } {
+    let payload: Vec<u8> = Vec.new()
+    try {
+        let conn: std.os.Fd = std.sys.Net.accept(listener)?
+        provide { blood_mqtt.transport.TcpTransport(move conn) } {
+            let received = blood_mqtt.transport.Inbox.new()
+            let _connect = blood_mqtt.transport.recv_packet(mut received, 65536u64)?
+            blood_mqtt.transport.send_packet(blood_mqtt.codec.Packet.Connack { session_present: false, return_code: 0u8 })?
+            match blood_mqtt.transport.recv_packet(mut received, 65536u64)? {
+                blood_mqtt.codec.Packet.Publish { publish } => {
+                    payload = publish.payload.clone()
+                    if ack {
+                        blood_mqtt.transport.send_packet(blood_mqtt.codec.Packet.Puback { packet_id: publish.packet_id })?
+                        // Wait for DISCONNECT, so the PUBACK is read before the close.
+                        let _bye = blood_mqtt.transport.recv_packet(mut received, 65536u64)?
+                    }
+                }
+                _ => {}
+            }
+        }
+    } catch {
+        e => {}
+    }
+    payload
+}
+
+test "mqtt e2e: an unacknowledged publish is sent again on the next connection" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let listener = listen_on(0u16)
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+        let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+        let _queued = outbox.send(Command.Publish { topic: "t", payload: [42u8], qos: 1u8, retain: false })
+        let stop = std.tasks.CancelSource.new()
+        let options = blood_mqtt.client_options("e2e-pub", [])
+
+        scope {
+            let client = fork {
+                run_reconnecting(std.sys.SocketAddr.localhost(port), options, QUICK, outbox, inbox, stop)
+            }
+            assert std.bytes.eq(take_one_publish(listener, false), [42u8])
+            // Nothing is left on `outbox`: this copy comes from the client's `unacked`.
+            outbox.close()
+            assert std.bytes.eq(take_one_publish(listener, true), [42u8])
+            let report = std.tasks.Task.join_ok(move client)
+            assert report.end is .Stopped
+            assert report.unacked.is_empty()
+            assert report.connections == 2u64
+        }
+
+        std.tasks.CancelSource.close(move stop)
+        std.sync.Channel.release(move outbox)
+        std.sync.Channel.release(move inbox)
+    }
+}
+
+test "mqtt e2e: gives up after max_attempts, keeping what was queued" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        // A port that was just free: nothing listens on it.
+        let listener = listen_on(0u16)
+        let port = port_of(listener)
+        std.sys.Net.close_quiet(move listener)
+        let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+        let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+        let _queued = outbox.send(Command.Publish { topic: "t", payload: [1u8], qos: 1u8, retain: false })
+        let stop = std.tasks.CancelSource.new()
+
+        let report = run_reconnecting(
+            std.sys.SocketAddr.localhost(port),
+            blood_mqtt.client_options("e2e-none", []),
+            Reconnect { initial_delay_ms: 1u64, max_attempts: 3u64 },
+            outbox, inbox, stop,
+        )
+        assert report.end is .Io
+        assert report.connections == 0u64
+        assert outbox.len() == 1u64
+
+        std.tasks.CancelSource.close(move stop)
+        std.sync.Channel.release(move outbox)
+        std.sync.Channel.release(move inbox)
+    }
+}
+
+test "mqtt e2e: backoff doubles up to the limit, and only transient ends retry" {
+    assert next_delay(100u64, 30_000u64) == 200u64
+    assert next_delay(20_000u64, 30_000u64) == 30_000u64
+    assert next_delay(30_000u64, 30_000u64) == 30_000u64
+    assert is_retryable(End.Closed)
+    assert is_retryable(End.Refused { return_code: 3u8 })
+    assert !is_retryable(End.Refused { return_code: 5u8 })
+    assert !is_retryable(End.Stopped)
+}

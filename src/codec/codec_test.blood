@@ -1,0 +1,266 @@
+// Unit tests. Expected bytes are written out from the MQTT 3.1.1 layout.
+//
+// Run: blood test -k mqtt
+namespace blood_mqtt.codec
+
+const LIMIT: u64 = 1_048_576u64
+
+fn same(a: [u8], b: [u8]) -> bool {
+    std.bytes.eq(a, b)
+}
+
+/// Decodes `input`, which must hold exactly one packet, and encodes it again.
+fn reencode(input: [u8]) -> bool {
+    try {
+        match decode(input, LIMIT)? {
+            Decoded.NeedMore => false,
+            Decoded.Complete { packet, used } => used == input.len() && same(encode(packet)?, input),
+        }
+    } catch {
+        CodecError { fault } => false,
+    }
+}
+
+/// True when decoding fails with the given fault.
+fn fails_with(input: [u8], wanted: Fault) -> bool {
+    try {
+        let _ignored = decode(input, LIMIT)?
+        false
+    } catch {
+        CodecError { fault } => match (fault, wanted) {
+            (Fault.Malformed, Fault.Malformed) => true,
+            (Fault.Unsupported, Fault.Unsupported) => true,
+            (Fault.BadProtocolLevel, Fault.BadProtocolLevel) => true,
+            (Fault.TooLarge, Fault.TooLarge) => true,
+            _ => false,
+        },
+    }
+}
+
+fn varint_roundtrip(value: u64, expected: [u8]) -> bool {
+    try {
+        let out = std.bytes.Bytes.new()
+        push_varint(mut out, value)?
+        let back = match read_varint(out.view_of(), 0u64)? {
+            Varint.Partial => false,
+            Varint.Complete { value: got, size } => got == value && size == expected.len(),
+        }
+        back && same(out.view_of(), expected)
+    } catch {
+        CodecError { fault } => false,
+    }
+}
+
+test "mqtt varint: boundaries of every width" {
+    assert varint_roundtrip(0u64, [0x00u8])
+    assert varint_roundtrip(127u64, [0x7Fu8])
+    assert varint_roundtrip(128u64, [0x80u8, 0x01u8])
+    assert varint_roundtrip(16_383u64, [0xFFu8, 0x7Fu8])
+    assert varint_roundtrip(16_384u64, [0x80u8, 0x80u8, 0x01u8])
+    assert varint_roundtrip(2_097_151u64, [0xFFu8, 0xFFu8, 0x7Fu8])
+    assert varint_roundtrip(2_097_152u64, [0x80u8, 0x80u8, 0x80u8, 0x01u8])
+    assert varint_roundtrip(268_435_455u64, [0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8])
+}
+
+test "mqtt varint: too large and five-byte forms are refused" {
+    let out = std.bytes.Bytes.new()
+    let refused = try {
+        push_varint(mut out, 268_435_456u64)?
+        false
+    } catch {
+        CodecError { fault } => true,
+    }
+    assert refused
+    assert fails_with([0x30u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x01u8], Fault.Malformed)
+}
+
+test "mqtt connect: minimal packet" {
+    assert reencode([
+        0x10u8, 14u8, 0u8, 4u8, 0x4Du8, 0x51u8, 0x54u8, 0x54u8,
+        4u8, 0x02u8, 0u8, 60u8, 0u8, 2u8, 0x69u8, 0x64u8,
+    ])
+}
+
+test "mqtt connect: will, user name and password" {
+    // flags 0xEE: user, password, will retain, will QoS 1, will, clean session.
+    let wire: Vec<u8> = [
+        0x10u8, 25u8, 0u8, 4u8, 0x4Du8, 0x51u8, 0x54u8, 0x54u8,
+        4u8, 0xEEu8, 0u8, 10u8,
+        0u8, 1u8, 0x63u8,
+        0u8, 1u8, 0x74u8,
+        0u8, 1u8, 0x6Du8,
+        0u8, 1u8, 0x75u8,
+        0u8, 1u8, 0x70u8,
+    ]
+    assert reencode(wire)
+    let checked = try {
+        match decode(wire, LIMIT)? {
+            Decoded.Complete { packet, used } => match packet {
+                Packet.Connect { connect } =>
+                    connect.client_id == "c" && connect.keep_alive == 10u16
+                        && connect.clean_session && connect.will.is_some()
+                        && connect.username.is_some() && connect.password.is_some(),
+                _ => false,
+            },
+            Decoded.NeedMore => false,
+        }
+    } catch {
+        CodecError { fault } => false,
+    }
+    assert checked
+}
+
+test "mqtt connect: bad level and bad flags" {
+    assert fails_with([0x10u8, 12u8, 0u8, 4u8, 0x4Du8, 0x51u8, 0x54u8, 0x54u8,
+        5u8, 0x02u8, 0u8, 60u8, 0u8, 0u8], Fault.BadProtocolLevel)
+    // Reserved flag bit set.
+    assert fails_with([0x10u8, 12u8, 0u8, 4u8, 0x4Du8, 0x51u8, 0x54u8, 0x54u8,
+        4u8, 0x03u8, 0u8, 60u8, 0u8, 0u8], Fault.Malformed)
+}
+
+test "mqtt connack, puback, ping and disconnect" {
+    assert reencode([0x20u8, 2u8, 1u8, 0u8])
+    assert reencode([0x20u8, 2u8, 0u8, 5u8])
+    assert reencode([0x40u8, 2u8, 0x12u8, 0x34u8])
+    assert reencode([0xC0u8, 0u8])
+    assert reencode([0xD0u8, 0u8])
+    assert reencode([0xE0u8, 0u8])
+    assert fails_with([0x20u8, 2u8, 1u8, 5u8], Fault.Malformed)
+    assert fails_with([0x40u8, 2u8, 0u8, 0u8], Fault.Malformed)
+    assert fails_with([0xC0u8, 1u8, 0u8], Fault.Malformed)
+    assert fails_with([0xC1u8, 0u8], Fault.Malformed)
+}
+
+test "mqtt publish: QoS 0 and QoS 1" {
+    // topic "a/b", payload "hi"
+    assert reencode([0x30u8, 7u8, 0u8, 3u8, 0x61u8, 0x2Fu8, 0x62u8, 0x68u8, 0x69u8])
+    // DUP + QoS 1 + RETAIN, packet id 7, empty payload
+    assert reencode([0x3Bu8, 5u8, 0u8, 1u8, 0x74u8, 0u8, 7u8])
+}
+
+test "mqtt publish: rejected forms" {
+    // QoS 2 with packet id 0.
+    assert fails_with([0x34u8, 5u8, 0u8, 1u8, 0x74u8, 0u8, 0u8], Fault.Malformed)
+    assert fails_with([0x36u8, 5u8, 0u8, 1u8, 0x74u8, 0u8, 1u8], Fault.Malformed)
+    // Wildcard in a topic name, invalid UTF-8, U+0000, DUP on QoS 0.
+    assert fails_with([0x30u8, 3u8, 0u8, 1u8, 0x23u8], Fault.Malformed)
+    assert fails_with([0x30u8, 3u8, 0u8, 1u8, 0xFFu8], Fault.Malformed)
+    assert fails_with([0x30u8, 3u8, 0u8, 1u8, 0x00u8], Fault.Malformed)
+    assert fails_with([0x38u8, 3u8, 0u8, 1u8, 0x74u8], Fault.Malformed)
+    // String length points past the end of the packet.
+    assert fails_with([0x30u8, 3u8, 0u8, 9u8, 0x74u8], Fault.Malformed)
+}
+
+test "mqtt subscribe and suback" {
+    // id 1: "a/+" at QoS 1, "#" at QoS 0
+    assert reencode([0x82u8, 12u8, 0u8, 1u8, 0u8, 3u8, 0x61u8, 0x2Fu8, 0x2Bu8, 1u8,
+        0u8, 1u8, 0x23u8, 0u8])
+    assert reencode([0x90u8, 4u8, 0u8, 1u8, 1u8, 0x80u8])
+    assert fails_with([0x80u8, 6u8, 0u8, 1u8, 0u8, 1u8, 0x74u8, 0u8], Fault.Malformed)
+    assert fails_with([0x82u8, 2u8, 0u8, 1u8], Fault.Malformed)
+    assert fails_with([0x90u8, 3u8, 0u8, 1u8, 3u8], Fault.Malformed)
+}
+
+test "mqtt topic filters" {
+    assert is_valid_topic_filter("#")
+    assert is_valid_topic_filter("+/b/#")
+    assert is_valid_topic_filter("a//b")
+    assert !is_valid_topic_filter("")
+    assert !is_valid_topic_filter("a/#/b")
+    assert !is_valid_topic_filter("a+/b")
+    assert !is_valid_topic_filter("a#")
+}
+
+test "mqtt stream: partial input, two packets, size limit" {
+    // A 200-byte payload needs a 2-byte remaining length.
+    let payload: Vec<u8> = Vec.filled(200u64, 0x41u8)
+    let publish = Publish { topic: "t", payload, qos: 0u8, retain: false, dup: false, packet_id: 0u16 }
+    let ok = try {
+        let wire = encode(Packet.Publish { publish })?
+        // Every strict prefix asks for more.
+        for n in 0u64..wire.len() {
+            match decode(wire[0u64..n], LIMIT)? {
+                Decoded.NeedMore => {}
+                Decoded.Complete { packet, used } => assert false,
+            }
+        }
+        // A following PINGREQ is left in the buffer.
+        let total = wire.len()
+        wire.push(0xC0u8)
+        wire.push(0u8)
+        match decode(wire, LIMIT)? {
+            Decoded.Complete { packet, used } => used == total && used == 206u64,
+            Decoded.NeedMore => false,
+        }
+    } catch {
+        CodecError { fault } => false,
+    }
+    assert ok
+    // The limit applies as soon as the length is known.
+    let limited = try {
+        let _ignored = decode([0x30u8, 0xC8u8, 0x01u8], 100u64)?
+        false
+    } catch {
+        CodecError { fault } => true,
+    }
+    assert limited
+}
+
+test "mqtt publish: QoS 2" {
+    // topic "t", packet id 0x0102, payload "x"
+    assert reencode([0x34u8, 6u8, 0u8, 1u8, 0x74u8, 1u8, 2u8, 0x78u8])
+    // DUP + QoS 2 + RETAIN
+    assert reencode([0x3Du8, 5u8, 0u8, 1u8, 0x74u8, 0u8, 7u8])
+}
+
+test "mqtt qos 2 acknowledgements: pubrec, pubrel, pubcomp" {
+    assert reencode([0x50u8, 2u8, 0x12u8, 0x34u8])
+    assert reencode([0x62u8, 2u8, 0x12u8, 0x34u8])
+    assert reencode([0x70u8, 2u8, 0x12u8, 0x34u8])
+    // Wrong flags: PUBREL needs 0010, the other two need 0000.
+    assert fails_with([0x60u8, 2u8, 0u8, 1u8], Fault.Malformed)
+    assert fails_with([0x52u8, 2u8, 0u8, 1u8], Fault.Malformed)
+    assert fails_with([0x72u8, 2u8, 0u8, 1u8], Fault.Malformed)
+    // Zero id, short body, extra byte.
+    assert fails_with([0x50u8, 2u8, 0u8, 0u8], Fault.Malformed)
+    assert fails_with([0x62u8, 1u8, 1u8], Fault.Malformed)
+    assert fails_with([0x70u8, 3u8, 0u8, 1u8, 0u8], Fault.Malformed)
+}
+
+test "mqtt unsubscribe and unsuback" {
+    // id 2: "a/+" and "#"
+    assert reencode([0xA2u8, 10u8, 0u8, 2u8, 0u8, 3u8, 0x61u8, 0x2Fu8, 0x2Bu8,
+        0u8, 1u8, 0x23u8])
+    assert reencode([0xB0u8, 2u8, 0u8, 2u8])
+    // Wrong flags, no filters, bad filter, truncated filter, zero id.
+    assert fails_with([0xA0u8, 5u8, 0u8, 1u8, 0u8, 1u8, 0x74u8], Fault.Malformed)
+    assert fails_with([0xA2u8, 2u8, 0u8, 1u8], Fault.Malformed)
+    assert fails_with([0xA2u8, 6u8, 0u8, 1u8, 0u8, 2u8, 0x61u8, 0x23u8], Fault.Malformed)
+    assert fails_with([0xA2u8, 5u8, 0u8, 1u8, 0u8, 5u8, 0x74u8], Fault.Malformed)
+    assert fails_with([0xB0u8, 2u8, 0u8, 0u8], Fault.Malformed)
+    // Packet types 0 and 15 are reserved.
+    assert fails_with([0x00u8, 0u8], Fault.Malformed)
+    assert fails_with([0xF0u8, 0u8], Fault.Malformed)
+}
+
+test "codec: push_publish_qos0 writes what encode_as writes" {
+    let publish = Publish {
+        topic: "a/b",
+        payload: [1u8, 2u8, 3u8],
+        qos: 0u8,
+        retain: true,
+        dup: false,
+        packet_id: 0u16,
+    }
+    let versions: Vec<Version> = [Version.V311, Version.V5]
+    for i in 0u64..versions.len() {
+        let wanted = encode_as(Packet.Publish { publish: publish.clone() }, versions[i], Extras {})?
+        let out = std.bytes.Bytes.new()
+        assert push_publish_qos0(mut out, "a/b", [1u8, 2u8, 3u8], true, versions[i], [], wanted.len())?
+        assert std.bytes.eq(out.view_of(), wanted.view_of())
+        // One byte too long for the receiver: nothing is written.
+        out.clear()
+        assert !push_publish_qos0(mut out, "a/b", [1u8, 2u8, 3u8], true, versions[i], [], wanted.len() - 1u64)?
+        assert out.is_empty()
+    }
+}

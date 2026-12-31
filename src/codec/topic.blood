@@ -1,0 +1,20 @@
+// Topic names (used by PUBLISH) and topic filters (used by SUBSCRIBE).
+namespace blood_mqtt.codec
+
+/// A topic name is not empty and has no wildcards.
+pub fn is_valid_topic_name(name: str) -> bool {
+    !name.is_empty() && !name.contains("+") && !name.contains("#")
+}
+
+/// In a filter, `+` must fill a whole level, and `#` must fill the last level.
+pub fn is_valid_topic_filter(filter: str) -> bool {
+    if filter.is_empty() { return false }
+    let levels = filter.split("/")
+    for i in 0u64..levels.len() {
+        let has_plus = levels[i].contains("+")
+        let has_hash = levels[i].contains("#")
+        if (has_plus || has_hash) && levels[i].len() != 1u64 { return false }
+        if has_hash && i + 1u64 != levels.len() { return false }
+    }
+    true
+}

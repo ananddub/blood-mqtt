@@ -1,0 +1,147 @@
+// Auto-reconnect: one MQTT client across many TCP connections.
+//
+// `outbox` and `inbox` stay open between connections. After each CONNACK (which
+// `inbox` receives), `Options.subscriptions` are subscribed again and the QoS 1
+// publishes the last connection left unacknowledged are published again, so
+// delivery is at least once. Sessions start afresh on the broker: a SUBSCRIBE or
+// QoS 0 publish taken just as a connection died is lost, so put subscriptions
+// that must survive in `Options`.
+namespace blood_mqtt.client
+
+pub struct Reconnect {
+    /// Delay before the first retry; it doubles up to `max_delay_ms`.
+    initial_delay_ms: u64 = 100u64,
+    max_delay_ms: u64 = 30_000u64,
+    /// Give up after this many connections in a row without a CONNACK. 0 never
+    /// gives up.
+    max_attempts: u64 = 0u64,
+    dial_timeout_ms: u64 = 10_000u64,
+}
+
+/// Whether a new connection could end differently.
+pub fn is_retryable(end: End) -> bool {
+    match end {
+        End.Closed | End.Io | End.ConnectTimeout | End.KeepAliveExpired | End.Undelivered => true,
+        // CONNACK 3 is "server unavailable". 5.0 has more reasons that pass.
+        End.Refused { return_code } => return_code == 3u8 || is_passing(return_code),
+        End.ServerDisconnect { reason } => is_passing(reason),
+        End.Stopped | End.Protocol { .. } | End.OutOfPacketIds => false,
+    }
+}
+
+/// 5.0 reason codes for a condition that may clear: server unavailable, busy or
+/// shutting down, keep-alive timeout, quota or rate exceeded. A session taken
+/// over is not one, or two clients with one id would displace each other forever.
+fn is_passing(reason: u8) -> bool {
+    reason == blood_mqtt.codec.REASON_SERVER_UNAVAILABLE
+        || reason == blood_mqtt.codec.REASON_SERVER_BUSY
+        || reason == blood_mqtt.codec.REASON_SERVER_SHUTTING_DOWN
+        || reason == blood_mqtt.codec.REASON_KEEP_ALIVE_TIMEOUT
+        || reason == blood_mqtt.codec.REASON_QUOTA_EXCEEDED
+        || reason == blood_mqtt.codec.REASON_RATE_EXCEEDED
+}
+
+/// The delay after `delay_ms`.
+pub fn next_delay(delay_ms: u64, max_delay_ms: u64) -> u64 {
+    if delay_ms >= max_delay_ms / 2u64 { max_delay_ms } else { delay_ms * 2u64 }
+}
+
+fn connect_once(
+    addr: std.sys.SocketAddr,
+    dial_timeout_ms: u64,
+    options: Options,
+    resend: [blood_mqtt.codec.Publish],
+    outbox: std.sync.Channel<Command>,
+    inbox: std.sync.Channel<blood_mqtt.codec.Packet>,
+    notices: std.sync.Channel<Notice>,
+    user_stop: std.tasks.CancelSource,
+) -> Report needs { std.sys.Net, std.tasks.Tasks } {
+    // Every connection gets its own, because a session cancels it when it ends.
+    let stop = std.tasks.CancelSource.new()
+    let timeout = std.os.Timespec {
+        sec: (dial_timeout_ms / 1_000u64).to_i64(),
+        nsec: (dial_timeout_ms % 1_000u64 * 1_000_000u64).to_i64(),
+    }
+    let report = try {
+        let fd = blood_mqtt.transport.dial(addr, .Some(timeout))?
+        provide { blood_mqtt.transport.TcpTransport(move fd) } {
+            run_session(options, resend, outbox, inbox, notices, stop, user_stop)
+        }
+    } catch {
+        e => {
+            // Nothing was sent, so everything is still to be resent.
+            let unacked: Vec<blood_mqtt.codec.Publish> = Vec.new()
+            for i in 0u64..resend.len() { unacked.push(resend[i].clone()) }
+            Report { end: End.Io, unacked, connections: 0u64 }
+        }
+    }
+    std.tasks.CancelSource.close(move stop)
+    report
+}
+
+/// Keeps a session to `addr` until `stop` is cancelled, `outbox` is closed, or a
+/// reason to end is not retryable (or `max_attempts` is reached). Then closes
+/// `outbox` and `inbox`. The report has the last reason.
+pub fn run_reconnecting(
+    addr: std.sys.SocketAddr,
+    options: Options,
+    reconnect: Reconnect,
+    outbox: std.sync.Channel<Command>,
+    inbox: std.sync.Channel<blood_mqtt.codec.Packet>,
+    stop: std.tasks.CancelSource,
+) -> Report needs { std.sys.Net, std.tasks.Tasks } {
+    let notices = std.sync.Channel.new<Notice>(1u64)
+    notices.close()
+    let report = run_reconnecting_with_notices(addr, options, reconnect, outbox, inbox, notices, stop)
+    std.sync.Channel.release(move notices)
+    report
+}
+
+/// `run_reconnecting` with the notices of `run_with_notices`.
+pub fn run_reconnecting_with_notices(
+    addr: std.sys.SocketAddr,
+    options: Options,
+    reconnect: Reconnect,
+    outbox: std.sync.Channel<Command>,
+    inbox: std.sync.Channel<blood_mqtt.codec.Packet>,
+    notices: std.sync.Channel<Notice>,
+    stop: std.tasks.CancelSource,
+) -> Report needs { std.sys.Net, std.tasks.Tasks } {
+    let unacked: Vec<blood_mqtt.codec.Publish> = Vec.new()
+    let end = End.Stopped
+    let connections = 0u64
+    let failures = 0u64
+    let delay = reconnect.initial_delay_ms
+    while !stop.is_cancelled() {
+        let report = connect_once(addr, reconnect.dial_timeout_ms, options, unacked, outbox, inbox, notices, stop)
+        end = report.end
+        unacked = report.unacked.clone()
+        connections = connections + report.connections
+        if stop.is_cancelled() {
+            end = End.Stopped
+            break
+        }
+        if !is_retryable(end) { break }
+        if report.connections > 0u64 {
+            failures = 0u64
+            delay = reconnect.initial_delay_ms
+        } else {
+            failures = failures + 1u64
+            if reconnect.max_attempts > 0u64 && failures >= reconnect.max_attempts { break }
+        }
+        // Closed while offline with nothing left to deliver: nothing to come back for.
+        if outbox.is_closed() && outbox.len() == 0u64 && unacked.is_empty() {
+            end = End.Stopped
+            break
+        }
+        if std.tasks.CancelToken.wait_timeout(std.tasks.CancelSource.token(stop), delay * 1_000_000u64) {
+            end = End.Stopped
+        }
+        delay = next_delay(delay, reconnect.max_delay_ms)
+    }
+    std.tasks.CancelSource.cancel(stop)
+    outbox.close()
+    inbox.close()
+    notices.close()
+    Report { end, unacked, connections }
+}

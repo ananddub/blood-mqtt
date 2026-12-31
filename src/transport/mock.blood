@@ -1,0 +1,97 @@
+// `Transport` kept in memory. A test queues what the peer "sends" and reads back
+// what the code under test sent.
+//
+//     provide { MockTransport } {
+//         MockControl.feed([0xD0u8, 0x00u8])
+//         ...
+//     }
+namespace blood_mqtt.transport
+
+/// Drives a `MockTransport`.
+pub shareable service MockControl {
+    /// Queues one chunk. A `recv` never joins two chunks, so feeding a packet in
+    /// pieces reproduces a fragmented TCP stream.
+    fn feed(bytes: [u8]);
+    /// Everything sent so far.
+    fn sent() -> Vec<u8>;
+    /// The peer closes: later sends fail `Closed`, and `recv` returns 0 once
+    /// the queued chunks are read.
+    fn hang_up();
+    fn is_shut_down() -> bool;
+}
+
+struct MockState {
+    incoming: Vec<Vec<u8>>,
+    outgoing: std.bytes.Bytes,
+    peer_gone: bool,
+    shut_down: bool,
+}
+
+priv fn MockState.new() -> MockState {
+    MockState {
+        incoming: Vec.new(),
+        outgoing: std.bytes.Bytes.new(),
+        peer_gone: false,
+        shut_down: false,
+    }
+}
+
+/// Moves the next queued chunk, or the first `max_bytes` of it, onto `into`.
+priv fn MockState.take(mut state: MockState, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 {
+    if state.incoming.is_empty() { return 0u64 }
+    let size = state.incoming[0u64].len()
+    let count = std.num.min(size, max_bytes)
+    into.push_bytes(state.incoming[0u64].view_of()[0u64..count])
+    if count < size {
+        let rest: Vec<u8> = state.incoming[0u64].view_of()[count..size].to_vec()
+        state.incoming[0u64] = move rest
+    } else {
+        let _done = std.Vec.remove(mut state.incoming, 0u64) ?? Vec.new()
+    }
+    count
+}
+
+/// With nothing queued, `recv` returns 0 (closed) instead of waiting.
+pub layer MockTransport: Transport, MockControl {
+    let state: std.sync.Shared<std.sync.Mutex<MockState>> =
+        std.sync.Shared.new_mutex<MockState>(MockState.new())
+
+    fn send(bytes: [u8]) fails { TransportError } {
+        let open = std.sync.Shared.with_mutex<MockState, bool>(state, |mut st: MockState| {
+            let open = !st.peer_gone && !st.shut_down
+            if open { st.outgoing.push_bytes(bytes) }
+            open
+        })
+        if !open { fail TransportError.Closed }
+    }
+
+    fn recv(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { TransportError } {
+        std.sync.Shared.with_mutex<MockState, u64>(state, |mut st: MockState| {
+            MockState.take(mut st, mut into, max_bytes)
+        })
+    }
+
+    fn shutdown() fails { TransportError } {
+        std.sync.Shared.with_mutex<MockState, ()>(state, |mut st: MockState| { st.shut_down = true })
+    }
+
+    fn feed(bytes: [u8]) {
+        std.sync.Shared.with_mutex<MockState, ()>(state, |mut st: MockState| {
+            if !bytes.is_empty() { st.incoming.push(bytes.to_vec()) }
+        })
+    }
+
+    fn sent() -> Vec<u8> {
+        std.sync.Shared.with_mutex<MockState, Vec<u8>>(state, |mut st: MockState| {
+            st.outgoing.view_of().to_vec()
+        })
+    }
+
+    fn hang_up() {
+        std.sync.Shared.with_mutex<MockState, ()>(state, |mut st: MockState| { st.peer_gone = true })
+    }
+
+    fn is_shut_down() -> bool {
+        std.sync.Shared.with_mutex<MockState, bool>(state, |mut st: MockState| { st.shut_down })
+    }
+}

@@ -1,0 +1,74 @@
+// QoS 1 (at least once) delivery.
+//
+// `InFlightPublish` is linear: an unacknowledged message cannot be dropped by
+// accident. The caller must `ack` it (PUBACK arrived) or `retry` it (it did
+// not). After `MAX_RETRIES` resends, `retry` gives the message back instead.
+namespace blood_mqtt.session
+
+/// Resends allowed after the first send.
+pub const MAX_RETRIES: u64 = 5u64
+
+pub linear struct InFlightPublish {
+    /// The session that sent it: packet ids are only unique within one.
+    client_id: str,
+    message: blood_mqtt.codec.Publish,
+    wire: Vec<u8>,
+    retries: u64,
+}
+
+pub enum Acked {
+    /// Delivered; the packet id is free again.
+    Delivered,
+    /// The PUBACK belongs to something else; keep waiting on this one.
+    NotMine { pending: InFlightPublish },
+}
+
+pub enum Retried {
+    /// Send these bytes again (DUP is set) and keep tracking.
+    Resend { wire: Vec<u8>, pending: InFlightPublish },
+    /// No retries left. The message was not acknowledged.
+    GaveUp { message: blood_mqtt.codec.Publish },
+    /// Another session sent this one; retry it there.
+    WrongSession { pending: InFlightPublish },
+}
+
+pub fn packet_id_of(pending: InFlightPublish) -> u16 {
+    pending.message.packet_id
+}
+
+/// Settles `pending` with the packet id of a received PUBACK.
+pub fn ack(move pending: InFlightPublish, mut s: MqttSession, packet_id: u16) -> Acked {
+    if pending.client_id != s.client_id || pending.message.packet_id != packet_id {
+        return Acked.NotMine { pending }
+    }
+    let InFlightPublish { client_id, message, wire, retries } = pending
+    release_id(mut s, packet_id)
+    Acked.Delivered
+}
+
+/// Stops tracking `pending` when its connection is over, and gives the message
+/// back so the caller can publish it again on a new session.
+pub fn abandon(move pending: InFlightPublish, mut s: MqttSession) -> blood_mqtt.codec.Publish {
+    let InFlightPublish { client_id, message, wire, retries } = pending
+    // Another session's packet id means nothing here.
+    if client_id == s.client_id { release_id(mut s, message.packet_id) }
+    message
+}
+
+/// Call when no PUBACK arrived in time.
+pub fn retry(move pending: InFlightPublish, mut s: MqttSession) -> Retried {
+    if pending.client_id != s.client_id { return Retried.WrongSession { pending } }
+    let InFlightPublish { client_id, message, wire, retries } = pending
+    if retries >= MAX_RETRIES {
+        release_id(mut s, message.packet_id)
+        return Retried.GaveUp { message }
+    }
+    message.dup = true
+    // DUP is bit 3 of the first header byte.
+    wire[0u64] = wire[0u64] | 0x08u8
+    let again = wire.clone()
+    Retried.Resend {
+        wire: again,
+        pending: InFlightPublish { client_id, message, wire, retries: retries + 1u64 },
+    }
+}

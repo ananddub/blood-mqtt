@@ -1,0 +1,72 @@
+// Keep-alive: when to send PINGREQ, and when to give up on the broker.
+//
+// A tick is half the CONNECT keep-alive. A tick with no packet written since the
+// previous one sends PINGREQ, so two writes are never much more than one
+// keep-alive apart. A PINGREQ still unanswered two ticks later ends the session.
+namespace blood_mqtt.client
+
+/// How long one tick lasts. 0 means keep-alive is off.
+pub fn tick_ns(keep_alive_secs: u16) -> u64 {
+    keep_alive_secs.to_u64() * 500_000_000u64
+}
+
+@derive(Copy)
+pub enum Action {
+    Idle,
+    Ping,
+    Expired,
+}
+
+pub struct KeepAlive {
+    writes_seen: u64 = 0u64,
+    pongs_seen: u64 = 0u64,
+    awaiting: bool = false,
+    waited: u64 = 0u64,
+}
+
+/// One tick. `writes` and `pongs` only ever grow. While `reader_blocked` the
+/// PINGRESP may be sitting unread, so the wait does not count.
+pub fn KeepAlive.tick(mut k: KeepAlive, writes: u64, pongs: u64, reader_blocked: bool) -> Action {
+    let idle = writes == k.writes_seen
+    k.writes_seen = writes
+    if k.awaiting {
+        if pongs != k.pongs_seen {
+            k.awaiting = false
+        } else if reader_blocked {
+            k.waited = 0u64
+            return Action.Idle
+        } else {
+            k.waited = k.waited + 1u64
+            return if k.waited >= 2u64 { Action.Expired } else { Action.Idle }
+        }
+    }
+    if !idle { return Action.Idle }
+    k.awaiting = true
+    k.waited = 0u64
+    k.pongs_seen = pongs
+    Action.Ping
+}
+
+/// The keep-alive task. It runs until `stop` is cancelled.
+fn keep_alive_loop(link: Link, stop: std.tasks.CancelSource) needs { std.tasks.Tasks } {
+    let token = std.tasks.CancelSource.token(stop)
+    // CONNACK may set the interval.
+    while !link.connected.is_cancelled() {
+        if std.tasks.CancelToken.wait_timeout(token, SLICE_NS) { return }
+    }
+    let interval_ns = link.tick.load(std.sync.Ordering.SeqCst)
+    if interval_ns == 0u64 { return }
+    let state = KeepAlive {}
+    while !std.tasks.CancelToken.wait_timeout(token, interval_ns) {
+        let writes = link.writes.load(std.sync.Ordering.SeqCst)
+        let pongs = link.pongs.load(std.sync.Ordering.SeqCst)
+        let blocked = link.delivering.load(std.sync.Ordering.SeqCst) != 0u64
+        match KeepAlive.tick(mut state, writes, pongs, blocked) {
+            Action.Idle => {}
+            // A full queue is fine: the writer is busy, and the expiry above
+            // catches a stuck one.
+            Action.Ping => { let _ignored = link.acks.try_send(Ack.Ping) }
+            Action.Expired => { finish(End.KeepAliveExpired, link, stop) }
+        }
+    }
+}

@@ -1,0 +1,86 @@
+// MQTT 3.1.1 and 5.0 packet types and codec errors.
+//
+// Covers all MQTT 3.1.1 packets (what 5.0 adds is in v5.blood): CONNECT, CONNACK, PUBLISH (QoS 0, 1 and 2),
+// PUBACK, PUBREC, PUBREL, PUBCOMP, SUBSCRIBE, SUBACK, UNSUBSCRIBE, UNSUBACK,
+// PINGREQ, PINGRESP, DISCONNECT.
+namespace blood_mqtt.codec
+
+/// Largest value the "remaining length" field can hold (4 bytes of 7 bits).
+pub const MAX_REMAINING_LENGTH: u64 = 268_435_455u64
+/// SUBACK return code for a refused subscription.
+pub const SUBACK_FAILURE: u8 = 0x80u8
+
+@derive(Copy)
+pub enum Fault {
+    /// The bytes break the MQTT format; a server must close the connection.
+    Malformed,
+    /// Valid MQTT that the receiver does not implement.
+    Unsupported,
+    /// CONNECT asked for another protocol level. A server answers CONNACK 1.
+    BadProtocolLevel,
+    /// The packet is larger than the caller or the format allows.
+    TooLarge,
+}
+
+@derive(Copy)
+pub struct CodecError {
+    fault: Fault,
+}
+
+/// The message a broker publishes if the client disappears.
+pub struct Will {
+    topic: str,
+    message: Vec<u8>,
+    qos: u8,
+    retain: bool,
+    /// 5.0 only.
+    properties: Vec<Property> = Vec.new(),
+}
+
+pub struct Connect {
+    client_id: str,
+    clean_session: bool,
+    keep_alive: u16,
+    will: Option<Will>,
+    username: Option<str>,
+    password: Option<Vec<u8>>,
+    /// 5.0 only.
+    properties: Vec<Property> = Vec.new(),
+}
+
+pub struct Publish {
+    topic: str,
+    payload: Vec<u8>,
+    qos: u8,
+    retain: bool,
+    dup: bool,
+    /// 0 for QoS 0 (there is no id on the wire); non-zero for QoS 1 and 2.
+    packet_id: u16,
+    /// 5.0 only.
+    properties: Vec<Property> = Vec.new(),
+}
+
+pub struct Subscription {
+    filter: str,
+    qos: u8,
+}
+
+pub enum Packet {
+    Connect { connect: Connect },
+    Connack { session_present: bool, return_code: u8 },
+    Publish { publish: Publish },
+    Puback { packet_id: u16 },
+    /// QoS 2 step 1: the receiver has the PUBLISH.
+    Pubrec { packet_id: u16 },
+    /// QoS 2 step 2: the sender releases the packet id.
+    Pubrel { packet_id: u16 },
+    /// QoS 2 step 3: the exchange is complete.
+    Pubcomp { packet_id: u16 },
+    Subscribe { packet_id: u16, subscriptions: Vec<Subscription> },
+    Suback { packet_id: u16, return_codes: Vec<u8> },
+    Unsubscribe { packet_id: u16, filters: Vec<str> },
+    Unsuback { packet_id: u16 },
+    Pingreq,
+    Pingresp,
+    Disconnect,
+}

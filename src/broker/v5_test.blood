@@ -1,0 +1,301 @@
+// MQTT 5.0 broker behaviour, without sockets. Run: blood test -k "mqtt5 broker"
+namespace blood_mqtt.broker
+
+const V5: blood_mqtt.codec.Version = blood_mqtt.codec.Version.V5
+const SECOND_NS: u64 = 1_000_000_000u64
+
+/// A packet from a 5.0 connection with its extras.
+struct Seen {
+    packet: blood_mqtt.codec.Packet,
+    extras: blood_mqtt.codec.Extras,
+}
+
+/// The next queued packet read as 5.0, never blocking.
+fn take5(inbox: std.sync.Channel<Vec<u8>>) -> Option<Seen> {
+    match inbox.try_recv() {
+        .Ok(wire) => try {
+            match blood_mqtt.codec.decode_as(wire, 4096u64, V5)? {
+                blood_mqtt.codec.Framed.NeedMore => Option.None,
+                blood_mqtt.codec.Framed.Complete { packet, extras, version, used } =>
+                    Option.Some(Seen { packet, extras }),
+            }
+        } catch {
+            blood_mqtt.codec.CodecError { fault } => Option.None,
+        },
+        .Err(e) => Option.None,
+    }
+}
+
+/// Connects a 5.0 client and takes its CONNACK off `inbox`.
+fn join(mut b: Broker, connect: blood_mqtt.codec.Connect, inbox: std.sync.Channel<Vec<u8>>) -> u64 {
+    let conn = b.connect_as(connect, V5, inbox.sink()) ?? 0u64
+    assert conn != 0u64
+    let _connack = take5(inbox)
+    conn
+}
+
+/// `Broker.publish` for a message that must be accepted.
+fn put(mut b: Broker, message: blood_mqtt.codec.Publish) {
+    let sent = try {
+        let _fanout = b.publish(message)?
+        true
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => false,
+    }
+    assert sent
+}
+
+fn message(topic: str, move properties: Vec<blood_mqtt.codec.Property>) -> blood_mqtt.codec.Publish {
+    let publish = publication(topic, [5u8], 1u8, false)
+    publish.properties = properties
+    publish
+}
+
+fn nothing(inbox: std.sync.Channel<Vec<u8>>) -> bool {
+    take5(inbox).is_none()
+}
+
+fn publish_on(inbox: std.sync.Channel<Vec<u8>>) -> Option<blood_mqtt.codec.Publish> {
+    match take5(inbox) {
+        .Some(seen) => match seen.packet {
+            blood_mqtt.codec.Packet.Publish { publish } => .Some(publish.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn reason_of(inbox: std.sync.Channel<Vec<u8>>) -> Option<u8> {
+    match take5(inbox) {
+        .Some(seen) => .Some(seen.extras.reason_code),
+        .None => .None,
+    }
+}
+
+test "mqtt5 broker: CONNACK states its limits and assigns a client id" {
+    let broker = Broker.new(Config {})
+    let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    assert broker.connect_as(connecting("", false), V5, inbox.sink()).is_some()
+    let .Some(seen) = take5(inbox) else { assert false }
+    assert seen.packet is .Connack
+    let assigned = false
+    let qos1_only = false
+    for i in 0u64..seen.extras.properties.len() {
+        match seen.extras.properties[i] {
+            blood_mqtt.codec.Property.AssignedClientId { value } => { assigned = !value.is_empty() }
+            blood_mqtt.codec.Property.MaximumQos { value } => { qos1_only = value == 1u8 }
+            _ => {}
+        }
+    }
+    assert assigned && qos1_only
+    Broker.close(move broker)
+    std.sync.Channel.release(move inbox)
+}
+
+test "mqtt5 broker: a refusal carries a 5.0 reason code" {
+    let broker = Broker.new(Config {})
+    let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let asking = connecting("a", true)
+    asking.properties = [blood_mqtt.codec.Property.AuthenticationMethod { value: "x" }]
+    assert broker.connect_as(asking, V5, inbox.sink()).is_none()
+    let .Some(seen) = take5(inbox) else { assert false }
+    match seen.packet {
+        blood_mqtt.codec.Packet.Connack { session_present, return_code } => assert return_code == 0x8Cu8,
+        _ => assert false,
+    }
+    Broker.close(move broker)
+    std.sync.Channel.release(move inbox)
+}
+
+test "mqtt5 broker: properties reach 5.0 subscribers and not 3.1.1 ones" {
+    let broker = Broker.new(Config {})
+    let new: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let old: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let a = join(mut broker, connecting("new", true), new)
+    let b = broker.connect(connecting("old", true), old.sink()) ?? 0u64
+    skip(old)
+    assert broker.subscribe(a, 1u16, wanting("t", 1u8)).is_some()
+    assert broker.subscribe(b, 1u16, wanting("t", 1u8)).is_some()
+    let _a = take5(new)
+    skip(old)
+
+    let sent = message("t", [
+        blood_mqtt.codec.Property.ContentType { value: "x/y" },
+        blood_mqtt.codec.Property.UserProperty { name: "k", value: "v" },
+    ])
+    put(mut broker, sent)
+    let .Some(got) = publish_on(new) else { assert false }
+    assert got.properties.len() == 2u64
+    // The strict 3.1.1 decoder reads it, so no property block was sent.
+    assert publish_is(old, "t", 1u8, false, false).is_some()
+    Broker.close(move broker)
+    std.sync.Channel.release(move new)
+    std.sync.Channel.release(move old)
+}
+
+test "mqtt5 broker: PUBACK says when nobody subscribed" {
+    let broker = Broker.new(Config {})
+    let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let conn = join(mut broker, connecting("p", true), inbox)
+    let packet = blood_mqtt.codec.Packet.Publish { publish: publication("nobody", [1u8], 1u8, false) }
+    assert broker.handle_as(conn, packet, blood_mqtt.codec.Extras {}) is .Continue
+    assert reason_of(inbox) == .Some(blood_mqtt.codec.REASON_NO_MATCHING_SUBSCRIBERS)
+    Broker.close(move broker)
+    std.sync.Channel.release(move inbox)
+}
+
+test "mqtt5 broker: QoS 2 and topic aliases end the connection with a reason" {
+    let broker = Broker.new(Config {})
+    let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let first = join(mut broker, connecting("q", true), inbox)
+    let two = blood_mqtt.codec.Packet.Publish { publish: publication("t", [1u8], 2u8, false) }
+    assert broker.handle_as(first, two, blood_mqtt.codec.Extras {}) is .Violation
+    assert reason_of(inbox) == .Some(blood_mqtt.codec.REASON_QOS_NOT_SUPPORTED)
+    broker.drop_connection(first)
+
+    // Dropping the only connection closed `inbox`.
+    let other: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let second = join(mut broker, connecting("r", true), other)
+    let aliased = blood_mqtt.codec.Packet.Publish { publish: publication("", [1u8], 0u8, false) }
+    assert broker.handle_as(second, aliased, blood_mqtt.codec.Extras {}) is .Violation
+    assert reason_of(other) == .Some(blood_mqtt.codec.REASON_TOPIC_ALIAS_INVALID)
+    Broker.close(move broker)
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move other)
+}
+
+test "mqtt5 broker: subscription options, refusals and UNSUBACK codes" {
+    let broker = Broker.new(Config {})
+    let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let conn = join(mut broker, connecting("s", true), inbox)
+    let kept = publication("own/kept", [1u8], 0u8, true)
+    assert broker.handle_as(conn, blood_mqtt.codec.Packet.Publish { publish: kept }, blood_mqtt.codec.Extras {}) is .Continue
+
+    let wanted: Vec<blood_mqtt.codec.Subscription> = [
+        blood_mqtt.codec.Subscription { filter: "own/#", qos: 1u8 },
+        blood_mqtt.codec.Subscription { filter: "$$share/g/t", qos: 1u8 },
+    ]
+    let extras = blood_mqtt.codec.Extras {
+        options: [blood_mqtt.codec.NO_LOCAL | blood_mqtt.codec.RETAIN_NEVER, 0u8],
+    }
+    let codes = broker.subscribe_as(conn, 1u16, wanted, extras) ?? Vec.new()
+    assert codes.len() == 2u64 && codes[0u64] == 1u8 && codes[1u64] == blood_mqtt.codec.REASON_SHARED_NOT_SUPPORTED
+    let _suback = take5(inbox)
+    // Retain Handling 2: nothing retained is replayed.
+    assert nothing(inbox)
+    // No Local: its own publish does not come back.
+    let again = publication("own/x", [2u8], 0u8, false)
+    assert broker.handle_as(conn, blood_mqtt.codec.Packet.Publish { publish: again }, blood_mqtt.codec.Extras {}) is .Continue
+    assert nothing(inbox)
+
+    assert broker.unsubscribe(conn, 2u16, ["own/#", "never"])
+    let .Some(seen) = take5(inbox) else { assert false }
+    assert seen.packet is .Unsuback
+    assert seen.extras.reason_codes.len() == 2u64
+    assert seen.extras.reason_codes[0u64] == blood_mqtt.codec.REASON_SUCCESS
+    assert seen.extras.reason_codes[1u64] == blood_mqtt.codec.REASON_NO_SUBSCRIPTION_EXISTED
+    Broker.close(move broker)
+    std.sync.Channel.release(move inbox)
+}
+
+test "mqtt5 broker: the client's Receive Maximum holds messages back" {
+    let broker = Broker.new(Config {})
+    let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let asking = connecting("slow", true)
+    asking.properties = [blood_mqtt.codec.Property.ReceiveMaximum { value: 1u16 }]
+    let conn = join(mut broker, asking, inbox)
+    assert broker.subscribe(conn, 1u16, wanting("t", 1u8)).is_some()
+    let _suback = take5(inbox)
+    for n in 0u64..2u64 {
+        put(mut broker, publication("t", [1u8], 1u8, false))
+    }
+    let .Some(first) = publish_on(inbox) else { assert false }
+    assert nothing(inbox)
+    // 5.0 never resends on the same connection.
+    assert broker.redeliver(std.perf.now_ns() + 3600u64 * SECOND_NS) == 0u64
+    let ack = blood_mqtt.codec.Packet.Puback { packet_id: first.packet_id }
+    assert broker.handle_as(conn, ack, blood_mqtt.codec.Extras {}) is .Continue
+    assert publish_on(inbox).is_some()
+    Broker.close(move broker)
+    std.sync.Channel.release(move inbox)
+}
+
+test "mqtt5 broker: a session lasts its expiry interval and no longer" {
+    let broker = Broker.new(Config {})
+    let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let asking = connecting("e", false)
+    asking.properties = [blood_mqtt.codec.Property.SessionExpiry { seconds: 30u32 }]
+    let conn = join(mut broker, asking, inbox)
+    broker.disconnect(conn)
+    assert broker.session_count() == 1u64
+    let _early = broker.redeliver(std.perf.now_ns() + 10u64 * SECOND_NS)
+    assert broker.session_count() == 1u64
+    let _late = broker.redeliver(std.perf.now_ns() + 31u64 * SECOND_NS)
+    assert broker.session_count() == 0u64
+
+    // Without the property the session ends with the connection.
+    let brief = join(mut broker, connecting("e", false), inbox)
+    broker.disconnect(brief)
+    assert broker.session_count() == 0u64
+    Broker.close(move broker)
+    std.sync.Channel.release(move inbox)
+}
+
+test "mqtt5 broker: a delayed will waits, and DISCONNECT 0x04 publishes it" {
+    let broker = Broker.new(Config {})
+    let watcher: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let w = join(mut broker, connecting("watch", true), watcher)
+    assert broker.subscribe(w, 1u16, wanting("will/#", 0u8)).is_some()
+    let _suback = take5(watcher)
+
+    let delayed = with_will("d", "will/d", false)
+    delayed.clean_session = false
+    delayed.properties = [blood_mqtt.codec.Property.SessionExpiry { seconds: 100u32 }]
+    delayed.will = .Some(blood_mqtt.codec.Will {
+        topic: "will/d", message: [1u8], qos: 0u8, retain: false,
+        properties: [blood_mqtt.codec.Property.WillDelay { seconds: 5u32 }],
+    })
+    let conn = join(mut broker, delayed.clone(), inbox)
+    broker.drop_connection(conn)
+    assert nothing(watcher)
+    // Back before the delay ran out: no will.
+    let back = join(mut broker, delayed.clone(), inbox)
+    let _sweep = broker.redeliver(std.perf.now_ns() + 6u64 * SECOND_NS)
+    assert nothing(watcher)
+    broker.drop_connection(back)
+    let _due = broker.redeliver(std.perf.now_ns() + 6u64 * SECOND_NS)
+    assert publish_on(watcher).is_some()
+
+    let asked = join(mut broker, with_will("x", "will/x", false), inbox)
+    let goodbye = blood_mqtt.codec.Extras { reason_code: blood_mqtt.codec.REASON_DISCONNECT_WITH_WILL }
+    assert broker.handle_as(asked, blood_mqtt.codec.Packet.Disconnect, goodbye) is .Goodbye
+    assert publish_on(watcher).is_some()
+    Broker.close(move broker)
+    std.sync.Channel.release(move watcher)
+    std.sync.Channel.release(move inbox)
+}
+
+test "mqtt5 broker: message expiry drops old messages and counts down" {
+    let broker = Broker.new(Config {})
+    let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let publish = message("kept", [blood_mqtt.codec.Property.MessageExpiry { seconds: 100u32 }])
+    publish.retain = true
+    let gone = message("gone", [blood_mqtt.codec.Property.MessageExpiry { seconds: 0u32 }])
+    gone.retain = true
+    for m in [publish.clone(), gone.clone()] {
+        put(mut broker, m)
+    }
+    let conn = join(mut broker, connecting("late", true), inbox)
+    assert broker.subscribe(conn, 1u16, wanting("#", 1u8)).is_some()
+    let _suback = take5(inbox)
+    let .Some(got) = publish_on(inbox) else { assert false }
+    assert got.topic == "kept" && got.retain
+    match got.properties[0u64] {
+        blood_mqtt.codec.Property.MessageExpiry { seconds } => assert seconds > 0u32 && seconds <= 100u32,
+        _ => assert false,
+    }
+    assert nothing(inbox)
+    Broker.close(move broker)
+    std.sync.Channel.release(move inbox)
+}

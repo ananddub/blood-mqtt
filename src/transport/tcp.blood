@@ -1,0 +1,47 @@
+// `Transport` over one TCP socket.
+//
+//     let fd = dial(std.sys.SocketAddr.localhost(1883u16), .None)?
+//     provide { TcpTransport(move fd) } { ... }
+namespace blood_mqtt.transport
+
+fn from_io(kind: std.sys.IoKind) -> TransportError {
+    match kind {
+        std.sys.IoKind.BrokenPipe => TransportError.Closed,
+        std.sys.IoKind.TimedOut => TransportError.TimedOut,
+        _ => TransportError.Failed { kind },
+    }
+}
+
+/// Connects to a broker, waiting at most `timeout` when one is given.
+pub fn dial(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd
+    needs { std.sys.Net }
+    fails { TransportError }
+{
+    try { std.sys.Net.connect(addr, timeout)? } catch {
+        std.sys.IoError { kind, .. } => fail from_io(kind),
+    }
+}
+
+/// Owns `fd`, a connected stream socket from `dial` or `std.sys.Net.accept`,
+/// and closes it when the `provide` block ends.
+pub layer TcpTransport(move fd: std.os.Fd): Transport needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move fd)
+
+    fn send(bytes: [u8]) fails { TransportError } {
+        try { std.sys.Net.send(fd, bytes)? } catch {
+            std.sys.IoError { kind, .. } => fail from_io(kind),
+        }
+    }
+
+    fn recv(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { TransportError } {
+        try { std.sys.Net.recv_upto(fd, mut into, max_bytes)? } catch {
+            std.sys.IoError { kind, .. } => fail from_io(kind),
+        }
+    }
+
+    fn shutdown() fails { TransportError } {
+        try { std.sys.Net.shutdown_write(fd)? } catch {
+            std.sys.IoError { kind, .. } => fail from_io(kind),
+        }
+    }
+}

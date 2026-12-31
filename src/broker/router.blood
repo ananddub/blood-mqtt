@@ -1,0 +1,161 @@
+// Topic router: which clients want a message published to a topic name.
+//
+// `+` matches exactly one level (it may be empty), `#` matches every remaining
+// level, including none: "a/#" matches "a". A filter that starts with a
+// wildcard does not match names that start with `$` (MQTT 3.1.1, 4.7.2).
+namespace blood_mqtt.broker
+
+/// False for an invalid filter or an invalid topic name.
+pub fn topic_matches(filter: str, name: str) -> bool {
+    if !blood_mqtt.codec.is_valid_topic_filter(filter) || !blood_mqtt.codec.is_valid_topic_name(name) {
+        return false
+    }
+    levels_match(filter, name)
+}
+
+/// Where the level starting at `from` ends.
+fn level_end(text: str, from: u64) -> u64 {
+    let end = from
+    while end < text.len() && text.byte(end) != 47u8 { end = end + 1u64 }
+    end
+}
+
+/// `topic_matches` for a filter and a name already known to be valid. It
+/// compares in place: it runs for every route on every message.
+fn levels_match(filter: str, name: str) -> bool {
+    // '$' is 36, '+' 43, '#' 35 and '/' 47.
+    if name.byte(0u64) == 36u8 && (filter.byte(0u64) == 43u8 || filter.byte(0u64) == 35u8) { return false }
+    let f = 0u64
+    let n = 0u64
+    let name_done = false
+    loop {
+        let f_end = level_end(filter, f)
+        let single = f_end - f == 1u64
+        if single && filter.byte(f) == 35u8 { return true }
+        if name_done { return false }
+        let n_end = level_end(name, n)
+        if !(single && filter.byte(f) == 43u8) {
+            if f_end - f != n_end - n { return false }
+            for i in 0u64..f_end - f {
+                if filter.byte(f + i) != name.byte(n + i) { return false }
+            }
+        }
+        if f_end == filter.len() { return n_end == name.len() }
+        f = f_end + 1u64
+        if n_end == name.len() { name_done = true } else { n = n_end + 1u64 }
+    }
+    false
+}
+
+struct Route {
+    filter: str,
+    qos: u8,
+    /// 5.0 subscription option bits (`NO_LOCAL`, `RETAIN_AS_PUBLISHED`, ...).
+    options: u8,
+    /// The filter is well formed; checked once, when subscribing.
+    valid: bool,
+}
+
+/// The subscriptions of one client.
+struct ClientRoutes {
+    client: u64,
+    routes: Vec<Route>,
+}
+
+/// One client that should receive a message.
+@derive(Copy)
+pub struct Match {
+    client: u64,
+    /// The highest QoS among this client's matching filters.
+    qos: u8,
+    /// One of its matching filters asked to keep the publisher's retain flag.
+    retain_as_published: bool = false,
+}
+
+/// Routes are grouped by client, so that a client leaving costs the same
+/// however many others there are.
+pub struct Router {
+    priv clients: Vec<ClientRoutes>,
+    /// Where each client is in `clients`.
+    priv index: std.Map<u64, u64>,
+}
+
+pub fn Router.new() -> Router {
+    Router { clients: Vec.new(), index: std.Map.new() }
+}
+
+/// Adds a subscription, or replaces the QoS of the same client and filter.
+/// The caller validates the filter; an invalid one never matches.
+pub fn Router.subscribe(mut r: Router, client: u64, filter: str, qos: u8) {
+    let _existed = r.subscribe_with(client, filter, qos, 0u8)
+}
+
+/// `subscribe` with 5.0 option bits. True if it replaced a subscription.
+pub fn Router.subscribe_with(mut r: Router, client: u64, filter: str, qos: u8, options: u8) -> bool {
+    let valid = blood_mqtt.codec.is_valid_topic_filter(filter)
+    let route = Route { filter: filter.clone(), qos, options, valid }
+    let .Some(i) = r.index.lookup(client) else {
+        r.index.insert(client, r.clients.len())
+        r.clients.push(ClientRoutes { client, routes: [move route] })
+        return false
+    }
+    for j in 0u64..r.clients[i].routes.len() {
+        if r.clients[i].routes[j].filter == filter {
+            r.clients[i].routes[j] = move route
+            return true
+        }
+    }
+    r.clients[i].routes.push(move route)
+    false
+}
+
+/// Drops one subscription. False if the client did not have it.
+pub fn Router.unsubscribe(mut r: Router, client: u64, filter: str) -> bool {
+    let .Some(i) = r.index.lookup(client) else { return false }
+    for j in 0u64..r.clients[i].routes.len() {
+        if r.clients[i].routes[j].filter == filter {
+            let _gone = Vec.try_remove(mut r.clients[i].routes, j)
+            if r.clients[i].routes.is_empty() { r.remove_client(client) }
+            return true
+        }
+    }
+    false
+}
+
+/// Drops every subscription of `client`. The last client takes its place, so
+/// nothing else moves.
+pub fn Router.remove_client(mut r: Router, client: u64) {
+    let .Some(i) = r.index.remove(client) else { return }
+    let _gone = try Vec.swap_remove(mut r.clients, i)
+    if i < r.clients.len() {
+        let moved = r.clients[i].client
+        r.index.insert(moved, i)
+    }
+}
+
+/// Each matching client appears once, however many of its filters match.
+pub fn Router.matches(r: Router, name: str) -> Vec<Match> {
+    r.matches_from(name, 0u64)
+}
+
+/// `matches` for a message `publisher` sent: its `NO_LOCAL` filters are skipped.
+pub fn Router.matches_from(r: Router, name: str, publisher: u64) -> Vec<Match> {
+    let found: Vec<Match> = Vec.new()
+    if !blood_mqtt.codec.is_valid_topic_name(name) { return found }
+    for i in 0u64..r.clients.len() {
+        let client = r.clients[i].client
+        let matched = false
+        let qos = 0u8
+        let keeps = false
+        for j in 0u64..r.clients[i].routes.len() {
+            let options = r.clients[i].routes[j].options
+            if client == publisher && (options & blood_mqtt.codec.NO_LOCAL) != 0u8 { continue }
+            if !r.clients[i].routes[j].valid || !levels_match(r.clients[i].routes[j].filter, name) { continue }
+            matched = true
+            if r.clients[i].routes[j].qos > qos { qos = r.clients[i].routes[j].qos }
+            if (options & blood_mqtt.codec.RETAIN_AS_PUBLISHED) != 0u8 { keeps = true }
+        }
+        if matched { found.push(Match { client, qos, retain_as_published: keeps }) }
+    }
+    found
+}

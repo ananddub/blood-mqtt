@@ -1,0 +1,222 @@
+// Tests for the session lifecycle and QoS 1 delivery.
+//
+// Run: blood test -k session
+namespace blood_mqtt.session
+
+fn connect_for(client_id: str) -> blood_mqtt.codec.Connect {
+    blood_mqtt.codec.Connect {
+        client_id: client_id.clone(),
+        clean_session: true,
+        keep_alive: 60u16,
+        will: .None,
+        username: .None,
+        password: .None,
+    }
+}
+
+// These helpers trap on anything unexpected, so that no test has a failure path
+// on which a linear value would be left behind. In unreachable match arms,
+// `assert false` comes after the linear value is consumed: the checker (0.0.28)
+// reports a leak when it comes first.
+
+fn start(client_id: str) -> MqttSession {
+    let opened = try { open(connect_for(client_id))? } catch {
+        blood_mqtt.codec.CodecError { fault } => { assert false }
+    }
+    let Opened { session, wire } = opened
+    session
+}
+
+fn send_qos(mut s: MqttSession, qos: u8) -> Sent {
+    try { publish(mut s, "t", [0x68u8, 0x69u8], qos, false)? } catch {
+        SessionError { fault } => { assert false }
+        blood_mqtt.codec.CodecError { fault } => { assert false }
+    }
+}
+
+fn send_tracked(mut s: MqttSession) -> InFlightPublish {
+    match send_qos(mut s, 1u8) {
+        Sent.Tracked { wire, pending } => pending,
+        Sent.Untracked { wire } => { assert false },
+    }
+}
+
+/// Acknowledges `pending`, which must belong to `s`.
+fn settle(move pending: InFlightPublish, mut s: MqttSession) {
+    let id = packet_id_of(pending)
+    match ack(move pending, mut s, id) {
+        Acked.Delivered => {}
+        Acked.NotMine { pending } => {
+            settle(move pending, mut s)
+            assert false
+        }
+    }
+}
+
+/// Ends a session that has nothing in flight and returns the DISCONNECT bytes.
+fn finish(move s: MqttSession) -> Vec<u8> {
+    let result = try { disconnect(move s)? } catch {
+        blood_mqtt.codec.CodecError { fault } => { assert false }
+    }
+    match result {
+        Disconnected.Closed { wire } => wire,
+        Disconnected.Busy { session, in_flight } => {
+            finish(move session)
+            assert false
+        }
+    }
+}
+
+test "mqtt session: open sends CONNECT and disconnect sends DISCONNECT" {
+    let opened = try { open(connect_for("id"))? } catch {
+        blood_mqtt.codec.CodecError { fault } => { assert false }
+    }
+    let Opened { session, wire } = opened
+    assert std.bytes.eq(wire, [
+        0x10u8, 14u8, 0u8, 4u8, 0x4Du8, 0x51u8, 0x54u8, 0x54u8,
+        4u8, 0x02u8, 0u8, 60u8, 0u8, 2u8, 0x69u8, 0x64u8,
+    ])
+    assert std.bytes.eq(finish(move session), [0xE0u8, 0u8])
+}
+
+test "mqtt session qos 0: nothing to track" {
+    let s = start("a")
+    match send_qos(mut s, 0u8) {
+        Sent.Untracked { wire } =>
+            assert std.bytes.eq(wire, [0x30u8, 5u8, 0u8, 1u8, 0x74u8, 0x68u8, 0x69u8]),
+        Sent.Tracked { wire, pending } => {
+            settle(move pending, mut s)
+            assert false
+        }
+    }
+    let _bye = finish(move s)
+}
+
+test "mqtt session qos 1: ack frees the publish" {
+    let s = start("a")
+    match send_qos(mut s, 1u8) {
+        Sent.Tracked { wire, pending } => {
+            assert std.bytes.eq(wire, [0x32u8, 7u8, 0u8, 1u8, 0x74u8, 0u8, 1u8, 0x68u8, 0x69u8])
+            settle(move pending, mut s)
+        }
+        Sent.Untracked { wire } => assert false,
+    }
+    let _bye = finish(move s)
+}
+
+test "mqtt session qos 1: a PUBACK for another id keeps the publish pending" {
+    let s = start("a")
+    let first = send_tracked(mut s)
+    let second = send_tracked(mut s)
+    assert packet_id_of(first) == 1u16 && packet_id_of(second) == 2u16
+    match ack(move first, mut s, 2u16) {
+        Acked.NotMine { pending } => settle(move pending, mut s),
+        Acked.Delivered => assert false,
+    }
+    settle(move second, mut s)
+    let _bye = finish(move s)
+}
+
+test "mqtt session: disconnect is refused while a publish is in flight" {
+    let s = start("a")
+    let pending = send_tracked(mut s)
+    let result = try { disconnect(move s)? } catch {
+        blood_mqtt.codec.CodecError { fault } => { assert false }
+    }
+    match result {
+        Disconnected.Busy { session, in_flight } => {
+            assert in_flight == 1u64
+            settle(move pending, mut session)
+            let _bye = finish(move session)
+        }
+        Disconnected.Closed { wire } => {
+            // Unreachable, but the publish still has to be consumed.
+            let other = start("a")
+            settle(move pending, mut other)
+            let _bye = finish(move other)
+            assert false
+        }
+    }
+}
+
+/// Retries until the session gives up, checking each resend on the way.
+fn exhaust(move pending: InFlightPublish, mut s: MqttSession, resends: u64) -> u64 {
+    match retry(move pending, mut s) {
+        Retried.Resend { wire, pending } => {
+            // Same packet id as the first send, with DUP set.
+            assert std.bytes.eq(wire, [0x3Au8, 7u8, 0u8, 1u8, 0x74u8, 0u8, 1u8, 0x68u8, 0x69u8])
+            exhaust(move pending, mut s, resends + 1u64)
+        }
+        Retried.GaveUp { message } => {
+            assert message.packet_id == 1u16
+            resends
+        }
+        Retried.WrongSession { pending } => {
+            settle(move pending, mut s)
+            assert false
+            resends
+        }
+    }
+}
+
+test "mqtt session qos 1: retry resends with DUP, then gives the message back" {
+    let s = start("a")
+    let pending = send_tracked(mut s)
+    assert exhaust(move pending, mut s, 0u64) == MAX_RETRIES
+    let _bye = finish(move s)
+}
+
+test "mqtt session qos 1: another session cannot ack or retry a publish" {
+    let a = start("a")
+    let b = start("b")
+    let from_a = send_tracked(mut a)
+    let from_b = send_tracked(mut b)
+    let id = packet_id_of(from_a)
+    match ack(move from_a, mut b, id) {
+        Acked.NotMine { pending } => match retry(move pending, mut b) {
+            Retried.WrongSession { pending } => settle(move pending, mut a),
+            Retried.Resend { wire, pending } => {
+                settle(move pending, mut a)
+                assert false
+            }
+            Retried.GaveUp { message } => assert false,
+        },
+        Acked.Delivered => assert false,
+    }
+    settle(move from_b, mut b)
+    let _bye_a = finish(move a)
+    let _bye_b = finish(move b)
+}
+
+test "mqtt session: QoS 2 is refused and leaves the session usable" {
+    let s = start("a")
+    let refused = try {
+        match publish(mut s, "t", [1u8], 2u8, false)? {
+            Sent.Untracked { wire } => false,
+            Sent.Tracked { wire, pending } => {
+                settle(move pending, mut s)
+                false
+            }
+        }
+    } catch {
+        SessionError { fault } => false,
+        blood_mqtt.codec.CodecError { fault } => true,
+    }
+    assert refused
+    let _bye = finish(move s)
+}
+
+test "mqtt session: packet ids wrap past zero and skip ids in flight" {
+    let s = start("a")
+    let first = send_tracked(mut s)
+    s.next_id = 65535u16
+    let last = send_tracked(mut s)
+    let wrapped = send_tracked(mut s)
+    assert packet_id_of(last) == 65535u16
+    // Id 1 is still held by `first`.
+    assert packet_id_of(wrapped) == 2u16
+    settle(move first, mut s)
+    settle(move last, mut s)
+    settle(move wrapped, mut s)
+    let _bye = finish(move s)
+}

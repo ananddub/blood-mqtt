@@ -1,0 +1,492 @@
+// Keep-alive rules, then whole sessions: against a scripted broker over
+// `TcpTransport` on loopback, and over `MockTransport`.
+//
+// Run: blood test -k "mqtt client"
+namespace blood_mqtt.client
+
+/// Writes and pongs are totals, as the session counts them.
+fn is_idle(a: Action) -> bool { match a { Action.Idle => true, _ => false } }
+fn is_ping(a: Action) -> bool { match a { Action.Ping => true, _ => false } }
+fn is_expired(a: Action) -> bool { match a { Action.Expired => true, _ => false } }
+
+test "mqtt client keep-alive: tick is half the interval, 0 is off" {
+    assert tick_ns(0u16) == 0u64
+    assert tick_ns(1u16) == 500_000_000u64
+    assert tick_ns(60u16) == 30_000_000_000u64
+}
+
+test "mqtt client keep-alive: pings only when nothing was written" {
+    let k = KeepAlive {}
+    // Something was written since the last tick, so no ping.
+    assert is_idle(KeepAlive.tick(mut k, 1u64, 0u64, false))
+    assert is_idle(KeepAlive.tick(mut k, 2u64, 0u64, false))
+    assert is_ping(KeepAlive.tick(mut k, 2u64, 0u64, false))
+    // The PINGREQ itself counts as a write, and PINGRESP arrived.
+    assert is_idle(KeepAlive.tick(mut k, 3u64, 1u64, false))
+    assert is_ping(KeepAlive.tick(mut k, 3u64, 1u64, false))
+}
+
+test "mqtt client keep-alive: an unanswered ping expires after two ticks" {
+    let k = KeepAlive {}
+    assert is_ping(KeepAlive.tick(mut k, 0u64, 0u64, false))
+    assert is_idle(KeepAlive.tick(mut k, 1u64, 0u64, false))
+    // Other traffic does not stand in for PINGRESP.
+    assert is_expired(KeepAlive.tick(mut k, 9u64, 0u64, false))
+}
+
+test "mqtt client keep-alive: a blocked reader does not expire" {
+    let k = KeepAlive {}
+    assert is_ping(KeepAlive.tick(mut k, 0u64, 0u64, false))
+    for i in 0u64..5u64 { assert is_idle(KeepAlive.tick(mut k, 1u64, 0u64, true)) }
+    assert is_idle(KeepAlive.tick(mut k, 1u64, 0u64, false))
+    assert is_expired(KeepAlive.tick(mut k, 1u64, 0u64, false))
+}
+
+/// What the scripted broker does after accepting.
+@derive(Copy)
+enum Script {
+    Refuse,
+    Silent,
+    HangUp,
+    Exchange,
+    AnswerPings,
+    IgnorePings,
+    SendGarbage,
+}
+
+/// The next packet from the client, or `None` once it has closed.
+fn next(mut received: blood_mqtt.transport.Inbox) -> Option<blood_mqtt.codec.Packet> needs { blood_mqtt.transport.Transport } {
+    try { Option.Some(blood_mqtt.transport.recv_packet(mut received, 65536u64)?) } catch {
+        e => Option.None,
+    }
+}
+
+fn reply(packet: blood_mqtt.codec.Packet) -> bool needs { blood_mqtt.transport.Transport } {
+    send_direct(packet).is_none()
+}
+
+/// True when the client sends DISCONNECT and then closes its side.
+fn says_goodbye(mut received: blood_mqtt.transport.Inbox) -> bool needs { blood_mqtt.transport.Transport } {
+    loop {
+        let got = next(mut received)
+        let .Some(packet) = got else { return false }
+        match packet {
+            blood_mqtt.codec.Packet.Disconnect => break,
+            blood_mqtt.codec.Packet.Pingreq => { let _ok = reply(blood_mqtt.codec.Packet.Pingresp) }
+            _ => return false,
+        }
+    }
+    next(mut received).is_none()
+}
+
+fn serve(script: Script, stop: std.tasks.CancelSource) -> bool needs { blood_mqtt.transport.Transport } {
+    let received = blood_mqtt.transport.Inbox.new()
+    let first = next(mut received)
+    let .Some(connect) = first else { return false }
+    if !(connect is .Connect) { return false }
+    if script is .Silent { return next(mut received).is_none() }
+    if script is .Refuse {
+        return reply(blood_mqtt.codec.Packet.Connack { session_present: false, return_code: 5u8 })
+    }
+    if !reply(blood_mqtt.codec.Packet.Connack { session_present: false, return_code: 0u8 }) { return false }
+    match script {
+        Script.HangUp => true,
+        // PUBREC (QoS 2) is not supported by the codec. No DISCONNECT follows
+        // an error: the connection just drops.
+        Script.SendGarbage => send_wire([0x50u8, 0x02u8, 0x00u8, 0x01u8]).is_none() && next(mut received).is_none(),
+        Script.Exchange => {
+            // The client's QoS 1 publish, which we acknowledge.
+            let got = next(mut received)
+            let .Some(packet) = got else { return false }
+            let id = match packet {
+                blood_mqtt.codec.Packet.Publish { publish } => publish.packet_id,
+                _ => return false,
+            }
+            if !reply(blood_mqtt.codec.Packet.Puback { packet_id: id }) { return false }
+            // Our QoS 1 publish, which the client must acknowledge by itself.
+            let publish = blood_mqtt.codec.Publish {
+                topic: "t", payload: [1u8, 2u8], qos: 1u8, retain: false, dup: false, packet_id: 9u16,
+            }
+            if !reply(blood_mqtt.codec.Packet.Publish { publish: move publish }) { return false }
+            let ack = next(mut received)
+            let .Some(answer) = ack else { return false }
+            let acked = match answer {
+                blood_mqtt.codec.Packet.Puback { packet_id } => packet_id == 9u16,
+                _ => false,
+            }
+            std.tasks.CancelSource.cancel(stop)
+            acked && says_goodbye(mut received)
+        }
+        Script.AnswerPings => {
+            for i in 0u64..2u64 {
+                let got = next(mut received)
+                let .Some(packet) = got else { return false }
+                if !(packet is .Pingreq) { return false }
+                if !reply(blood_mqtt.codec.Packet.Pingresp) { return false }
+            }
+            std.tasks.CancelSource.cancel(stop)
+            says_goodbye(mut received)
+        }
+        Script.IgnorePings => {
+            let got = next(mut received)
+            let .Some(packet) = got else { return false }
+            // Then the client gives up without a DISCONNECT.
+            packet is .Pingreq && next(mut received).is_none()
+        }
+        Script.Refuse => false,
+        Script.Silent => false,
+    }
+}
+
+fn broker(listener: std.os.Fd, script: Script, stop: std.tasks.CancelSource) -> bool needs { std.sys.Net } {
+    try {
+        let conn: std.os.Fd = std.sys.Net.accept(listener)?
+        provide { blood_mqtt.transport.TcpTransport(move conn) } { serve(script, stop) }
+    } catch {
+        std.sys.IoError { path, kind } => false,
+    }
+}
+
+fn options(keep_alive: u16, retry_ms: u64, drain_timeout_ms: u64) -> Options {
+    Options {
+        connect: blood_mqtt.codec.Connect {
+            client_id: "test",
+            clean_session: true,
+            keep_alive,
+            will: Option.None,
+            username: Option.None,
+            password: Option.None,
+        },
+        connect_timeout_ms: 500u64,
+        retry_ms,
+        drain_timeout_ms,
+    }
+}
+
+struct Outcome {
+    end: End,
+    unacked: u64,
+    broker_ok: bool,
+    inbox: u64,
+}
+
+fn qos1(topic: str) -> Command {
+    Command.Publish { topic: topic.clone(), payload: [7u8], qos: 1u8, retain: false }
+}
+
+/// Runs one TCP session against `script`. `queued` goes out after CONNACK.
+fn tcp_session(script: Script, keep_alive: u16, move queued: Vec<Command>) -> Outcome
+    needs { std.sys.Net, std.tasks.Tasks }
+    fails { std.sys.IoError, blood_mqtt.transport.TransportError }
+{
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let fd = blood_mqtt.transport.dial(std.sys.SocketAddr.localhost(port), .None)?
+
+    let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+    let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+    for command in move queued { let _queued = outbox.send(move command) }
+    let stop = std.tasks.CancelSource.new()
+    let settings = options(keep_alive, 5_000u64, 5_000u64)
+
+    let outcome = scope {
+        let served = fork { broker(listener, script, stop) }
+        let report = provide { blood_mqtt.transport.TcpTransport(move fd) } {
+            run(settings, outbox, inbox, stop)
+        }
+        let broker_ok = std.tasks.Task.join_ok(move served)
+        Outcome { end: report.end, unacked: report.unacked.len(), broker_ok, inbox: inbox.len() }
+    }
+
+    std.tasks.CancelSource.close(move stop)
+    std.sync.Channel.release(move outbox)
+    std.sync.Channel.release(move inbox)
+    outcome
+}
+
+/// `MockTransport` reports a close when it has nothing queued. This makes `recv`
+/// wait instead, like a socket.
+layer Patient: blood_mqtt.transport.Transport needs { blood_mqtt.transport.Transport, std.tasks.Tasks } {
+    fn recv(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { blood_mqtt.transport.TransportError } {
+        loop {
+            let count = blood_mqtt.transport.Transport.recv(mut into, max_bytes)?
+            if count > 0u64 { return count }
+            try { std.tasks.sleep(std.time.millis(1i64))? } catch {
+                std.tasks.Cancelled {} => fail blood_mqtt.transport.TransportError.Closed,
+            }
+        }
+    }
+    ..
+}
+
+/// What the client has sent over the mock, packet by packet.
+fn mock_sent() -> Vec<blood_mqtt.codec.Packet> needs { blood_mqtt.transport.MockControl } {
+    let pending = std.bytes.Bytes.new()
+    pending.push_bytes(blood_mqtt.transport.MockControl.sent().view_of())
+    let packets: Vec<blood_mqtt.codec.Packet> = Vec.new()
+    let at = 0u64
+    loop {
+        let found = try {
+            match blood_mqtt.codec.decode(pending.view_of()[at..pending.len()], 65536u64)? {
+                blood_mqtt.codec.Decoded.NeedMore => false,
+                blood_mqtt.codec.Decoded.Complete { packet, used } => {
+                    packets.push(move packet)
+                    at = at + used
+                    true
+                }
+            }
+        } catch {
+            blood_mqtt.codec.CodecError { fault } => false,
+        }
+        if !found { break }
+    }
+    packets
+}
+
+fn mock_reply(packet: blood_mqtt.codec.Packet) needs { blood_mqtt.transport.MockControl } {
+    try { blood_mqtt.transport.MockControl.feed(blood_mqtt.codec.encode(packet)?.view_of()) } catch {
+        blood_mqtt.codec.CodecError { fault } => { assert false }
+    }
+}
+
+/// Waits (up to 5 s) until the client has sent `count` packets.
+fn mock_await(count: u64) -> bool needs { blood_mqtt.transport.MockControl, std.tasks.Tasks } {
+    for i in 0u64..5_000u64 {
+        if mock_sent().len() >= count { return true }
+        try { std.tasks.sleep(std.time.millis(1i64))? } catch {
+            std.tasks.Cancelled {} => return false,
+        }
+    }
+    false
+}
+
+fn is_publish(packet: blood_mqtt.codec.Packet, id: u16, dup: bool) -> bool {
+    match packet {
+        blood_mqtt.codec.Packet.Publish { publish } => publish.packet_id == id && publish.dup == dup,
+        _ => false,
+    }
+}
+
+/// A broker for one QoS 1 publish: acknowledges it after `ignored` copies, then
+/// asks the client to stop. `ignored` past the retry limit never acknowledges.
+fn mock_broker(ignored: u64, stop: std.tasks.CancelSource) -> bool
+    needs { blood_mqtt.transport.MockControl, std.tasks.Tasks }
+{
+    if !mock_await(1u64) { return false }
+    mock_reply(blood_mqtt.codec.Packet.Connack { session_present: false, return_code: 0u8 })
+    if ignored > blood_mqtt.session.MAX_RETRIES {
+        // CONNECT, the publish and every resend.
+        return mock_await(2u64 + blood_mqtt.session.MAX_RETRIES)
+    }
+    if !mock_await(2u64 + ignored) { return false }
+    let sent = mock_sent()
+    for i in 0u64..ignored + 1u64 {
+        // The same id every time, with DUP on each resend.
+        if !is_publish(sent[1u64 + i], 1u16, i > 0u64) { return false }
+    }
+    mock_reply(blood_mqtt.codec.Packet.Puback { packet_id: 1u16 })
+    std.tasks.CancelSource.cancel(stop)
+    true
+}
+
+/// One publish over the mock. `inbox` counts CONNACK and PUBACKs.
+fn mock_publish(ignored: u64, retry_ms: u64) -> (Outcome, bool)
+    needs { blood_mqtt.transport.Transport, blood_mqtt.transport.MockControl, std.tasks.Tasks }
+{
+    let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+    let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+    let _queued = outbox.send(qos1("t"))
+    let stop = std.tasks.CancelSource.new()
+    let settings = options(0u16, retry_ms, 1_000u64)
+
+    let result = scope {
+        let served = fork { mock_broker(ignored, stop) }
+        let report = run(settings, outbox, inbox, stop)
+        let broker_ok = std.tasks.Task.join_ok(move served)
+        let sent = mock_sent()
+        let goodbye = sent[sent.len() - 1u64] is .Disconnect
+        (Outcome { end: report.end, unacked: report.unacked.len(), broker_ok, inbox: inbox.len() }, goodbye)
+    }
+
+    std.tasks.CancelSource.close(move stop)
+    std.sync.Channel.release(move outbox)
+    std.sync.Channel.release(move inbox)
+    result
+}
+
+test "mqtt client mock: a late PUBACK is met by a resend with DUP" {
+    provide { blood_mqtt.transport.MockTransport, std.tasks.PoolTasks, Patient } {
+        let (got, goodbye) = mock_publish(1u64, 100u64)
+        assert got.broker_ok
+        assert got.end is .Stopped
+        assert got.unacked == 0u64
+        assert got.inbox == 2u64
+        assert goodbye
+        assert blood_mqtt.transport.MockControl.is_shut_down()
+    }
+}
+
+test "mqtt client mock: no PUBACK gives the publish back" {
+    provide { blood_mqtt.transport.MockTransport, std.tasks.PoolTasks, Patient } {
+        let (got, goodbye) = mock_publish(99u64, 20u64)
+        assert got.broker_ok
+        assert got.end is .Undelivered
+        assert got.unacked == 1u64
+        // After a failure the broker must publish the will.
+        assert !goodbye
+    }
+}
+
+/// Stops while a publish is unacknowledged.
+test "mqtt client mock: a clean stop waits only drain_timeout_ms for PUBACK" {
+    provide { blood_mqtt.transport.MockTransport, std.tasks.PoolTasks, Patient } {
+        let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+        let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+        let _queued = outbox.send(qos1("t"))
+        let _bye = outbox.send(Command.Send { packet: blood_mqtt.codec.Packet.Disconnect })
+        mock_reply(blood_mqtt.codec.Packet.Connack { session_present: false, return_code: 0u8 })
+        let stop = std.tasks.CancelSource.new()
+
+        let report = run(options(0u16, 5_000u64, 50u64), outbox, inbox, stop)
+        assert report.end is .Stopped
+        assert report.unacked.len() == 1u64
+        let sent = mock_sent()
+        assert sent.len() == 3u64
+        assert sent[2u64] is .Disconnect
+
+        std.tasks.CancelSource.close(move stop)
+        std.sync.Channel.release(move outbox)
+        std.sync.Channel.release(move inbox)
+    }
+}
+
+test "mqtt client mock: closing outbox stops after the PUBACK" {
+    provide { blood_mqtt.transport.MockTransport, std.tasks.PoolTasks, Patient } {
+        let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+        let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+        let _queued = outbox.send(qos1("t"))
+        outbox.close()
+        let stop = std.tasks.CancelSource.new()
+
+        let report = scope {
+            let served = fork {
+                if !mock_await(1u64) { false } else {
+                    mock_reply(blood_mqtt.codec.Packet.Connack { session_present: false, return_code: 0u8 })
+                    let published = mock_await(2u64)
+                    mock_reply(blood_mqtt.codec.Packet.Puback { packet_id: 1u16 })
+                    published
+                }
+            }
+            let report = run(options(0u16, 5_000u64, 5_000u64), outbox, inbox, stop)
+            assert std.tasks.Task.join_ok(move served)
+            report
+        }
+        assert report.end is .Stopped
+        assert report.unacked.is_empty()
+
+        std.tasks.CancelSource.close(move stop)
+        std.sync.Channel.release(move outbox)
+        std.sync.Channel.release(move inbox)
+    }
+}
+
+/// Runs a session over a mock that already holds the broker's whole answer.
+fn scripted(move queued: Vec<Command>) -> Report
+    needs { blood_mqtt.transport.Transport, std.tasks.Tasks }
+{
+    let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+    let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+    for command in move queued { let _queued = outbox.send(move command) }
+    let stop = std.tasks.CancelSource.new()
+    let report = run(options(0u16, 5_000u64, 1_000u64), outbox, inbox, stop)
+    std.tasks.CancelSource.close(move stop)
+    std.sync.Channel.release(move outbox)
+    std.sync.Channel.release(move inbox)
+    report
+}
+
+test "mqtt client mock: the transport closing ends the session" {
+    provide { blood_mqtt.transport.MockTransport, std.tasks.PoolTasks } {
+        mock_reply(blood_mqtt.codec.Packet.Connack { session_present: false, return_code: 0u8 })
+        assert scripted([]).end is .Closed
+    }
+}
+
+test "mqtt client mock: a packet before CONNACK is a protocol error" {
+    provide { blood_mqtt.transport.MockTransport, std.tasks.PoolTasks, Patient } {
+        mock_reply(blood_mqtt.codec.Packet.Pingresp)
+        assert scripted([]).end is .Protocol
+    }
+}
+
+test "mqtt client mock: an untracked PUBLISH and QoS 2 are refused" {
+    provide { blood_mqtt.transport.MockTransport, std.tasks.PoolTasks, Patient } {
+        mock_reply(blood_mqtt.codec.Packet.Connack { session_present: false, return_code: 0u8 })
+        let raw = blood_mqtt.codec.Publish {
+            topic: "t", payload: [], qos: 0u8, retain: false, dup: false, packet_id: 0u16,
+        }
+        assert scripted([Command.Send { packet: blood_mqtt.codec.Packet.Publish { publish: move raw } }]).end is .Protocol
+    }
+    provide { blood_mqtt.transport.MockTransport, std.tasks.PoolTasks, Patient } {
+        mock_reply(blood_mqtt.codec.Packet.Connack { session_present: false, return_code: 0u8 })
+        let qos2 = Command.Publish { topic: "t", payload: [], qos: 2u8, retain: false }
+        assert scripted([move qos2]).end is .Protocol
+    }
+}
+
+test "mqtt client tcp: publish both ways, then a clean stop" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let got = tcp_session(Script.Exchange, 0u16, [qos1("a/b")])?
+        assert got.broker_ok
+        assert got.end is .Stopped
+        assert got.unacked == 0u64
+        // CONNACK, PUBACK and the broker's PUBLISH.
+        assert got.inbox == 3u64
+    }
+}
+
+test "mqtt client tcp: PINGREQ keeps an idle session alive" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let got = tcp_session(Script.AnswerPings, 1u16, [])?
+        assert got.broker_ok
+        assert got.end is .Stopped
+        // PINGRESP is not passed on.
+        assert got.inbox == 1u64
+    }
+}
+
+test "mqtt client tcp: a broker that ignores PINGREQ is dropped" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let got = tcp_session(Script.IgnorePings, 1u16, [])?
+        assert got.broker_ok
+        assert got.end is .KeepAliveExpired
+    }
+}
+
+test "mqtt client tcp: broker hangs up" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let got = tcp_session(Script.HangUp, 60u16, [])?
+        assert got.broker_ok
+        assert got.end is .Closed
+    }
+}
+
+test "mqtt client tcp: unsupported packet from the broker" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let got = tcp_session(Script.SendGarbage, 60u16, [])?
+        assert got.broker_ok
+        assert got.end is .Protocol
+    }
+}
+
+test "mqtt client tcp: refused CONNECT and no CONNACK" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let refused = tcp_session(Script.Refuse, 60u16, [])?
+        assert refused.broker_ok
+        assert refused.end is .Refused
+        let silent = tcp_session(Script.Silent, 60u16, [])?
+        assert silent.broker_ok
+        assert silent.end is .ConnectTimeout
+    }
+}

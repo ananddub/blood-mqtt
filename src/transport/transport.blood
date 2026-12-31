@@ -1,0 +1,142 @@
+// The byte stream MQTT runs on, and packet I/O on top of it.
+//
+// `Transport` is an effect: protocol code asks for it with `needs`, and the
+// caller picks the layer (`TcpTransport` for sockets, `MockTransport` for
+// tests). One provided layer is one connection.
+namespace blood_mqtt.transport
+
+/// Most bytes one `recv` asks the transport for.
+const READ_CHUNK: u64 = 16_384u64
+
+@derive(Copy)
+pub enum TransportError {
+    /// The connection is closed and no packet was cut short.
+    Closed,
+    /// The peer closed in the middle of a packet.
+    Truncated,
+    TimedOut,
+    /// Any other I/O failure.
+    Failed { kind: std.sys.IoKind },
+}
+
+/// Shareable: one task may wait in `recv` while another calls `send`.
+pub shareable service Transport {
+    /// Writes all of `bytes`.
+    fn send(bytes: [u8]) fails { TransportError };
+    /// Appends at most `max_bytes` (greater than 0) to `into`, waiting for
+    /// data. Returns how many arrived, or 0 once the peer has closed.
+    fn recv(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { TransportError };
+    /// Ends our side: the peer reads what was sent, then sees the close.
+    fn shutdown() fails { TransportError };
+}
+
+/// Bytes received but not yet decoded. Keep one per connection: a single read
+/// can hold the start of the next packet.
+pub struct Inbox {
+    bytes: std.bytes.Bytes,
+    /// Where the next packet begins. What is before it is dropped before the
+    /// next read, so decoding a buffered packet moves no bytes.
+    start: u64,
+}
+
+pub fn Inbox.new() -> Inbox {
+    Inbox { bytes: std.bytes.Bytes.new(), start: 0u64 }
+}
+
+/// How many bytes are waiting to be decoded.
+pub fn Inbox.len(inbox: Inbox) -> u64 {
+    inbox.bytes.len() - inbox.start
+}
+
+/// Appends bytes the caller read itself, for a transport that must not wait.
+pub fn Inbox.push(mut inbox: Inbox, bytes: [u8]) {
+    inbox.bytes.consume(inbox.start)
+    inbox.start = 0u64
+    inbox.bytes.push_bytes(bytes)
+}
+
+/// Gives back a buffer that grew large, once everything in it is decoded.
+pub fn Inbox.trim(mut inbox: Inbox) {
+    if inbox.start == inbox.bytes.len() && inbox.bytes.cap() > READ_CHUNK {
+        inbox.bytes = std.bytes.Bytes.new()
+        inbox.start = 0u64
+    }
+}
+
+/// Appends the next read to what is waiting.
+fn fill(mut inbox: Inbox) needs { Transport } fails { TransportError } {
+    inbox.bytes.consume(inbox.start)
+    inbox.start = 0u64
+    if Transport.recv(mut inbox.bytes, READ_CHUNK)? == 0u64 {
+        if inbox.len() > 0u64 { fail TransportError.Truncated }
+        fail TransportError.Closed
+    }
+}
+
+pub fn send_packet(packet: blood_mqtt.codec.Packet)
+    needs { Transport }
+    fails { TransportError, blood_mqtt.codec.CodecError }
+{
+    let bytes = blood_mqtt.codec.encode(packet)?
+    Transport.send(bytes)?
+}
+
+/// The next packet, reading until a whole one has arrived. `max_size` limits one
+/// packet (see `blood_mqtt.codec.decode`). After a `CodecError` the stream cannot be
+/// resynchronized, so drop the connection.
+pub fn recv_packet(mut inbox: Inbox, max_size: u64) -> blood_mqtt.codec.Packet
+    needs { Transport }
+    fails { TransportError, blood_mqtt.codec.CodecError }
+{
+    loop {
+        match blood_mqtt.codec.decode(inbox.bytes.view_of()[inbox.start..inbox.bytes.len()], max_size)? {
+            blood_mqtt.codec.Decoded.NeedMore => fill(mut inbox)?,
+            blood_mqtt.codec.Decoded.Complete { packet, used } => {
+                inbox.start = inbox.start + used
+                return packet.clone()
+            }
+        }
+    }
+}
+
+/// `send_packet` for a connection speaking `version`.
+pub fn send_as(packet: blood_mqtt.codec.Packet, version: blood_mqtt.codec.Version, extras: blood_mqtt.codec.Extras)
+    needs { Transport }
+    fails { TransportError, blood_mqtt.codec.CodecError }
+{
+    let bytes = blood_mqtt.codec.encode_as(packet, version, extras)?
+    Transport.send(bytes)?
+}
+
+/// A packet with what 5.0 adds to it.
+pub struct Received {
+    packet: blood_mqtt.codec.Packet,
+    extras: blood_mqtt.codec.Extras,
+    /// From CONNECT's protocol level; otherwise the version asked for.
+    version: blood_mqtt.codec.Version,
+}
+
+/// The next packet already in `inbox`, without reading: `.None` until a whole
+/// one is there.
+pub fn buffered_as(mut inbox: Inbox, max_size: u64, version: blood_mqtt.codec.Version) -> Option<Received>
+    fails { blood_mqtt.codec.CodecError }
+{
+    match blood_mqtt.codec.decode_as(inbox.bytes.view_of()[inbox.start..inbox.bytes.len()], max_size, version)? {
+        blood_mqtt.codec.Framed.NeedMore => .None,
+        blood_mqtt.codec.Framed.Complete { packet, extras, version: found, used } => {
+            inbox.start = inbox.start + used
+            .Some(Received { packet: packet.clone(), extras: extras.clone(), version: found })
+        }
+    }
+}
+
+/// `recv_packet` for a connection speaking `version` (see `blood_mqtt.codec.decode_as`).
+pub fn recv_as(mut inbox: Inbox, max_size: u64, version: blood_mqtt.codec.Version) -> Received
+    needs { Transport }
+    fails { TransportError, blood_mqtt.codec.CodecError }
+{
+    loop {
+        if buffered_as(mut inbox, max_size, version)? is .Some(received) { return move received }
+        fill(mut inbox)?
+    }
+}

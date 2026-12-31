@@ -1,0 +1,304 @@
+// Bytes -> packet.
+//
+// TCP is a stream: one read may hold half a packet or several packets. So
+// `decode` looks at the front of a buffer and answers either `NeedMore`, or a
+// packet plus how many bytes it used. The caller then drops those bytes.
+// Input comes from the network, so bad data must fail, never trap.
+namespace blood_mqtt.codec
+
+pub enum Decoded {
+    NeedMore,
+    Complete { packet: Packet, used: u64 },
+}
+
+/// A read position inside one packet body.
+struct Reader {
+    pos: u64,
+}
+
+fn left(r: Reader, body: [u8]) -> u64 {
+    body.len() - r.pos
+}
+
+fn read_u8(mut r: Reader, body: [u8]) -> u8 fails { CodecError } {
+    malformed_unless(left(r, body) >= 1u64)?
+    let value = body[r.pos]
+    r.pos = r.pos + 1u64
+    value
+}
+
+fn read_u16(mut r: Reader, body: [u8]) -> u16 fails { CodecError } {
+    let high = read_u8(mut r, body)?
+    let low = read_u8(mut r, body)?
+    (high.to_u64() * 256u64 + low.to_u64()).to_u16()
+}
+
+fn read_packet_id(mut r: Reader, body: [u8]) -> u16 fails { CodecError } {
+    let id = read_u16(mut r, body)?
+    malformed_unless(id != 0u16)?
+    id
+}
+
+fn read_exact(mut r: Reader, body: [u8], count: u64) -> Vec<u8> fails { CodecError } {
+    malformed_unless(left(r, body) >= count)?
+    let out: Vec<u8> = body[r.pos..r.pos + count].to_vec()
+    r.pos = r.pos + count
+    out
+}
+
+fn read_binary(mut r: Reader, body: [u8]) -> Vec<u8> fails { CodecError } {
+    let count = read_u16(mut r, body)?.to_u64()
+    read_exact(mut r, body, count)?
+}
+
+/// A length-prefixed UTF-8 string without U+0000.
+fn read_string(mut r: Reader, body: [u8]) -> str fails { CodecError } {
+    let count = read_u16(mut r, body)?.to_u64()
+    malformed_unless(left(r, body) >= count)?
+    let decoded = try { std.text.from_utf8_slice(body[r.pos..r.pos + count])? } catch {
+        std.Malformed { at } => fail CodecError { fault: Fault.Malformed },
+    }
+    r.pos = r.pos + count
+    malformed_unless(!decoded.contains("\0"))?
+    decoded
+}
+
+/// `any_level` accepts protocol level 5 as well as 4.
+fn decode_connect(mut r: Reader, body: [u8], any_level: bool) -> (Connect, Version) fails { CodecError } {
+    let protocol = read_string(mut r, body)?
+    malformed_unless(protocol == "MQTT")?
+    let level = read_u8(mut r, body)?
+    if level != 4u8 && !(any_level && level == 5u8) { fail CodecError { fault: Fault.BadProtocolLevel } }
+    let v5 = level == 5u8
+
+    let flags = read_u8(mut r, body)?
+    let has_will = (flags & 0x04u8) != 0u8
+    let will_qos = (flags >> 3u8) & 0x03u8
+    let will_retain = (flags & 0x20u8) != 0u8
+    let has_password = (flags & 0x40u8) != 0u8
+    let has_username = (flags & 0x80u8) != 0u8
+    malformed_unless((flags & 0x01u8) == 0u8)?
+    malformed_unless(will_qos <= 2u8 && (has_will || (will_qos == 0u8 && !will_retain)))?
+    malformed_unless(v5 || has_username || !has_password)?
+
+    let keep_alive = read_u16(mut r, body)?
+    let properties: Vec<Property> = Vec.new()
+    if v5 { properties = read_properties(mut r, body, IN_CONNECT)? }
+    let client_id = read_string(mut r, body)?
+
+    let will: Option<Will> = .None
+    if has_will {
+        let will_properties: Vec<Property> = Vec.new()
+        if v5 { will_properties = read_properties(mut r, body, IN_WILL)? }
+        let topic = read_string(mut r, body)?
+        malformed_unless(is_valid_topic_name(topic))?
+        let message = read_binary(mut r, body)?
+        will = .Some(Will { topic, message, qos: will_qos, retain: will_retain, properties: will_properties })
+    }
+    let username: Option<str> = .None
+    if has_username { username = .Some(read_string(mut r, body)?) }
+    let password: Option<Vec<u8>> = .None
+    if has_password { password = .Some(read_binary(mut r, body)?) }
+
+    let connect = Connect {
+        client_id,
+        clean_session: (flags & 0x02u8) != 0u8,
+        keep_alive,
+        will,
+        username,
+        password,
+        properties,
+    }
+    (connect, if v5 { Version.V5 } else { Version.V311 })
+}
+
+fn decode_publish(mut r: Reader, body: [u8], flags: u8, version: Version) -> Publish fails { CodecError } {
+    let qos = (flags >> 1u8) & 0x03u8
+    let dup = (flags & 0x08u8) != 0u8
+    malformed_unless(qos != 3u8)?
+    malformed_unless(qos > 0u8 || !dup)?
+
+    let topic = read_string(mut r, body)?
+    let packet_id = 0u16
+    if qos > 0u8 { packet_id = read_packet_id(mut r, body)? }
+    let properties: Vec<Property> = Vec.new()
+    if version.is_v5() { properties = read_properties(mut r, body, IN_PUBLISH)? }
+    let aliased = topic.is_empty() && has_topic_alias(properties)
+    malformed_unless(aliased || is_valid_topic_name(topic))?
+    let payload = read_exact(mut r, body, left(r, body))?
+
+    Publish { topic, payload, qos, retain: (flags & 0x01u8) != 0u8, dup, packet_id, properties }
+}
+
+/// Also returns the 5.0 option bits of each subscription (all zero in 3.1.1,
+/// where they are reserved).
+fn decode_subscriptions(mut r: Reader, body: [u8], version: Version) -> (Vec<Subscription>, Vec<u8>) fails { CodecError } {
+    let subscriptions: Vec<Subscription> = Vec.new()
+    let options: Vec<u8> = Vec.new()
+    loop {
+        let filter = read_string(mut r, body)?
+        // Shared subscriptions are well-formed; a server may refuse them.
+        malformed_unless(is_valid_topic_filter(filter))?
+        let byte = read_u8(mut r, body)?
+        let qos: u8 = if version.is_v5() { byte & 0x03u8 } else { byte }
+        let extra = byte - qos
+        malformed_unless(qos <= 2u8 && is_valid_options(extra))?
+        subscriptions.push(Subscription { filter, qos })
+        options.push(extra)
+        if left(r, body) == 0u64 { break }
+    }
+    (subscriptions, options)
+}
+
+fn decode_filters(mut r: Reader, body: [u8]) -> Vec<str> fails { CodecError } {
+    let filters: Vec<str> = Vec.new()
+    loop {
+        let filter = read_string(mut r, body)?
+        malformed_unless(is_valid_topic_filter(filter))?
+        filters.push(filter)
+        if left(r, body) == 0u64 { break }
+    }
+    filters
+}
+
+/// A packet that is only an id, and in 5.0 may add a reason and properties.
+fn decode_ack(mut r: Reader, body: [u8], kind: u8, version: Version, mut extras: Extras) -> u16 fails { CodecError } {
+    let id = read_packet_id(mut r, body)?
+    if version.is_v5() { decode_reason(mut r, body, kind, mut extras)? }
+    id
+}
+
+fn decode_reason(mut r: Reader, body: [u8], kind: u8, mut extras: Extras) fails { CodecError } {
+    if left(r, body) == 0u64 { return }
+    extras.reason_code = read_u8(mut r, body)?
+    malformed_unless(is_valid_reason(kind, extras.reason_code))?
+    if left(r, body) > 0u64 { extras.properties = read_properties(mut r, body, kind)? }
+}
+
+/// Reads the codes that fill the rest of a SUBACK or UNSUBACK.
+fn decode_codes(mut r: Reader, body: [u8], kind: u8, version: Version) -> Vec<u8> fails { CodecError } {
+    let codes = read_exact(mut r, body, left(r, body))?
+    malformed_unless(codes.len() > 0u64)?
+    for i in 0u64..codes.len() {
+        let known = if version.is_v5() { is_valid_reason(kind, codes[i]) } else { is_valid_suback_code(codes[i]) }
+        malformed_unless(known)?
+    }
+    codes
+}
+
+/// What one body decodes to.
+struct Body {
+    packet: Packet,
+    extras: Extras,
+    /// From CONNECT's protocol level; otherwise the version asked for.
+    version: Version,
+}
+
+/// Decodes one complete body, given the first header byte.
+fn decode_body(first: u8, body: [u8], wanted_version: Version, any_level: bool) -> Body fails { CodecError } {
+    let kind = first >> 4u8
+    let flags = first & 0x0Fu8
+    // PUBLISH uses its flags; PUBREL (6), SUBSCRIBE (8) and UNSUBSCRIBE (10)
+    // must send 0010; the rest must send 0.
+    if kind != 3u8 {
+        let wanted = if kind == 8u8 || kind == 6u8 || kind == 10u8 { 2u8 } else { 0u8 }
+        malformed_unless(flags == wanted)?
+    }
+
+    let version = wanted_version
+    let v5 = version.is_v5()
+    let extras = Extras {}
+    let r = Reader { pos: 0u64 }
+    let packet = match kind {
+        1u8 => {
+            let (connect, level) = decode_connect(mut r, body, any_level)?
+            version = level
+            Packet.Connect { connect }
+        }
+        2u8 => {
+            let ack_flags = read_u8(mut r, body)?
+            let return_code = read_u8(mut r, body)?
+            let known = if v5 { is_valid_reason(IN_CONNACK, return_code) } else { return_code <= 5u8 }
+            malformed_unless(ack_flags <= 1u8 && known)?
+            malformed_unless(return_code == 0u8 || ack_flags == 0u8)?
+            if v5 { extras.properties = read_properties(mut r, body, IN_CONNACK)? }
+            Packet.Connack { session_present: ack_flags == 1u8, return_code }
+        }
+        3u8 => Packet.Publish { publish: decode_publish(mut r, body, flags, version)? },
+        4u8 => Packet.Puback { packet_id: decode_ack(mut r, body, kind, version, mut extras)? },
+        5u8 => Packet.Pubrec { packet_id: decode_ack(mut r, body, kind, version, mut extras)? },
+        6u8 => Packet.Pubrel { packet_id: decode_ack(mut r, body, kind, version, mut extras)? },
+        7u8 => Packet.Pubcomp { packet_id: decode_ack(mut r, body, kind, version, mut extras)? },
+        8u8 => {
+            let packet_id = read_packet_id(mut r, body)?
+            if v5 { extras.properties = read_properties(mut r, body, IN_SUBSCRIBE)? }
+            let (subscriptions, options) = decode_subscriptions(mut r, body, version)?
+            if v5 { extras.options = options.clone() }
+            Packet.Subscribe { packet_id, subscriptions: subscriptions.clone() }
+        }
+        9u8 => {
+            let packet_id = read_packet_id(mut r, body)?
+            if v5 { extras.properties = read_properties(mut r, body, IN_SUBACK)? }
+            Packet.Suback { packet_id, return_codes: decode_codes(mut r, body, kind, version)? }
+        }
+        10u8 => {
+            let packet_id = read_packet_id(mut r, body)?
+            if v5 { extras.properties = read_properties(mut r, body, IN_UNSUBSCRIBE)? }
+            Packet.Unsubscribe { packet_id, filters: decode_filters(mut r, body)? }
+        }
+        11u8 => {
+            let packet_id = read_packet_id(mut r, body)?
+            if v5 {
+                extras.properties = read_properties(mut r, body, IN_UNSUBACK)?
+                extras.reason_codes = decode_codes(mut r, body, kind, version)?
+            }
+            Packet.Unsuback { packet_id }
+        }
+        12u8 => Packet.Pingreq,
+        13u8 => Packet.Pingresp,
+        14u8 => {
+            if v5 { decode_reason(mut r, body, kind, mut extras)? }
+            Packet.Disconnect
+        }
+        _ => fail CodecError { fault: Fault.Malformed },
+    }
+    // Extra bytes after the last field are an error.
+    malformed_unless(left(r, body) == 0u64)?
+    Body { packet, extras, version }
+}
+
+pub enum Framed {
+    NeedMore,
+    Complete { packet: Packet, extras: Extras, version: Version, used: u64 },
+}
+
+fn decode_framed(input: [u8], max_size: u64, version: Version, any_level: bool) -> Framed fails { CodecError } {
+    if input.len() == 0u64 { return Framed.NeedMore }
+    match read_varint(input, 1u64)? {
+        Varint.Partial => Framed.NeedMore,
+        Varint.Complete { value, size } => {
+            let used = 1u64 + size + value
+            if used > max_size { fail CodecError { fault: Fault.TooLarge } }
+            if input.len() < used { return Framed.NeedMore }
+            let Body { packet, extras, version: found } = decode_body(input[0], input[1u64 + size..used], version, any_level)?
+            Framed.Complete { packet, extras, version: found, used }
+        }
+    }
+}
+
+/// Decodes the front of `input` as `version`. A CONNECT may be either level:
+/// the answer says which it was, and that is what the rest of its connection
+/// speaks.
+pub fn decode_as(input: [u8], max_size: u64, version: Version) -> Framed fails { CodecError } {
+    decode_framed(input, max_size, version, true)?
+}
+
+/// Decodes MQTT 3.1.1; a 5.0 CONNECT fails `BadProtocolLevel`.
+/// `max_size` limits a whole packet, so a peer cannot make the caller buffer
+/// 256 MB just by announcing it. It is checked before the body arrives.
+pub fn decode(input: [u8], max_size: u64) -> Decoded fails { CodecError } {
+    match decode_framed(input, max_size, Version.V311, false)? {
+        Framed.NeedMore => Decoded.NeedMore,
+        Framed.Complete { packet, extras, version, used } => Decoded.Complete { packet: packet.clone(), used },
+    }
+}
