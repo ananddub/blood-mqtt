@@ -12,12 +12,18 @@ Building needs OpenSSL 3.0 or later (`libssl`, `libcrypto`).
 ## Docker
 
     docker build -t dubeyanand/blood-mqtt:latest .
-    docker run --rm --init --network host dubeyanand/blood-mqtt:latest
+    docker run --rm --init -p 1883:1883 dubeyanand/blood-mqtt:latest
     docker run --rm dubeyanand/blood-mqtt:latest demo
 
-The broker listens on 127.0.0.1 only, so it needs `--network host` (Linux);
-publishing a port with `-p` does not reach it. `--init` makes Ctrl+C work. The
-image runs as user 65534, which must be able to read any mounted TLS files.
+The broker has no users, so `-p 1883:1883` lets anyone who can reach the host
+connect; use `-p 127.0.0.1:1883:1883` to keep it local. The image starts with
+`--bind 0.0.0.0`. Arguments of your own replace that, so repeat it:
+
+    docker run --rm --init -p 1883:1883 -v "$PWD/acl:/acl:ro" \
+        dubeyanand/blood-mqtt:latest --bind 0.0.0.0 --acl /acl --rate-limit 100
+
+`--init` makes Ctrl+C work. The image runs as user 65534, which must be able to
+read any mounted files.
 
 ## Run
 
@@ -36,6 +42,9 @@ image runs as user 65534, which must be able to read any mounted TLS files.
 
 | Flag | Default | Effect |
 |---|---|---|
+| `--bind <ip>` | 127.0.0.1 | IPv4 or IPv6 address every listener is on |
+| `--acl <file>` | off | Topic access rules, see below |
+| `--rate-limit <n>` | off | `PUBLISH` packets a second per connection |
 | `--max-connections <n>` | 1,024,000 | Connections and sessions allowed |
 | `--shards <n>` | 1 | Event loops; `0` is one per CPU |
 | `--metrics-port <port>` | off | Prometheus `GET /metrics` |
@@ -44,8 +53,9 @@ image runs as user 65534, which must be able to read any mounted TLS files.
 | `--tls-ca <file>` | off | Require client certificates (mutual TLS) |
 | `--tls-port <port>` | 8883 | Port of the TLS listener |
 
-The plain TCP listener stays open whatever else is asked for. Every listener is
-on 127.0.0.1, so to serve other machines, put a proxy or tunnel in front.
+The plain TCP listener stays open whatever else is asked for. Every listener,
+metrics included, is on the `--bind` address. The broker has no users, so bind
+beyond loopback only on a network you trust.
 
 ### QoS 2
 
@@ -70,10 +80,10 @@ A certificate does not name the MQTT user: authentication is still `Config`'s.
 
 Clients must ask for the `mqtt` subprotocol and send binary frames. Any path is
 accepted. `Origin` is not checked, so with no users configured, a web page open
-on the same machine can connect. There is no `wss://` listener.
+in a browser that can reach the listener can connect. There is no `wss://` listener.
 
 TLS and WebSocket clients are relayed to the plain listener over loopback, so
-each takes two more descriptors and the broker sees 127.0.0.1 as their address.
+each takes two more descriptors and the broker does not see their address.
 
 ### Metrics
 
@@ -95,8 +105,19 @@ is not refused, and the kernel splits connections between the two.
 
 ## Access rules and rate limits
 
-These are set in code, on `blood_mqtt.broker.Config`; the command line has no
-flags for them. All are off by default.
+All are off by default. On the command line, `--rate-limit 100` sets the publish
+rate, and `--acl <file>` reads rules, one to a line:
+
+    # <allow|deny> <read|write|readwrite> <all|client:ID> <topic filter>
+    deny  readwrite all        secret/#
+    allow readwrite client:hub #
+    allow read      all        sensors/#
+
+The first matching line decides. What no line matches is refused, unless the
+file has `default allow`. A client chooses its own id, so a `client:` rule is
+not protection against someone who knows the id. The file is read at start.
+
+In code, both are fields of `blood_mqtt.broker.Config`, as are the other limits:
 
     let acl = blood_mqtt.broker.Acl.new(blood_mqtt.broker.AclEffect.Allow)
     acl.add(blood_mqtt.broker.AclRule {
@@ -149,8 +170,8 @@ version. `*_helpers_test.blood` holds shared test code.
 - No topic aliases, shared subscriptions, subscription identifiers or enhanced
   authentication.
 - Sessions and retained messages are in memory; a restart forgets them.
-- The command-line broker listens on 127.0.0.1 only and has no users, so any
-  local process can connect.
+- The command-line broker has no users, so anyone who can reach its address
+  (127.0.0.1 unless `--bind` says otherwise) can connect.
 - Defaults: 1,024,000 connections and sessions, 1 MiB per packet, 128 queued writes
   per connection, 32 unacknowledged and 1,000 queued QoS 1 and 2 messages per
   session (8 MiB per session, 256 MiB in all), 1,000 retained messages (64 MiB).
@@ -160,6 +181,5 @@ version. `*_helpers_test.blood` holds shared test code.
 - Each connection needs a file descriptor: raise `ulimit -n` (and the kernel's
   `fs.nr_open`) for large counts. TLS and WebSocket clients need three each, and
   their loopback relay is bounded by the ephemeral port range, about 28,000.
-- The event loop looks at every connection each 20 ms, and the broker at every
-  session each 500 ms, so CPU use grows with idle clients. A million has not
-  been tried.
+- Deadlines are kept in time buckets, so idle clients are not scanned. A million
+  has not been tried.

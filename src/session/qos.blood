@@ -10,8 +10,12 @@
 // QoS 2 inbound: `receive_exactly_once` answers PUBLISH with PUBREC and says
 // whether the message is new; `release_received` answers PUBREL with PUBCOMP.
 //
-// Both directions live as long as the session: nothing is carried over to the
-// session of a later connection.
+// To carry both directions over to a later connection, see `suspend_session`.
+//
+// Giving up frees the packet id, so ids do not leak. The receiver may still hold
+// a QoS 2 id that was given up on, and would then drop a new message under it as
+// a duplicate. The allocator comes back to a freed id only after going through
+// the others.
 namespace blood_mqtt.session
 
 /// Resends allowed after the first send.
@@ -147,8 +151,8 @@ pub enum Pubcomped {
 pub enum PublishRetried {
     /// Send these bytes again (DUP is set) and keep tracking.
     Resend { wire: Vec<u8>, pending: AwaitingPubrec },
-    /// No retries left. The receiver may or may not have the message, so its
-    /// packet id is not used again in this session.
+    /// No retries left; the packet id is free again. The receiver may or may not
+    /// have the message.
     GaveUp { message: blood_mqtt.codec.Publish },
     /// Another session sent this one; retry it there.
     WrongSession { pending: AwaitingPubrec },
@@ -157,8 +161,8 @@ pub enum PublishRetried {
 pub enum ReleaseRetried {
     /// Send this PUBREL again and keep tracking.
     Resend { wire: Vec<u8>, pending: AwaitingPubcomp },
-    /// No retries left. The receiver has the message but may still hold the id,
-    /// so it is not used again in this session.
+    /// No retries left; the packet id is free again. The receiver has the
+    /// message.
     GaveUp { packet_id: u16 },
     /// Another session sent this one; retry it there.
     WrongSession { pending: AwaitingPubcomp },
@@ -214,7 +218,7 @@ pub fn retry_publish(move pending: AwaitingPubrec, mut s: MqttSession) -> Publis
     if pending.client_id != s.client_id { return PublishRetried.WrongSession { pending } }
     let AwaitingPubrec { client_id, id, wire, version, retries } = pending
     if retries >= MAX_RETRIES {
-        retire_id(mut s.ids)
+        release_id(mut s.ids, id)
         return PublishRetried.GaveUp { message: message_of(wire.view_of(), version) }
     }
     wire[0u64] = wire[0u64] | 0x08u8
@@ -230,7 +234,7 @@ pub fn retry_release(move pending: AwaitingPubcomp, mut s: MqttSession) -> Relea
     if pending.client_id != s.client_id { return ReleaseRetried.WrongSession { pending } }
     let AwaitingPubcomp { client_id, id, wire, retries } = pending
     if retries >= MAX_RETRIES {
-        retire_id(mut s.ids)
+        release_id(mut s.ids, id)
         return ReleaseRetried.GaveUp { packet_id: id }
     }
     let again = wire.clone()
@@ -238,6 +242,34 @@ pub fn retry_release(move pending: AwaitingPubcomp, mut s: MqttSession) -> Relea
         wire: again,
         pending: AwaitingPubcomp { client_id, id, wire, retries: retries + 1u64 },
     }
+}
+
+/// Sends a QoS 1 publish again on a resumed session, with DUP set and a fresh
+/// retry count. `WrongSession` if `s` does not hold its id.
+pub fn resend(move pending: InFlightPublish, mut s: MqttSession) -> Retried {
+    if pending.client_id != s.client_id || !is_in_use(s.ids, pending.id) {
+        return Retried.WrongSession { pending }
+    }
+    let InFlightPublish { client_id, id, wire, version, retries } = pending
+    retry(InFlightPublish { client_id, id, wire, version, retries: 0u64 }, mut s)
+}
+
+/// `resend` for a QoS 2 publish still awaiting PUBREC.
+pub fn resend_publish(move pending: AwaitingPubrec, mut s: MqttSession) -> PublishRetried {
+    if pending.client_id != s.client_id || !is_in_use(s.ids, pending.id) {
+        return PublishRetried.WrongSession { pending }
+    }
+    let AwaitingPubrec { client_id, id, wire, version, retries } = pending
+    retry_publish(AwaitingPubrec { client_id, id, wire, version, retries: 0u64 }, mut s)
+}
+
+/// `resend` for a PUBREL still awaiting PUBCOMP.
+pub fn resend_release(move pending: AwaitingPubcomp, mut s: MqttSession) -> ReleaseRetried {
+    if pending.client_id != s.client_id || !is_in_use(s.ids, pending.id) {
+        return ReleaseRetried.WrongSession { pending }
+    }
+    let AwaitingPubcomp { client_id, id, wire, retries } = pending
+    retry_release(AwaitingPubcomp { client_id, id, wire, retries: 0u64 }, mut s)
 }
 
 /// `abandon` before PUBREC. The receiver may already have the message, so

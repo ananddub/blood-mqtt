@@ -12,14 +12,12 @@ struct PacketIds {
     /// Bit `id % 64` of word `id / 64` is set while `id` is in use.
     used: Vec<u64>,
     count: u64,
-    /// How many of those will never be settled, and are not used again.
-    retired: u64,
     /// Where the search for the next free id starts.
     next: u16,
 }
 
 fn no_ids() -> PacketIds {
-    PacketIds { used: Vec.filled(ID_WORDS, 0u64), count: 0u64, retired: 0u64, next: 1u16 }
+    PacketIds { used: Vec.filled(ID_WORDS, 0u64), count: 0u64, next: 1u16 }
 }
 
 fn id_after(id: u16) -> u16 {
@@ -57,18 +55,6 @@ fn claim_id(mut ids: PacketIds, id: u16) {
     ids.used[word] = ids.used[word] | bit_of(id)
     ids.count = ids.count + 1u64
     ids.next = id_after(id)
-}
-
-/// Ids still waiting for an answer.
-fn in_flight(ids: PacketIds) -> u64 {
-    ids.count - ids.retired
-}
-
-/// Gives up on a claimed id but keeps it in use: the receiver of a QoS 2
-/// publish may still hold it, and would take a new message under it for a
-/// duplicate.
-fn retire_id(mut ids: PacketIds) {
-    ids.retired = ids.retired + 1u64
 }
 
 /// Frees `id`. Does nothing if it is not in use.

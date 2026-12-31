@@ -88,6 +88,9 @@ fn greet(
             // Silence of one and a half keep-alives ends the connection.
             l.clients[i].allowed_ns = connect.keep_alive.to_u64() * 1_500_000_000u64
             l.by_conn.insert(conn, l.clients[i].id)
+            // The keep-alive may run out before the CONNECT deadline would have.
+            let allowed = l.clients[i].allowed_ns
+            if allowed != 0u64 { arm(mut l, i, l.clients[i].last_packet_ns + allowed) }
             true
         }
         _ => false,
@@ -254,6 +257,7 @@ fn refill(mut l: Loop, i: u64) {
     let taken = l.clients[i].out.len()
     if taken == 0u64 { return }
     l.clients[i].filled_ns = std.perf.now_ns()
+    if l.clients[i].out.cap() > SMALL_BUFFER { arm(mut l, i, l.clients[i].filled_ns + IDLE_BUFFER_NS) }
     // The broker is told with the next hold of its lock, at the latest at the
     // end of the turn.
     l.drained.push(Drained { conn: l.clients[i].conn, size: taken })
@@ -337,8 +341,14 @@ fn deliver_ready(mut l: Loop, broker: std.sync.Mutex<Broker>) needs { std.sys.Ne
     for n in 0u64..l.ready.len() {
         let .Some(id) = l.by_conn.lookup(l.ready[n]) else { continue }
         let .Some(i) = l.at.lookup(id) else { continue }
-        // One that is blocked waits for the queue to say it is writable.
-        if !l.clients[i].blocked { write_client(mut l, broker, i) }
+        // A blocked one is not written to, so notice here that it was let go.
+        // Otherwise it waits for the queue to say it is writable.
+        if !l.clients[i].blocked {
+            write_client(mut l, broker, i)
+        } else if Vec.view_linear(l.outboxes)[i].is_closed() {
+            begin_close(mut l, i)
+            write_client(mut l, broker, i)
+        }
     }
     l.more = broker.with { mut b =>
         report_drained(mut b, l.drained.view_of())

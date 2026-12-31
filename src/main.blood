@@ -9,9 +9,9 @@
 // Broker flags (`blood run -- help` lists them) add event loops, a Prometheus
 // endpoint, WebSocket and TLS listeners. `broker` may be left out before them.
 //
-// The broker has no users configured, so anyone who can reach it may connect;
-// every listener is on 127.0.0.1 only. External clients may speak MQTT 3.1.1
-// or 5.0, with QoS 0, 1 or 2.
+// The broker has no users configured, so anyone who can reach it may connect.
+// Every listener is on 127.0.0.1 unless `--bind` names another address. External
+// clients may speak MQTT 3.1.1 or 5.0, with QoS 0, 1 or 2.
 namespace blood_mqtt
 
 /// The port used when the command line names none.
@@ -24,6 +24,9 @@ usage: blood_mqtt [broker] [port] [flags]
        blood_mqtt demo | sub <filter> [port] | pub <topic> <text> [port]
 
 broker flags:
+  --bind <ip>            address every listener is on (default 127.0.0.1)
+  --acl <file>           topic access rules, one to a line
+  --rate-limit <n>       PUBLISH packets a second per connection
   --max-connections <n>  connections and sessions allowed (default 1024000)
   --shards <n>           event loops; 0 is one per CPU (default 1)
   --metrics-port <port>  Prometheus GET /metrics
@@ -45,6 +48,10 @@ struct BrokerArgs {
     cert: Option<str>,
     key: Option<str>,
     ca: Option<str>,
+    bind: str,
+    acl_file: Option<str>,
+    /// 0 is no limit.
+    publish_rate: u64,
 }
 /// Runs an open broker (`blood_mqtt.broker`, default `Config`) on `listener`
 /// until `stop` is cancelled. Its sessions and retained messages end with it.
@@ -99,6 +106,9 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
         cert: .None,
         key: .None,
         ca: .None,
+        bind: "127.0.0.1",
+        acl_file: .None,
+        publish_rate: 0u64,
     }
     let i = first
     if i < args.len() && !args[i].starts_with("--") {
@@ -112,6 +122,15 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
             found.max_connections = number_at(args, value, std.u32.MAX.to_u64())?
             // None at all would be a broker that serves nobody.
             if found.max_connections == 0u64 { fail std.Malformed { at: value } }
+        } else if flag == "--bind" {
+            found.bind = text_at(args, value)?
+            let parsed = try address_of(found.bind, 0u16)
+            if !parsed.is_ok() { fail std.Malformed { at: value } }
+        } else if flag == "--acl" {
+            found.acl_file = .Some(text_at(args, value)?)
+        } else if flag == "--rate-limit" {
+            found.publish_rate = number_at(args, value, 1_000_000_000u64)?
+            if found.publish_rate == 0u64 { fail std.Malformed { at: value } }
         } else if flag == "--shards" {
             found.shards = number_at(args, value, 1024u64)?
         } else if flag == "--metrics-port" {
@@ -163,53 +182,100 @@ fn free_contexts(move contexts: Vec<blood_mqtt.transport.TlsContext>) needs { bl
     Vec.drain_with(move contexts) { move context => blood_mqtt.transport.TlsContext.free(move context) }
 }
 
-/// A list holding a listener on 127.0.0.1:`port`, or nothing without a port.
-fn optional_listener(port: Option<u16>) -> Vec<std.os.Fd> needs { std.sys.Net } fails { std.sys.IoError } {
+/// The IPv4 or IPv6 address `ip` with `port`.
+fn address_of(ip: str, port: u16) -> std.sys.SocketAddr fails { std.Malformed } {
+    if ip.contains(":") { return .V6 { ip: std.sys.Ipv6Addr.parse(ip)?, port } }
+    .V4 { ip: std.sys.Ipv4Addr.parse(ip)?, port }
+}
+
+/// The address the front ends reach the plain listener on: `bind` itself, or
+/// loopback when `bind` is every address.
+fn upstream_of(bind: str, port: u16) -> std.sys.SocketAddr fails { std.Malformed } {
+    let ip: str = if bind == "0.0.0.0" { "127.0.0.1" } else if bind == "::" { "::1" } else { bind.clone() }
+    address_of(ip, port)?
+}
+
+/// A list holding a listener on `bind`:`port`, or nothing without a port.
+fn optional_listener(bind: str, port: Option<u16>) -> Vec<std.os.Fd>
+    needs { std.sys.Net }
+    fails { std.sys.IoError, std.Malformed }
+{
     let listeners: Vec<std.os.Fd> = Vec.new_linear()
     errdefer blood_mqtt.broker.close_listeners(move listeners)
     if port is .Some(number) {
-        Vec.push_linear(mut listeners, std.sys.Net.listen(std.sys.SocketAddr.localhost(number), std.sys.ListenOptions {})?)
+        Vec.push_linear(mut listeners, std.sys.Net.listen(address_of(bind, number)?, std.sys.ListenOptions {})?)
     }
     listeners
 }
 
+/// Why the `--acl` file was refused.
+@derive(Copy)
+enum AclFileError {
+    /// The line at fault, counted from 1; 0 when the file is not text.
+    Line(u64),
+}
+
+/// The rules of the file at `path`, or none without one.
+fn access_rules(path: Option<str>) -> Option<blood_mqtt.broker.Acl>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, AclFileError }
+{
+    let .Some(file) = path else { return .None }
+    let line = 0u64
+    let parsed: Option<blood_mqtt.broker.Acl> = try {
+        Option.Some(blood_mqtt.broker.parse_acl(std.sys.Fs.read_text(file)?)?)
+    } catch {
+        std.Malformed { at } => {
+            line = at
+            Option.None
+        }
+        _ => ?,
+    }
+    if parsed.is_none() { fail AclFileError.Line(line) }
+    parsed
+}
+
 /// Serves all that `asked` names until the process is ended.
 fn run_broker(asked: BrokerArgs)
-    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, blood_mqtt.transport.OpenSsl }
-    fails { std.sys.IoError, blood_mqtt.transport.TlsError }
+    needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, blood_mqtt.transport.OpenSsl }
+    fails { std.sys.IoError, std.Malformed, blood_mqtt.transport.TlsError, AclFileError }
 {
     let options = blood_mqtt.broker.ServerOptions { max_connections: asked.max_connections }
     let shard_config = blood_mqtt.broker.ShardConfig { shards: asked.shards, options }
     let shards = blood_mqtt.broker.shard_count(shard_config)
-    let address = std.sys.SocketAddr.localhost(asked.port)
+    let address = address_of(asked.bind, asked.port)?
+    let upstream = upstream_of(asked.bind, asked.port)?
+    let host: str = if asked.bind.contains(":") { "[${asked.bind}]" } else { asked.bind.clone() }
     let tls_port = asked.tls_port ?? DEFAULT_TLS_PORT
 
     // Everything that can fail is opened before anything is served.
     let contexts = tls_contexts(asked)?
     defer free_contexts(move contexts)
     let listeners: Vec<std.os.Fd> = if shards == 1u64 {
-        optional_listener(.Some(asked.port))?
+        optional_listener(asked.bind, .Some(asked.port))?
     } else {
         blood_mqtt.broker.listen_shards(address, shards)?
     }
     defer blood_mqtt.broker.close_listeners(move listeners)
-    let scraped = optional_listener(asked.metrics_port)?
+    let scraped = optional_listener(asked.bind, asked.metrics_port)?
     defer blood_mqtt.broker.close_listeners(move scraped)
-    let websocket = optional_listener(asked.ws_port)?
+    let websocket = optional_listener(asked.bind, asked.ws_port)?
     defer blood_mqtt.broker.close_listeners(move websocket)
-    let secured = optional_listener(if asked.cert.is_some() { .Some(tls_port) } else { .None })?
+    let secured = optional_listener(asked.bind, if asked.cert.is_some() { .Some(tls_port) } else { .None })?
     defer blood_mqtt.broker.close_listeners(move secured)
 
     let broker = std.sync.Mutex.new(blood_mqtt.broker.Broker.new(blood_mqtt.broker.Config {
         max_sessions: asked.max_connections,
+        acl: access_rules(asked.acl_file)?,
+        publish_rate: asked.publish_rate,
     }))
     let metrics = broker.with { b => b.metrics() }
-    say("broker on 127.0.0.1:${asked.port} (MQTT 3.1.1 and 5.0), $shards event loop(s), Ctrl+C to stop")
-    if asked.metrics_port is .Some(port) { say("metrics on http://127.0.0.1:$port/metrics") }
-    if asked.ws_port is .Some(port) { say("WebSocket on ws://127.0.0.1:$port") }
+    say("broker on $host:${asked.port} (MQTT 3.1.1 and 5.0), $shards event loop(s), Ctrl+C to stop")
+    if asked.metrics_port is .Some(port) { say("metrics on http://$host:$port/metrics") }
+    if asked.ws_port is .Some(port) { say("WebSocket on ws://$host:$port") }
     if asked.cert.is_some() {
         let clients: str = if asked.ca.is_some() { ", client certificates required" } else { "" }
-        say("TLS on 127.0.0.1:$tls_port$clients")
+        say("TLS on $host:$tls_port$clients")
     }
 
     // Never cancelled while serving: Ctrl-C ends the process.
@@ -225,7 +291,7 @@ fn run_broker(asked: BrokerArgs)
         if Vec.len_linear(websocket) > 0u64 {
             Vec.push_linear(mut beside, fork {
                 blood_mqtt.broker.serve_front(
-                    Vec.view_linear(websocket)[0u64], address, Vec.view_linear(none),
+                    Vec.view_linear(websocket)[0u64], upstream, Vec.view_linear(none),
                     asked.max_connections, stop,
                 )
             })
@@ -233,7 +299,7 @@ fn run_broker(asked: BrokerArgs)
         if Vec.len_linear(secured) > 0u64 {
             Vec.push_linear(mut beside, fork {
                 blood_mqtt.broker.serve_front(
-                    Vec.view_linear(secured)[0u64], address, Vec.view_linear(contexts),
+                    Vec.view_linear(secured)[0u64], upstream, Vec.view_linear(contexts),
                     asked.max_connections, stop,
                 )
             })
@@ -253,8 +319,8 @@ fn run_broker(asked: BrokerArgs)
 }
 
 fn run_command(args: [str])
-    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, blood_mqtt.transport.OpenSsl }
-    fails { std.sys.IoError, std.Malformed, blood_mqtt.transport.TlsError }
+    needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, blood_mqtt.transport.OpenSsl }
+    fails { std.sys.IoError, std.Malformed, blood_mqtt.transport.TlsError, AclFileError }
 {
     // Flags alone ask for a broker.
     let bare = args.is_empty() || (args[0].starts_with("--") && args[0] != "--help")
@@ -273,7 +339,7 @@ fn run_command(args: [str])
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let args = std.os.args()
     provide { std.sys.Net.Live, std.tasks.PoolTasks, blood_mqtt.transport.OpenSsl } {
         try {
@@ -292,6 +358,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
                     std.sys.Stdio.eprintln("a flag is missing: check the values and the --tls-* flags")
                 }
                 std.sys.Stdio.eprintln(USAGE)
+                1u8
+            }
+            AclFileError.Line(line) => {
+                std.sys.Stdio.eprintln("--acl: line $line is not a rule")
                 1u8
             }
             blood_mqtt.transport.TlsError.Load { file, .. } => {
@@ -323,4 +393,20 @@ test "broker flags: --max-connections sets the limit, else 1,024,000" {
     let zero: Vec<str> = ["--max-connections", "0"]
     let refused = try { let _found = broker_args(zero.view_of(), 0u64)?; false } catch { std.Malformed { at } => at == 1u64 }
     assert refused
+}
+
+test "broker flags: --bind, --acl and --rate-limit" {
+    let none: Vec<str> = Vec.new()
+    let plain = broker_args(none.view_of(), 0u64)?
+    assert plain.bind == "127.0.0.1" && plain.publish_rate == 0u64 && plain.acl_file.is_none()
+    let asked: Vec<str> = ["--bind", "0.0.0.0", "--acl", "rules", "--rate-limit", "5"]
+    let found = broker_args(asked.view_of(), 0u64)?
+    assert found.bind == "0.0.0.0" && found.publish_rate == 5u64 && found.acl_file.is_some()
+    let six: Vec<str> = ["--bind", "::"]
+    assert broker_args(six.view_of(), 0u64)?.bind == "::"
+    for bad in ["localhost", "1.2.3", "1.2.3.4:80"] {
+        let args: Vec<str> = ["--bind", bad.clone()]
+        let refused = try { let _found = broker_args(args.view_of(), 0u64)?; false } catch { std.Malformed { at } => at == 1u64 }
+        assert refused
+    }
 }

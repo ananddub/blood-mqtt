@@ -201,6 +201,7 @@ fn open_session(mut b: Broker, key: u64, move client_id: str, move owner: Option
         bytes: 0u64,
         awaiting_rel: std.Set.new(),
         bucket: TokenBucket.new(0u64, 0u64, 0u64),
+        armed: 0u64,
     })
 }
 
@@ -253,7 +254,11 @@ fn end_connection(mut b: Broker, conn: u64) {
         let _on = b.key_on.remove(conn)
         b.sessions[i].gone_at_ns = std.perf.now_ns()
         b.sessions[i].will = .None
-        if b.sessions[i].expiry_s == 0u32 { remove_session(mut b, i) }
+        if b.sessions[i].expiry_s == 0u32 {
+            remove_session(mut b, i)
+        } else {
+            arm_away(mut b, i)
+        }
     }
 }
 
@@ -286,23 +291,38 @@ pub fn Broker.drop_connection(mut b: Broker, conn: u64) {
     if will is .Some(w) { publish_will(mut b, w) }
 }
 
-/// Ends the sessions that have outlived their expiry interval, and publishes
-/// the delayed wills that are due.
-fn sweep(mut b: Broker, now_ns: u64) {
-    let i = b.sessions.len()
-    while i > 0u64 {
-        i = i - 1u64
-        if i >= b.sessions.len() || b.sessions[i].conn != 0u64 { continue }
-        let expiry_s = b.sessions[i].expiry_s
-        let gone = b.sessions[i].gone_at_ns
-        if expiry_s != FOREVER && now_ns >= gone && now_ns - gone >= expiry_s.to_u64() * 1_000_000_000u64 {
-            end_session(mut b, i)
-            continue
-        }
-        if b.sessions[i].pending_will is .Some(_) && now_ns >= b.sessions[i].will_due_ns {
-            let will = b.sessions[i].pending_will.clone()
-            b.sessions[i].pending_will = .None
-            if will is .Some(w) { publish_will(mut b, w) }
-        }
+/// Files session `i`, which has no connection, for its expiry or delayed will,
+/// whichever is sooner.
+fn arm_away(mut b: Broker, i: u64) {
+    let expiry_s = b.sessions[i].expiry_s
+    let due: u64 = if expiry_s == FOREVER {
+        std.u64.MAX
+    } else {
+        b.sessions[i].gone_at_ns + expiry_s.to_u64() * 1_000_000_000u64
     }
+    if b.sessions[i].pending_will is .Some(_) { due = std.num.min(due, b.sessions[i].will_due_ns) }
+    // Nothing will ever be due.
+    if due == std.u64.MAX { return }
+    b.sessions[i].armed = b.timers.arm(b.sessions[i].key, b.sessions[i].armed, due, std.perf.now_ns())
+}
+
+/// For a session with no connection that has come up: ends it if it has outlived
+/// its expiry interval, publishes a delayed will that is due, and files it again.
+fn lapse(mut b: Broker, i: u64, now_ns: u64) {
+    let expiry_s = b.sessions[i].expiry_s
+    let gone = b.sessions[i].gone_at_ns
+    if expiry_s != FOREVER && now_ns >= gone && now_ns - gone >= expiry_s.to_u64() * 1_000_000_000u64 {
+        end_session(mut b, i)
+        return
+    }
+    if b.sessions[i].pending_will is .Some(_) && now_ns >= b.sessions[i].will_due_ns {
+        let key = b.sessions[i].key
+        let will = b.sessions[i].pending_will.clone()
+        b.sessions[i].pending_will = .None
+        if will is .Some(w) { publish_will(mut b, w) }
+        let .Some(at) = session_keyed(b, key) else { return }
+        arm_away(mut b, at)
+        return
+    }
+    arm_away(mut b, i)
 }

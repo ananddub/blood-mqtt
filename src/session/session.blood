@@ -11,8 +11,7 @@ namespace blood_mqtt.session
 
 @derive(Copy)
 pub enum SessionFault {
-    /// All 65535 packet ids are held: by publishes in flight, or by QoS 2
-    /// publishes that were given up on.
+    /// All 65535 packet ids belong to unacknowledged publishes.
     NoFreePacketId,
 }
 
@@ -161,10 +160,65 @@ fn publish_wire(
 
 /// Ends the session, unless publishes are still in flight.
 pub fn disconnect(move s: MqttSession) -> Disconnected fails { blood_mqtt.codec.CodecError } {
-    let count = in_flight(s.ids)
+    let count = s.ids.count
     if count > 0u64 { return Disconnected.Busy { session: s, in_flight: count } }
     let MqttSession { client_id, ids, received, version } = s
     Disconnected.Closed { wire: blood_mqtt.codec.encode_as(blood_mqtt.codec.Packet.Disconnect, version, blood_mqtt.codec.Extras {})? }
+}
+
+/// What a session keeps between two connections: the packet ids of its flights
+/// and of inbound QoS 2 publishes awaiting PUBREL. The flights themselves
+/// (`InFlightPublish`, `AwaitingPubrec`, `AwaitingPubcomp`) stay with the caller.
+/// It lives in memory only.
+pub linear struct SuspendedSession {
+    client_id: str,
+    ids: PacketIds,
+    received: PacketIds,
+    version: blood_mqtt.codec.Version,
+}
+
+pub enum Resumed {
+    /// Send these CONNECT bytes, then see `resume_session`.
+    Ready { session: MqttSession, wire: Vec<u8> },
+    /// The CONNECT asks for a clean session, names another client or cannot be
+    /// encoded. The state is handed back.
+    Refused { saved: SuspendedSession },
+}
+
+/// Call instead of `discard` when the connection is lost and will be resumed.
+pub fn suspend_session(move s: MqttSession) -> SuspendedSession {
+    let MqttSession { client_id, ids, received, version } = s
+    SuspendedSession { client_id, ids, received, version }
+}
+
+/// Continues `saved` on a new connection, in the protocol version it had. Once
+/// CONNACK arrives:
+/// - session present: pass each flight to `resend`, `resend_publish` or
+///   `resend_release`, in the order first sent;
+/// - not present: the broker forgot the session, so call `forget_received` and
+///   abandon each flight.
+pub fn resume_session(connect: blood_mqtt.codec.Connect, move saved: SuspendedSession) -> Resumed {
+    if connect.clean_session || connect.client_id != saved.client_id { return Resumed.Refused { saved } }
+    let encoded: Option<Vec<u8>> = try {
+        Option.Some(blood_mqtt.codec.encode_as(
+            blood_mqtt.codec.Packet.Connect { connect: connect.clone() }, saved.version, blood_mqtt.codec.Extras {},
+        )?)
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => Option.None,
+    }
+    let .Some(wire) = move encoded else { return Resumed.Refused { saved } }
+    let SuspendedSession { client_id, ids, received, version } = saved
+    Resumed.Ready { session: MqttSession { client_id, ids, received, version }, wire }
+}
+
+/// Forgets inbound QoS 2 ids, for a broker that no longer has the session.
+pub fn forget_received(mut s: MqttSession) {
+    s.received = no_ids()
+}
+
+/// Drops a suspended session that will not be resumed.
+pub fn discard_suspended(move saved: SuspendedSession) {
+    let SuspendedSession { client_id, ids, received, version } = saved
 }
 
 /// Ends a session whose connection is gone, without building DISCONNECT. Settle

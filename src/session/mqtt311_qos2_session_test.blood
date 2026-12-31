@@ -49,7 +49,7 @@ test "mqtt 3.1.1: session qos 2: the four packets, and the id is held until PUBC
     match pubrec(move pending, mut s, 1u16, 0u8) {
         Pubrecked.Release { wire, pending } => {
             assert std.bytes.eq(wire, [0x62u8, 2u8, 0u8, 1u8])
-            assert in_flight(s.ids) == 1u64
+            assert s.ids.count == 1u64
             completed(move pending, mut s)
         }
         Pubrecked.Rejected { message } => assert false,
@@ -136,18 +136,23 @@ fn exhaust_release(move pending: AwaitingPubcomp, mut s: MqttSession, resends: u
     }
 }
 
-test "mqtt 3.1.1: session qos 2: an id given up on is not used again" {
+test "mqtt 3.1.1: session qos 2: giving up frees the id, which is reused last" {
     let s = start("a")
     let first = send_exactly_once(mut s)
     let second = released(send_exactly_once(mut s), mut s)
     assert exhaust_publish(move first, mut s, 0u64) == MAX_RETRIES
     assert exhaust_release(move second, mut s, 0u64) == MAX_RETRIES
-    assert is_in_use(s.ids, 1u16) && is_in_use(s.ids, 2u16)
-    s.ids.next = 1u16
+    assert s.ids.count == 0u64 && !is_in_use(s.ids, 1u16) && !is_in_use(s.ids, 2u16)
+    // The search goes on from where it was rather than back to the freed ids.
     let third = send_exactly_once(mut s)
     assert publish_id_of(third) == 3u16
     completed(released(move third, mut s), mut s)
-    // Given up ids are not in flight, so the session can still end.
+    s.ids.next = 65535u16
+    let last = send_exactly_once(mut s)
+    let wrapped = send_exactly_once(mut s)
+    assert publish_id_of(wrapped) == 1u16
+    completed(released(move last, mut s), mut s)
+    completed(released(move wrapped, mut s), mut s)
     let _bye = finish(move s)
 }
 
@@ -155,7 +160,7 @@ test "mqtt 3.1.1: session qos 2: disconnect waits for PUBCOMP, abandon frees the
     let s = start("a")
     let first = released(send_exactly_once(mut s), mut s)
     let second = send_exactly_once(mut s)
-    assert in_flight(s.ids) == 2u64
+    assert s.ids.count == 2u64
     abandon_release(move first, mut s)
     let message = abandon_publish(move second, mut s)
     assert message.qos == 2u8 && std.bytes.eq(message.payload, [0x68u8])
@@ -186,7 +191,7 @@ test "mqtt 3.1.1: session qos 2: an inbound resend is a duplicate until PUBREL" 
     }
     assert results
     // Inbound ids are the peer's: they neither block disconnect nor use ours.
-    assert in_flight(s.ids) == 0u64
+    assert s.ids.count == 0u64
     let _bye = finish(move s)
 }
 

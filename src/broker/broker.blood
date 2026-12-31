@@ -30,6 +30,8 @@ namespace blood_mqtt.broker
 const REASON_PACKET_ID_NOT_FOUND: u8 = 0x92u8
 const REASON_MESSAGE_RATE_TOO_HIGH: u8 = 0x96u8
 
+/// How finely the broker's deadlines are told apart.
+const TIMER_TICK_NS: u64 = 100_000_000u64
 /// A session expiry interval that never ends.
 const FOREVER: u32 = 4_294_967_295u32
 
@@ -84,6 +86,8 @@ struct Session {
     awaiting_rel: std.Set<u16>,
     /// What this connection may still publish, under `publish_rate`.
     bucket: TokenBucket,
+    /// The tick of `Broker.timers` it is filed under, or 0.
+    armed: u64,
 }
 
 /// What one event loop has to write. A broker that is not sharded has one.
@@ -152,6 +156,11 @@ pub linear struct Broker {
     priv metrics: std.sync.Shared<BrokerMetrics>,
     /// The size of the last batched chunk, to size the next one.
     priv chunk_hint: u64,
+    /// Sessions by when they next have something to do: expiry, a delayed will,
+    /// or a resend.
+    priv timers: Timers,
+    /// Sessions with a message due that their connection had no room for.
+    priv stalled: std.Map<u64, bool>,
 }
 
 /// What happened to one published message.
@@ -240,13 +249,15 @@ pub fn Broker.new(move config: Config) -> Broker {
         held_total: 0u64,
         metrics: std.sync.Shared.new(BrokerMetrics.new()),
         chunk_hint: 0u64,
+        timers: Timers.new(TIMER_TICK_NS),
+        stalled: std.Map.new(),
     }
 }
 
 /// Releases every connection's sink.
 pub fn Broker.close(move b: Broker) {
     b.publish_metrics()
-    let Broker { config, sessions, links, link_at, session_at, key_on, name_at, router, targets, retained, retained_at, retained_bytes, qos1_bytes, last_number, batching, pending, pending_index, watched, outbound, joining, held, flaps, tally, held_total, metrics, chunk_hint } = move b
+    let Broker { config, sessions, links, link_at, session_at, key_on, name_at, router, targets, retained, retained_at, retained_bytes, qos1_bytes, last_number, batching, pending, pending_index, watched, outbound, joining, held, flaps, tally, held_total, metrics, chunk_hint, timers, stalled } = move b
     Vec.drain_with(move links) { move link => release_link(move link) }
     std.sync.Shared.release(move metrics)
 }
@@ -319,6 +330,7 @@ fn remove_session(mut b: Broker, i: u64) {
     b.targets.clear()
     let _on = b.key_on.remove(conn)
     let _at = b.session_at.remove(key)
+    let _stalled = b.stalled.remove(key)
     let _gone = try Vec.swap_remove(mut b.sessions, i)
     if i < b.sessions.len() {
         let moved = b.sessions[i].key

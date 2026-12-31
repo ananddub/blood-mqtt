@@ -36,3 +36,6 @@ EXPOSE 1883 8883 8083 9090
 # Nothing is kept on disk, and as process 1 the broker would ignore SIGTERM.
 STOPSIGNAL SIGKILL
 ENTRYPOINT ["/blood_mqtt"]
+# Every address, so that `-p` reaches the broker. Arguments given to `docker run`
+# replace these: repeat `--bind 0.0.0.0` before adding flags.
+CMD ["--bind", "0.0.0.0"]

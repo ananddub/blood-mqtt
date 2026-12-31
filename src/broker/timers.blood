@@ -1,0 +1,66 @@
+// Deadline buckets: ids filed under the tick they come due, so that looking for
+// what is due costs what is due, not one look at everything there is.
+//
+// Each owner keeps the tick it is filed under (0 when none) and has one live
+// entry. Filing it sooner leaves the old entry behind, which `take` still yields:
+// its tick no longer matches the owner's, so it is ignored. A deadline past
+// `HORIZON_NS` is filed short of it and filed again when it comes up, which also
+// bounds how long an entry outlives a removed owner.
+namespace blood_mqtt.broker
+
+const HORIZON_NS: u64 = 60_000_000_000u64
+
+struct Timers {
+    buckets: std.Map<u64, Vec<u64>>,
+    /// No entry is filed under an earlier tick.
+    next: u64,
+    tick_ns: u64,
+}
+
+/// An id that has come up, and the tick it was filed under.
+@derive(Copy)
+struct Due {
+    id: u64,
+    tick: u64,
+}
+
+fn Timers.new(tick_ns: u64) -> Timers {
+    Timers { buckets: std.Map.new(), next: 0u64, tick_ns }
+}
+
+/// Files `id` to come up at `due_ns` or up to a tick before, unless `armed` is
+/// already as soon. The caller looks at its own clock and files again if it is
+/// early. Returns the tick `id` is now filed under.
+fn Timers.arm(mut t: Timers, id: u64, armed: u64, due_ns: u64, now_ns: u64) -> u64 {
+    let due = std.num.min(due_ns, now_ns + HORIZON_NS)
+    let tick = std.num.max(std.num.max(due / t.tick_ns, t.next), 1u64)
+    if armed != 0u64 && armed <= tick { return armed }
+    let ids = t.buckets.remove(tick) ?? Vec.new()
+    ids.push(id)
+    t.buckets.insert(tick, move ids)
+    tick
+}
+
+fn Timers.take_tick(mut t: Timers, tick: u64, mut out: Vec<Due>) {
+    let .Some(ids) = t.buckets.remove(tick) else { return }
+    for i in 0u64..ids.len() { out.push(Due { id: ids[i], tick }) }
+}
+
+/// Moves to `out` everything filed up to the tick of `now_ns`. That tick stays
+/// open: what is filed under it afterwards comes up on the next call.
+fn Timers.take(mut t: Timers, now_ns: u64, mut out: Vec<Due>) {
+    let last = now_ns / t.tick_ns
+    if last < t.next { return }
+    if last - t.next <= t.buckets.len() {
+        for tick in t.next..last + 1u64 { t.take_tick(tick, mut out) }
+    } else {
+        // After a long gap there are fewer buckets than ticks to walk.
+        let ticks: Vec<u64> = Vec.new()
+        let filed = t.buckets.keys_view()
+        for i in 0u64..filed.len() {
+            if filed[i] <= last { ticks.push(filed[i]) }
+        }
+        for i in 0u64..ticks.len() { t.take_tick(ticks[i], mut out) }
+    }
+    t.next = last
+}

@@ -418,6 +418,7 @@ fn send_due(mut b: Broker, i: u64, now_ns: u64) -> bool {
     let conn = b.sessions[i].conn
     if conn == 0u64 { return false }
     let dropped = false
+    let full = false
     let j = 0u64
     while j < b.sessions[i].inflight.len() {
         if !b.sessions[i].inflight[j].due {
@@ -432,12 +433,18 @@ fn send_due(mut b: Broker, i: u64, now_ns: u64) -> bool {
         }
         if b.sessions[i].inflight[j].packet is .Pubrel(_) {
             // The message budget does not apply to the four bytes of a PUBREL.
-            if !enqueue(mut b, conn, move wire) { break }
+            if !enqueue(mut b, conn, move wire) {
+                full = true
+                break
+            }
         } else {
             let again = b.sessions[i].inflight[j].sent
             // DUP is bit 3 of the first header byte.
             if again { wire[0u64] = wire[0u64] | 0x08u8 }
-            if !enqueue_publish(mut b, conn, move wire) { break }
+            if !enqueue_publish(mut b, conn, move wire) {
+                full = true
+                break
+            }
             if !again { b.tally.messages_out = b.tally.messages_out + 1u64 }
         }
         b.sessions[i].inflight[j].due = false
@@ -445,7 +452,22 @@ fn send_due(mut b: Broker, i: u64, now_ns: u64) -> bool {
         b.sessions[i].inflight[j].sent_at_ns = now_ns
         j = j + 1u64
     }
+    if full { b.stalled.insert(b.sessions[i].key, true) }
+    arm_resend(mut b, i, now_ns)
     dropped
+}
+
+/// Files a connected 3.1.1 session for when its oldest unacknowledged message
+/// has waited `retry_ns`. 5.0 forbids sending again on the same connection.
+fn arm_resend(mut b: Broker, i: u64, now_ns: u64) {
+    if b.sessions[i].version.is_v5() { return }
+    let oldest = std.u64.MAX
+    for j in 0u64..b.sessions[i].inflight.len() {
+        if !b.sessions[i].inflight[j].due { oldest = std.num.min(oldest, b.sessions[i].inflight[j].sent_at_ns) }
+    }
+    if oldest == std.u64.MAX { return }
+    let due = oldest + std.num.min(b.config.retry_ns, HORIZON_NS)
+    b.sessions[i].armed = b.timers.arm(b.sessions[i].key, b.sessions[i].armed, due, now_ns)
 }
 
 /// Fills the window and sends what is due.
@@ -607,13 +629,30 @@ fn expire_waits(mut b: Broker, i: u64, now_ns: u64) -> u64 {
 /// The broker's periodic work, at time `now_ns` (`std.perf.now_ns`). Ends expired
 /// sessions, publishes delayed wills, sends the QoS 1 messages a full queue held
 /// up, and resends every one that has waited `retry_ns` for its PUBACK on a 3.1.1
-/// connection. Returns how many were due again.
+/// connection. Returns how many were due again. It looks only at the sessions
+/// that have come due and those held up, however many there are.
 pub fn Broker.redeliver(mut b: Broker, now_ns: u64) -> u64 {
-    sweep(mut b, now_ns)
+    let due: Vec<Due> = Vec.new()
+    b.timers.take(now_ns, mut due)
     let resent = 0u64
-    for i in 0u64..b.sessions.len() {
-        if b.sessions[i].conn == 0u64 { continue }
+    for n in 0u64..due.len() {
+        let .Some(i) = session_keyed(b, due[n].id) else { continue }
+        // Filed again since, sooner.
+        if b.sessions[i].armed != due[n].tick { continue }
+        b.sessions[i].armed = 0u64
+        if b.sessions[i].conn == 0u64 {
+            lapse(mut b, i, now_ns)
+            continue
+        }
         resent = resent + expire_waits(mut b, i, now_ns)
+        if send_due(mut b, i, now_ns) { pump(mut b, i) }
+    }
+    let held: Vec<u64> = Vec.new()
+    let keys = b.stalled.keys_view()
+    for n in 0u64..keys.len() { held.push(keys[n]) }
+    b.stalled.clear()
+    for n in 0u64..held.len() {
+        let .Some(i) = session_keyed(b, held[n]) else { continue }
         if send_due(mut b, i, now_ns) { pump(mut b, i) }
     }
     resent

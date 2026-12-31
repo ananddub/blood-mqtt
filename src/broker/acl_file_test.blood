@@ -1,0 +1,20 @@
+namespace blood_mqtt.broker
+
+test "acl file: rules in order, client subjects and the default" {
+    let acl = parse_acl("# rules\r\n\nallow readwrite client:a:1 secret/#\ndeny  read all secret/#\nallow read all open/a b\n")?
+    assert acl.permits(.None, "a:1", AclAccess.Write, "secret/x")
+    assert !acl.permits(.None, "b", AclAccess.Read, "secret/x")
+    assert acl.permits(.None, "b", AclAccess.Read, "open/a b")
+    // No `default` line: what no rule names is refused.
+    assert !acl.permits(.None, "b", AclAccess.Write, "open/a b")
+    let open = parse_acl("default allow\ndeny write all x\n")?
+    assert open.permits(.None, "b", AclAccess.Write, "y")
+    assert !open.permits(.None, "b", AclAccess.Write, "x")
+}
+
+test "acl file: a bad line is named by its number" {
+    for text in ["ok\n", "\nallow read all\n", "\nallow read user:ann t\n", "\nallow read all a/#/b\n", "\ndefault maybe\n"] {
+        let line: u64 = try { let _acl = parse_acl(text)?; 0u64 } catch { std.Malformed { at } => at }
+        assert line != 0u64
+    }
+}

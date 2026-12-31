@@ -31,6 +31,8 @@ struct Client {
     blocked: bool,
     /// What the queue was last asked to watch for.
     registered: std.sys.Interest,
+    /// The tick of `Loop.timers` it is filed under, or 0.
+    armed: u64,
 }
 
 /// Everything the event loop owns.
@@ -60,6 +62,15 @@ linear struct Loop {
     filling: bool,
     /// Something became ready while delivering, so the next turn must not wait.
     more: bool,
+    /// Connections by when a deadline of theirs may next be up.
+    timers: Timers,
+    /// What `check_deadlines` found to have come up.
+    due: Vec<Due>,
+}
+
+/// Has `check_deadlines` look at connection `i` by `due_ns`.
+fn arm(mut l: Loop, i: u64, due_ns: u64) {
+    l.clients[i].armed = l.timers.arm(l.clients[i].id, l.clients[i].armed, due_ns, std.perf.now_ns())
 }
 
 /// Bytes a connection's writer has taken (`Broker.drained`).
@@ -131,7 +142,9 @@ fn accept_clients(mut l: Loop, listener: std.os.Fd, options: ServerOptions) need
             closing_ns: 0u64,
             blocked: false,
             registered,
+            armed: 0u64,
         })
+        arm(mut l, l.clients.len() - 1u64, std.perf.now_ns() + options.connect_timeout_ms * 1_000_000u64)
     }
     // Full: the rest wait in the backlog.
     if l.clients.len() >= limit { pause_listening(mut l, listener) }
@@ -154,7 +167,9 @@ fn resume_listening(mut l: Loop, listener: std.os.Fd, options: ServerOptions) ne
 
 /// Stops reading; what is queued still goes out, for at most `FLUSH_NS`.
 fn begin_close(mut l: Loop, i: u64) {
-    if l.clients[i].closing_ns == 0u64 { l.clients[i].closing_ns = std.perf.now_ns() }
+    if l.clients[i].closing_ns != 0u64 { return }
+    l.clients[i].closing_ns = std.perf.now_ns()
+    arm(mut l, i, l.clients[i].closing_ns + FLUSH_NS)
 }
 
 /// Tells the broker the connection is gone, with a DISCONNECT's `goodbye` or

@@ -14,7 +14,8 @@
 //   writes   once a turn (sooner if a queue is filling), all that is waiting for
 //            a connection in one call; what a socket will not take is kept until
 //            it is writable again
-//   timers   CONNECT and keep-alive deadlines, stalled closes, redelivery
+//   timers   CONNECT and keep-alive deadlines, stalled closes, idle buffers
+//            (`timers.blood`: only what has come up is looked at), redelivery
 // A connection's channel holds what its socket is not ready for. When that is
 // full the broker drops QoS 0 messages and redelivers QoS 1 ones later.
 //
@@ -43,43 +44,59 @@ pub struct ServerOptions {
     redeliver_every_ms: u64 = 500u64,
 }
 
-/// Ends the connections that have been silent too long or cannot be flushed,
-/// and writes anything queued from outside the loop.
-fn check_deadlines(mut l: Loop, broker: std.sync.Mutex<Broker>) needs { std.sys.Net, std.sys.Poll } {
-    let now = std.perf.now_ns()
-    let i = l.clients.len()
-    while i > 0u64 {
-        i = i - 1u64
-        if i >= l.clients.len() { continue }
-        release_idle_buffer(mut l, i, now)
-        let closing = l.clients[i].closing_ns
-        if closing != 0u64 {
-            if now > closing && now - closing >= FLUSH_NS { close_client(mut l, i) }
-            continue
+/// Ends connection `i` if it has been silent too long or cannot be flushed, frees
+/// a buffer it no longer needs, and files it for whichever comes next.
+fn check_client(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64, now: u64)
+    needs { std.sys.Net, std.sys.Poll }
+{
+    release_idle_buffer(mut l, i, now)
+    let closing = l.clients[i].closing_ns
+    if closing != 0u64 {
+        if now > closing && now - closing >= FLUSH_NS {
+            close_client(mut l, i)
+        } else {
+            arm(mut l, i, closing + FLUSH_NS)
         }
-        // A blocked one is not written to, so notice here that it was let go.
-        if Vec.view_linear(l.outboxes)[i].is_closed() {
-            begin_close(mut l, i)
-            write_client(mut l, broker, i)
-            continue
-        }
-        let allowed = l.clients[i].allowed_ns
-        let last = l.clients[i].last_packet_ns
-        if allowed != 0u64 && now > last && now - last >= allowed {
-            let conn = l.clients[i].conn
-            // A 5.0 client is told why; its DISCONNECT still gets written.
-            if conn != 0u64 {
-                broker.with { mut b =>
-                    if b.version_of(conn).is_v5() {
-                        let _next = b.reject(conn, blood_mqtt.codec.REASON_KEEP_ALIVE_TIMEOUT)
-                    }
+        return
+    }
+    let allowed = l.clients[i].allowed_ns
+    let last = l.clients[i].last_packet_ns
+    if allowed != 0u64 && now > last && now - last >= allowed {
+        let conn = l.clients[i].conn
+        // A 5.0 client is told why; its DISCONNECT still gets written.
+        if conn != 0u64 {
+            broker.with { mut b =>
+                if b.version_of(conn).is_v5() {
+                    let _next = b.reject(conn, blood_mqtt.codec.REASON_KEEP_ALIVE_TIMEOUT)
                 }
             }
-            leave(mut l, broker, i, false)
-            write_client(mut l, broker, i)
-            continue
         }
-        if !l.clients[i].blocked && Vec.view_linear(l.outboxes)[i].len() > 0u64 { write_client(mut l, broker, i) }
+        // `begin_close` files it again, if writing does not finish it off.
+        leave(mut l, broker, i, false)
+        write_client(mut l, broker, i)
+        return
+    }
+    if allowed != 0u64 { arm(mut l, i, last + allowed) }
+    // One still being written, or not yet idle long enough, is looked at again.
+    if l.clients[i].out.cap() > SMALL_BUFFER {
+        let filled = l.clients[i].filled_ns
+        let idle_at: u64 = if now >= filled + IDLE_BUFFER_NS { now + IDLE_BUFFER_NS } else { filled + IDLE_BUFFER_NS }
+        arm(mut l, i, idle_at)
+    }
+}
+
+/// Looks at the connections that have a deadline up.
+fn check_deadlines(mut l: Loop, broker: std.sync.Mutex<Broker>) needs { std.sys.Net, std.sys.Poll } {
+    let now = std.perf.now_ns()
+    l.due.clear()
+    l.timers.take(now, mut l.due)
+    for n in 0u64..l.due.len() {
+        let due = l.due[n]
+        // Gone, or filed again since.
+        let .Some(i) = l.at.lookup(due.id) else { continue }
+        if l.clients[i].armed != due.tick { continue }
+        l.clients[i].armed = 0u64
+        check_client(mut l, broker, i, now)
     }
 }
 
@@ -158,6 +175,8 @@ pub fn serve(
                 wake: Vec.new(),
                 filling: false,
                 more: false,
+                timers: Timers.new(SLICE_NS),
+                due: Vec.new(),
             }
             broker.with { mut b => b.watch(true) }
             resume_listening(mut l, listener, options)
@@ -168,7 +187,7 @@ pub fn serve(
                 close_client(mut l, last)
             }
             broker.with { mut b => b.watch(false) }
-            let Loop { poller, clients, at, sockets, outboxes, by_conn, listening, last_id, scratch, ready, shard, drained, wake, filling, more } = move l
+            let Loop { poller, clients, at, sockets, outboxes, by_conn, listening, last_id, scratch, ready, shard, drained, wake, filling, more, timers, due } = move l
             Vec.drain_with(move sockets) { move socket => std.sys.Net.close_quiet(move socket) }
             Vec.drain_with(move outboxes) { move outbox => std.sync.Channel.release(move outbox) }
             std.sys.Poll.close(mut poller)?
@@ -245,11 +264,20 @@ linear struct Front {
     last_id: u64,
     /// What one read brought.
     scratch: std.bytes.Bytes,
+    /// The bridges closing, in the order they began to: the first is up first.
+    closing: std.VecDeque<Closing>,
+}
+
+@derive(Copy)
+struct Closing {
+    id: u64,
+    since_ns: u64,
 }
 
 fn front_begin_close(mut f: Front, i: u64) needs { blood_mqtt.transport.OpenSsl } {
     if f.bridges[i].closing_ns != 0u64 { return }
     f.bridges[i].closing_ns = std.perf.now_ns()
+    f.closing.push_back(Closing { id: f.bridges[i].id, since_ns: f.bridges[i].closing_ns })
     if f.bridges[i].open && Vec.len_linear(f.engines) > 0u64 {
         let engines = Vec.view_linear(f.engines)
         engines[i].close_notify()
@@ -624,14 +652,19 @@ fn front_loop(
             if event.readable || event.hangup || event.error { front_read(mut f, i, event.token.raw % 2u64 == 1u64) }
             front_settle(mut f, i)
         }
-        // One that will not take the rest is cut off.
-        let now = std.perf.now_ns()
-        let i = f.bridges.len()
-        while i > 0u64 {
-            i = i - 1u64
-            let closing = f.bridges[i].closing_ns
-            if closing != 0u64 && now > closing && now - closing >= FLUSH_NS { front_close(mut f, i) }
+        front_cut_off(mut f, std.perf.now_ns())
+    }
+}
+
+/// Cuts off the bridges that would not take the rest in time.
+fn front_cut_off(mut f: Front, now_ns: u64) needs { std.sys.Net, std.sys.Poll, blood_mqtt.transport.OpenSsl } {
+    loop {
+        let .Some(first) = f.closing.pop_front() else { return }
+        if now_ns < first.since_ns || now_ns - first.since_ns < FLUSH_NS {
+            f.closing.push_front(first)
+            return
         }
+        if f.at.lookup(first.id) is .Some(i) { front_close(mut f, i) }
     }
 }
 
@@ -658,10 +691,11 @@ pub fn serve_front(
                 engines: Vec.new_linear(),
                 last_id: 0u64,
                 scratch: std.bytes.Bytes.with_capacity(BRIDGE_READ),
+                closing: std.VecDeque.new(),
             }
             front_loop(mut f, listener, upstream, tls, max_connections, stop)
             while !f.bridges.is_empty() { front_close(mut f, f.bridges.len() - 1u64) }
-            let Front { poller: queue, bridges, at, outers, inners, engines, last_id, scratch } = move f
+            let Front { poller: queue, bridges, at, outers, inners, engines, last_id, scratch, closing } = move f
             Vec.drain_with(move outers) { move socket => std.sys.Net.close_quiet(move socket) }
             Vec.drain_with(move inners) { move socket => std.sys.Net.close_quiet(move socket) }
             Vec.drain_with(move engines) { move engine => engine.free() }
