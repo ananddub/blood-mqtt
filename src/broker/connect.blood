@@ -24,11 +24,18 @@ fn admission(b: Broker, connect: blood_mqtt.codec.Connect, version: blood_mqtt.c
             if connect.properties[i] is .AuthenticationMethod(_) { return 0x8Cu8 }
         }
         if connect.will is .Some(will) {
-            if will.qos > 1u8 { return blood_mqtt.codec.REASON_QOS_NOT_SUPPORTED }
+            if will.qos > 2u8 { return blood_mqtt.codec.REASON_QOS_NOT_SUPPORTED }
         }
     }
     let code = authenticate(b.config, connect)
     if code != ACCEPTED { return code }
+    // Refused now, as there is no one to tell when the will is due.
+    if b.config.acl is .Some(acl) {
+        if connect.will is .Some(will) {
+            let user: Option<str> = if b.config.users.is_empty() { .None } else { connect.username.clone() }
+            if !acl.permits(user, connect.client_id, AclAccess.Write, will.topic) { return NOT_AUTHORIZED }
+        }
+    }
     // 5.0 assigns a name instead.
     if !version.is_v5() && connect.client_id.is_empty() && !connect.clean_session { return ID_REJECTED }
     if session_named(b, connect.client_id) is .Some(i) {
@@ -67,19 +74,26 @@ pub fn Broker.connect_as(
         refuse(move sink, version, code)
         return .None
     }
+    // Counted only once authenticated, or anyone could get a client banned.
+    if b.config.max_connects > 0u64 && !connect.client_id.is_empty()
+        && !b.flaps.admit(connect.client_id, std.perf.now_ns())
+    {
+        refuse(move sink, version, if version.is_v5() { blood_mqtt.codec.REASON_RATE_EXCEEDED } else { UNAVAILABLE })
+        return .None
+    }
     let resumed = take_over(mut b, connect)
     b.targets.clear()
 
     let conn = next_number(mut b)
     b.link_at.insert(conn, Vec.len_linear(b.links))
     Vec.push_linear(mut b.links, Link { conn, version, sink, shard: b.joining })
+    b.tally.opened = b.tally.opened + 1u64
     let present = resumed.is_some()
 
     let terms = terms_of(connect, version)
     let client_id = connect.client_id.clone()
     let properties: Vec<blood_mqtt.codec.Property> = Vec.new()
     if version.is_v5() {
-        properties.push(blood_mqtt.codec.Property.MaximumQos { value: 1u8 })
         properties.push(blood_mqtt.codec.Property.SubscriptionIdAvailable { value: 0u8 })
         properties.push(blood_mqtt.codec.Property.SharedAvailable { value: 0u8 })
         if client_id.is_empty() {
@@ -108,6 +122,10 @@ pub fn Broker.connect_as(
     b.sessions[i].receive_max = terms.receive_max
     b.sessions[i].max_packet = terms.max_packet
     b.sessions[i].will = connect.will.clone()
+    if b.config.publish_rate > 0u64 {
+        let burst = if b.config.publish_burst > 0u64 { b.config.publish_burst } else { b.config.publish_rate }
+        b.sessions[i].bucket = TokenBucket.new(burst, b.config.publish_rate, std.perf.now_ns())
+    }
     // Back in time: the delayed will is not sent.
     b.sessions[i].pending_will = .None
     resume_delivery(mut b, i)
@@ -181,15 +199,25 @@ fn open_session(mut b: Broker, key: u64, move client_id: str, move owner: Option
         inflight: Vec.new(),
         queued: std.VecDeque.new(),
         bytes: 0u64,
+        awaiting_rel: std.Set.new(),
+        bucket: TokenBucket.new(0u64, 0u64, 0u64),
     })
 }
 
 /// Sends a resumed session what it is still owed.
 fn resume_delivery(mut b: Broker, i: u64) {
-    // What no longer fits in the client's window waits again, in order.
-    while b.sessions[i].inflight.len() > window_of(b, i) {
-        let .Some(last) = Vec.try_remove(mut b.sessions[i].inflight, b.sessions[i].inflight.len() - 1u64) else { break }
-        let Inflight { packet_id, packet, expires_ns, sent_at_ns, due, sent } = move last
+    // What no longer fits in the client's window waits again, in order. A QoS 2
+    // message the client may have has to keep its id, so it stays.
+    let at = b.sessions[i].inflight.len()
+    while at > 0u64 && b.sessions[i].inflight.len() > window_of(b, i) {
+        at = at - 1u64
+        let movable = match b.sessions[i].inflight[at].packet {
+            blood_mqtt.codec.Packet.Publish { publish } => publish.qos == 1u8 || !b.sessions[i].inflight[at].sent,
+            _ => false,
+        }
+        if !movable { continue }
+        let .Some(taken) = Vec.try_remove(mut b.sessions[i].inflight, at) else { break }
+        let Inflight { packet_id, packet, expires_ns, sent_at_ns, due, sent } = move taken
         match move packet {
             blood_mqtt.codec.Packet.Publish { publish } =>
                 b.sessions[i].queued.push_front(Kept { message: move publish, expires_ns }),

@@ -13,9 +13,9 @@ pub struct Config {
     allow_anonymous: bool = false,
     /// How long a QoS 1 message waits for PUBACK before it is sent again.
     retry_ns: u64 = 10_000_000_000u64,
-    /// QoS 1 messages awaiting PUBACK per client; the rest queue behind them.
+    /// QoS 1 and 2 messages unacknowledged per client; the rest queue behind them.
     max_inflight: u64 = 32u64,
-    /// QoS 1 messages queued behind the window, per client. More are dropped.
+    /// QoS 1 and 2 messages queued behind the window, per client. More are dropped.
     max_queued: u64 = 1000u64,
     /// Bytes of messages that may wait for one connection's writer. Past it, QoS
     /// 0 is dropped and QoS 1 waits; one larger message still goes when nothing
@@ -34,6 +34,21 @@ pub struct Config {
     /// Bytes of retained messages together, weighed as above. A message that
     /// does not fit is not retained, and the one it replaces is deleted.
     max_retained_bytes: u64 = 67_108_864u64,
+    /// QoS 2 publishes one session may have waiting for their PUBREL.
+    max_awaiting_rel: u64 = 1024u64,
+    /// Who may publish and subscribe to what; none allows everything. A rule for
+    /// a `User` applies only where the broker has users to check names against.
+    acl: Option<Acl> = .None,
+    /// PUBLISH packets a connection may send each second; 0 is no limit. One
+    /// that goes over is disconnected.
+    publish_rate: u64 = 0u64,
+    /// How many it may send at once; 0 means `publish_rate`.
+    publish_burst: u64 = 0u64,
+    /// Times one client id may connect within `connect_window_ns` before it is
+    /// refused for `connect_ban_ns`; 0 is no limit.
+    max_connects: u64 = 0u64,
+    connect_window_ns: u64 = 10_000_000_000u64,
+    connect_ban_ns: u64 = 60_000_000_000u64,
 }
 
 const ACCEPTED: u8 = 0u8

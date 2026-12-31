@@ -1,0 +1,205 @@
+// Tests for the QoS 2 handshakes, outbound and inbound.
+//
+// Run: blood test -k qos
+namespace blood_mqtt.session
+
+// As in the QoS 1 tests, `assert false` follows the consumption of any linear
+// value.
+
+fn send_exactly_once(mut s: MqttSession) -> AwaitingPubrec {
+    let sent = try { publish_exactly_once(mut s, "t", [0x68u8], false, [])? } catch {
+        SessionError { fault } => { assert false }
+        blood_mqtt.codec.CodecError { fault } => { assert false }
+    }
+    let SentExactlyOnce { wire, pending } = sent
+    pending
+}
+
+fn released(move pending: AwaitingPubrec, mut s: MqttSession) -> AwaitingPubcomp {
+    let id = publish_id_of(pending)
+    match pubrec(move pending, mut s, id, 0u8) {
+        Pubrecked.Release { wire, pending: next } => next,
+        Pubrecked.Rejected { message } => { assert false },
+        Pubrecked.NotMine { pending: other } => {
+            let _message = abandon_publish(move other, mut s)
+            assert false
+        }
+    }
+}
+
+fn completed(move pending: AwaitingPubcomp, mut s: MqttSession) {
+    let id = release_id_of(pending)
+    match pubcomp(move pending, mut s, id) {
+        Pubcomped.Completed => {}
+        Pubcomped.NotMine { pending: other } => {
+            abandon_release(move other, mut s)
+            assert false
+        }
+    }
+}
+
+test "mqtt 3.1.1: session qos 2: the four packets, and the id is held until PUBCOMP" {
+    let s = start("a")
+    let sent = try { publish_exactly_once(mut s, "t", [0x68u8], false, [])? } catch {
+        SessionError { fault } => { assert false }
+        blood_mqtt.codec.CodecError { fault } => { assert false }
+    }
+    let SentExactlyOnce { wire, pending } = sent
+    assert std.bytes.eq(wire, [0x34u8, 6u8, 0u8, 1u8, 0x74u8, 0u8, 1u8, 0x68u8])
+    match pubrec(move pending, mut s, 1u16, 0u8) {
+        Pubrecked.Release { wire, pending } => {
+            assert std.bytes.eq(wire, [0x62u8, 2u8, 0u8, 1u8])
+            assert in_flight(s.ids) == 1u64
+            completed(move pending, mut s)
+        }
+        Pubrecked.Rejected { message } => assert false,
+        Pubrecked.NotMine { pending } => {
+            let _message = abandon_publish(move pending, mut s)
+            assert false
+        }
+    }
+    assert s.ids.count == 0u64
+    let _bye = finish(move s)
+}
+
+test "mqtt 3.1.1: session qos 2: answers for another id or session change nothing" {
+    let a = start("a")
+    let b = start("b")
+    let pending = send_exactly_once(mut a)
+    match pubrec(move pending, mut a, 2u16, 0u8) {
+        Pubrecked.NotMine { pending } => match retry_publish(move pending, mut b) {
+            PublishRetried.WrongSession { pending } => {
+                let half = released(move pending, mut a)
+                match pubcomp(move half, mut b, 1u16) {
+                    Pubcomped.NotMine { pending } => match retry_release(move pending, mut b) {
+                        ReleaseRetried.WrongSession { pending } => completed(move pending, mut a),
+                        ReleaseRetried.Resend { wire, pending } => {
+                            abandon_release(move pending, mut a)
+                            assert false
+                        }
+                        ReleaseRetried.GaveUp { packet_id } => assert false,
+                    },
+                    Pubcomped.Completed => assert false,
+                }
+            }
+            PublishRetried.Resend { wire, pending } => {
+                let _message = abandon_publish(move pending, mut a)
+                assert false
+            }
+            PublishRetried.GaveUp { message } => assert false,
+        },
+        Pubrecked.Release { wire, pending } => {
+            abandon_release(move pending, mut a)
+            assert false
+        }
+        Pubrecked.Rejected { message } => assert false,
+    }
+    let _bye_a = finish(move a)
+    let _bye_b = finish(move b)
+}
+
+/// Retries PUBLISH until the session gives up.
+fn exhaust_publish(move pending: AwaitingPubrec, mut s: MqttSession, resends: u64) -> u64 {
+    match retry_publish(move pending, mut s) {
+        PublishRetried.Resend { wire, pending: next } => {
+            assert std.bytes.eq(wire, [0x3Cu8, 6u8, 0u8, 1u8, 0x74u8, 0u8, 1u8, 0x68u8])
+            exhaust_publish(move next, mut s, resends + 1u64)
+        }
+        PublishRetried.GaveUp { message } => {
+            assert message.qos == 2u8 && message.dup && message.packet_id == 1u16
+            resends
+        }
+        PublishRetried.WrongSession { pending: other } => {
+            let _message = abandon_publish(move other, mut s)
+            assert false
+            resends
+        }
+    }
+}
+
+/// Retries PUBREL until the session gives up.
+fn exhaust_release(move pending: AwaitingPubcomp, mut s: MqttSession, resends: u64) -> u64 {
+    match retry_release(move pending, mut s) {
+        ReleaseRetried.Resend { wire, pending: next } => {
+            assert std.bytes.eq(wire, [0x62u8, 2u8, 0u8, 2u8])
+            exhaust_release(move next, mut s, resends + 1u64)
+        }
+        ReleaseRetried.GaveUp { packet_id } => {
+            assert packet_id == 2u16
+            resends
+        }
+        ReleaseRetried.WrongSession { pending: other } => {
+            abandon_release(move other, mut s)
+            assert false
+            resends
+        }
+    }
+}
+
+test "mqtt 3.1.1: session qos 2: an id given up on is not used again" {
+    let s = start("a")
+    let first = send_exactly_once(mut s)
+    let second = released(send_exactly_once(mut s), mut s)
+    assert exhaust_publish(move first, mut s, 0u64) == MAX_RETRIES
+    assert exhaust_release(move second, mut s, 0u64) == MAX_RETRIES
+    assert is_in_use(s.ids, 1u16) && is_in_use(s.ids, 2u16)
+    s.ids.next = 1u16
+    let third = send_exactly_once(mut s)
+    assert publish_id_of(third) == 3u16
+    completed(released(move third, mut s), mut s)
+    // Given up ids are not in flight, so the session can still end.
+    let _bye = finish(move s)
+}
+
+test "mqtt 3.1.1: session qos 2: disconnect waits for PUBCOMP, abandon frees the id" {
+    let s = start("a")
+    let first = released(send_exactly_once(mut s), mut s)
+    let second = send_exactly_once(mut s)
+    assert in_flight(s.ids) == 2u64
+    abandon_release(move first, mut s)
+    let message = abandon_publish(move second, mut s)
+    assert message.qos == 2u8 && std.bytes.eq(message.payload, [0x68u8])
+    let _bye = finish(move s)
+}
+
+test "mqtt 3.1.1: session qos 2: an inbound resend is a duplicate until PUBREL" {
+    let s = start("a")
+    let results = try {
+        let first = match receive_exactly_once(mut s, 7u16)? {
+            Arrival.New { wire } => std.bytes.eq(wire, [0x50u8, 2u8, 0u8, 7u8]),
+            Arrival.Duplicate { wire } => false,
+        }
+        let again = match receive_exactly_once(mut s, 7u16)? {
+            Arrival.New { wire } => false,
+            Arrival.Duplicate { wire } => std.bytes.eq(wire, [0x50u8, 2u8, 0u8, 7u8]),
+        }
+        assert std.bytes.eq(release_received(mut s, 7u16)?, [0x70u8, 2u8, 0u8, 7u8])
+        // A repeated PUBREL is still answered.
+        assert std.bytes.eq(release_received(mut s, 7u16)?, [0x70u8, 2u8, 0u8, 7u8])
+        let reused = match receive_exactly_once(mut s, 7u16)? {
+            Arrival.New { wire } => true,
+            Arrival.Duplicate { wire } => false,
+        }
+        first && again && reused
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => false,
+    }
+    assert results
+    // Inbound ids are the peer's: they neither block disconnect nor use ours.
+    assert in_flight(s.ids) == 0u64
+    let _bye = finish(move s)
+}
+
+test "mqtt 3.1.1: session qos 2: inbound packet id 0 is refused" {
+    let s = start("a")
+    let refused = try {
+        match receive_exactly_once(mut s, 0u16)? {
+            Arrival.New { wire } => false,
+            Arrival.Duplicate { wire } => false,
+        }
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => true,
+    }
+    assert refused && s.received.count == 0u64
+    let _bye = finish(move s)
+}

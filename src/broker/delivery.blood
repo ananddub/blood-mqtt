@@ -9,6 +9,8 @@ const BATCH_BYTES: u64 = 65_536u64
 struct Pending {
     conn: u64,
     bytes: std.bytes.Bytes,
+    /// How many messages `bytes` holds.
+    count: u64,
 }
 
 /// What a connection has been given since `take_ready`.
@@ -58,12 +60,15 @@ fn mark_ready(mut b: Broker, conn: u64, shard: u64, size: u64) {
     if added.writes > b.outbound[at].backlog { b.outbound[at].backlog = added.writes }
     if added.bytes > b.outbound[at].backlog_bytes { b.outbound[at].backlog_bytes = added.bytes }
     b.held.insert(conn, (b.held.lookup(conn) ?? 0u64) + size)
+    b.held_total = b.held_total + size
 }
 
 /// The writer has taken `size` bytes off `conn`'s channel.
 pub fn Broker.drained(mut b: Broker, conn: u64, size: u64) {
     let .Some(held) = b.held.lookup(conn) else { return }
-    b.held.insert(conn, held - std.num.min(held, size))
+    let taken = std.num.min(held, size)
+    b.held.insert(conn, held - taken)
+    b.held_total = b.held_total - taken
 }
 
 /// For a server that writes the channels itself: while watched, the broker
@@ -79,6 +84,8 @@ fn watch_shards(mut b: Broker, on: bool, shards: u64) {
     for _ in 0u64..std.num.max(shards, 1u64) { b.outbound.push(Outbound.new()) }
     b.joining = 0u64
     b.held.clear()
+    b.held_total = 0u64
+    b.publish_metrics()
 }
 
 /// Connections opened from now on are written by event loop `shard`.
@@ -147,15 +154,25 @@ fn flush_at(mut b: Broker, i: u64) {
     if b.pending[i].bytes.is_empty() { return }
     let conn = b.pending[i].conn
     let bytes = std.mem.replace(mut b.pending[i].bytes, std.bytes.Bytes.new())
+    let count = std.mem.replace(mut b.pending[i].count, 0u64)
     b.chunk_hint = std.num.min(bytes.len(), BATCH_BYTES)
-    if !has_room(b, conn, bytes.len()) { return }
+    if !has_room(b, conn, bytes.len()) {
+        count_qos0(mut b, false, count)
+        return
+    }
     // A buffer mostly unused is copied, so that a queue holds what it counts.
     let wire: Vec<u8> = if bytes.cap() > 2u64 * bytes.len() {
         bytes.view_of().to_vec()
     } else {
         std.bytes.Bytes.into_vec(move bytes)
     }
-    let _queued = queue_wire(mut b, conn, move wire)
+    let queued = queue_wire(mut b, conn, move wire)
+    count_qos0(mut b, queued, count)
+}
+
+/// Counts `n` QoS 0 messages as queued for a client, or as dropped.
+fn count_qos0(mut b: Broker, queued: bool, n: u64) {
+    if queued { b.tally.messages_out = b.tally.messages_out + n } else { b.tally.dropped_qos0 = b.tally.dropped_qos0 + n }
 }
 
 /// Until `end_batch`, QoS 0 messages are gathered into one write per connection,
@@ -180,7 +197,7 @@ pub fn Broker.end_batch(mut b: Broker) {
 fn pending_of(mut b: Broker, conn: u64) -> u64 {
     if b.pending_index.lookup(conn) is .Some(i) { return i }
     b.pending_index.insert(conn, b.pending.len())
-    b.pending.push(Pending { conn, bytes: std.bytes.Bytes.with_capacity(b.chunk_hint) })
+    b.pending.push(Pending { conn, bytes: std.bytes.Bytes.with_capacity(b.chunk_hint), count: 0u64 })
     b.pending.len() - 1u64
 }
 
@@ -238,7 +255,9 @@ fn deliver_qos0(
         copy.packet_id = 0u16
         let packet = blood_mqtt.codec.Packet.Publish { publish: move copy }
         let .Some(wire) = publish_wire(b, i, packet, expires_ns) else { return .Some(false) }
-        return .Some(enqueue_publish(mut b, conn, move wire))
+        let queued = enqueue_publish(mut b, conn, move wire)
+        count_qos0(mut b, queued, 1u64)
+        return .Some(queued)
     }
     let version = b.sessions[i].version
     // A batch's only subscriber is encoded for straight into its buffer.
@@ -248,9 +267,14 @@ fn deliver_qos0(
     }
     let .Some(at) = form else { return .Some(false) }
     if shared.forms[at].len() > b.sessions[i].max_packet { return .Some(false) }
-    if !b.batching { return .Some(enqueue_publish(mut b, conn, shared.forms[at].view_of().to_vec())) }
+    if !b.batching {
+        let queued = enqueue_publish(mut b, conn, shared.forms[at].view_of().to_vec())
+        count_qos0(mut b, queued, 1u64)
+        return .Some(queued)
+    }
     let held = pending_of(mut b, conn)
     b.pending[held].bytes.push_bytes(shared.forms[at].view_of())
+    b.pending[held].count = b.pending[held].count + 1u64
     if b.pending[held].bytes.len() >= BATCH_BYTES { flush(mut b, conn) }
     .Some(true)
 }
@@ -270,6 +294,7 @@ fn gather_qos0(mut b: Broker, i: u64, message: blood_mqtt.codec.Publish, retain:
     } catch {
         blood_mqtt.codec.CodecError { fault } => false,
     }
+    if added { b.pending[held].count = b.pending[held].count + 1u64 }
     if b.pending[held].bytes.len() >= BATCH_BYTES { flush(mut b, conn) }
     added
 }
@@ -405,9 +430,16 @@ fn send_due(mut b: Broker, i: u64, now_ns: u64) -> bool {
             dropped = true
             continue
         }
-        // DUP is bit 3 of the first header byte.
-        if b.sessions[i].inflight[j].sent { wire[0u64] = wire[0u64] | 0x08u8 }
-        if !enqueue_publish(mut b, conn, move wire) { break }
+        if b.sessions[i].inflight[j].packet is .Pubrel(_) {
+            // The message budget does not apply to the four bytes of a PUBREL.
+            if !enqueue(mut b, conn, move wire) { break }
+        } else {
+            let again = b.sessions[i].inflight[j].sent
+            // DUP is bit 3 of the first header byte.
+            if again { wire[0u64] = wire[0u64] | 0x08u8 }
+            if !enqueue_publish(mut b, conn, move wire) { break }
+            if !again { b.tally.messages_out = b.tally.messages_out + 1u64 }
+        }
         b.sessions[i].inflight[j].due = false
         b.sessions[i].inflight[j].sent = true
         b.sessions[i].inflight[j].sent_at_ns = now_ns
@@ -494,12 +526,66 @@ fn deliver(
     .Some(true)
 }
 
-fn acknowledge(mut b: Broker, i: u64, packet_id: u16) {
+/// Where in the window of session `i` the message with `packet_id` is.
+fn inflight_at(b: Broker, i: u64, packet_id: u16) -> Option<u64> {
     for j in 0u64..b.sessions[i].inflight.len() {
-        if b.sessions[i].inflight[j].packet_id == packet_id {
+        if b.sessions[i].inflight[j].packet_id == packet_id { return .Some(j) }
+    }
+    .None
+}
+
+/// The QoS of the PUBLISH at `j`; 0 once it has been released by a PUBREC.
+fn inflight_qos(b: Broker, i: u64, j: u64) -> u8 {
+    match b.sessions[i].inflight[j].packet {
+        blood_mqtt.codec.Packet.Publish { publish } => publish.qos,
+        _ => 0u8,
+    }
+}
+
+/// PUBACK: a QoS 1 message has arrived.
+fn acknowledge(mut b: Broker, i: u64, packet_id: u16) {
+    if inflight_at(b, i, packet_id) is .Some(j) {
+        if inflight_qos(b, i, j) == 1u8 { discard(mut b, i, j) }
+    }
+    pump(mut b, i)
+}
+
+/// PUBREC: the client has a QoS 2 message, or with a `reason` of 0x80 and above
+/// refuses it. The message is let go of; its PUBREL waits for the PUBCOMP.
+fn pubrec_received(mut b: Broker, i: u64, packet_id: u16, reason: u8) {
+    let found = inflight_at(b, i, packet_id)
+    let refused = reason >= blood_mqtt.codec.REASON_UNSPECIFIED
+    if found is .Some(j) {
+        let qos = inflight_qos(b, i, j)
+        if qos == 2u8 && refused {
             discard(mut b, i, j)
-            break
+        } else if qos == 2u8 {
+            let size: u64 = match b.sessions[i].inflight[j].packet {
+                blood_mqtt.codec.Packet.Publish { publish } => weight(publish),
+                _ => 0u64,
+            }
+            b.sessions[i].inflight[j].packet = blood_mqtt.codec.Packet.Pubrel { packet_id }
+            b.sessions[i].inflight[j].expires_ns = 0u64
+            b.sessions[i].inflight[j].due = true
+            forget(mut b, i, size)
+        } else if qos == 0u8 {
+            // A repeated PUBREC is answered again.
+            b.sessions[i].inflight[j].due = true
         }
+    } else if !refused {
+        // Every PUBREC is owed a PUBREL, also one for an unknown id.
+        let _told = enqueue_with(
+            mut b, b.sessions[i].conn, blood_mqtt.codec.Packet.Pubrel { packet_id },
+            blood_mqtt.codec.Extras { reason_code: REASON_PACKET_ID_NOT_FOUND },
+        )
+    }
+    pump(mut b, i)
+}
+
+/// PUBCOMP: a QoS 2 exchange is over.
+fn completed(mut b: Broker, i: u64, packet_id: u16) {
+    if inflight_at(b, i, packet_id) is .Some(j) {
+        if inflight_qos(b, i, j) == 0u8 { discard(mut b, i, j) }
     }
     pump(mut b, i)
 }

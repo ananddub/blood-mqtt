@@ -1,8 +1,17 @@
-// QoS 1 (at least once) delivery.
+// QoS 1 (at least once) delivery, then QoS 2 (exactly once).
 //
 // `InFlightPublish` is linear: an unacknowledged message cannot be dropped by
 // accident. The caller must `ack` it (PUBACK arrived) or `retry` it (it did
 // not). After `MAX_RETRIES` resends, `retry` gives the message back instead.
+//
+// QoS 2 outbound is two linear states, one per half of the handshake:
+//   `publish_exactly_once` -> `AwaitingPubrec` --pubrec--> `AwaitingPubcomp`
+//   --pubcomp--> done.
+// QoS 2 inbound: `receive_exactly_once` answers PUBLISH with PUBREC and says
+// whether the message is new; `release_received` answers PUBREL with PUBCOMP.
+//
+// Both directions live as long as the session: nothing is carried over to the
+// session of a later connection.
 namespace blood_mqtt.session
 
 /// Resends allowed after the first send.
@@ -89,4 +98,192 @@ pub fn retry(move pending: InFlightPublish, mut s: MqttSession) -> Retried {
         wire: again,
         pending: InFlightPublish { client_id, id, wire, version, retries: retries + 1u64 },
     }
+}
+
+/// Reason code of a PUBREL or PUBCOMP naming an id the receiver does not hold.
+const PACKET_ID_NOT_FOUND: u8 = 0x92u8
+
+/// A QoS 2 PUBLISH the receiver has not confirmed.
+pub linear struct AwaitingPubrec {
+    client_id: str,
+    id: u16,
+    wire: Vec<u8>,
+    version: blood_mqtt.codec.Version,
+    retries: u64,
+}
+
+/// The receiver has the message and a PUBREL is on its way. The PUBLISH must
+/// not be sent again.
+pub linear struct AwaitingPubcomp {
+    client_id: str,
+    id: u16,
+    /// The PUBREL as sent.
+    wire: Vec<u8>,
+    retries: u64,
+}
+
+/// A QoS 2 publish just built.
+pub struct SentExactlyOnce {
+    wire: Vec<u8>,
+    pending: AwaitingPubrec,
+}
+
+pub enum Pubrecked {
+    /// Send this PUBREL, then wait for PUBCOMP.
+    Release { wire: Vec<u8>, pending: AwaitingPubcomp },
+    /// A 5.0 receiver refused the message; the packet id is free again.
+    Rejected { message: blood_mqtt.codec.Publish },
+    /// The PUBREC belongs to something else; keep waiting on this one.
+    NotMine { pending: AwaitingPubrec },
+}
+
+pub enum Pubcomped {
+    /// Delivered exactly once; the packet id is free again.
+    Completed,
+    /// The PUBCOMP belongs to something else; keep waiting on this one.
+    NotMine { pending: AwaitingPubcomp },
+}
+
+pub enum PublishRetried {
+    /// Send these bytes again (DUP is set) and keep tracking.
+    Resend { wire: Vec<u8>, pending: AwaitingPubrec },
+    /// No retries left. The receiver may or may not have the message, so its
+    /// packet id is not used again in this session.
+    GaveUp { message: blood_mqtt.codec.Publish },
+    /// Another session sent this one; retry it there.
+    WrongSession { pending: AwaitingPubrec },
+}
+
+pub enum ReleaseRetried {
+    /// Send this PUBREL again and keep tracking.
+    Resend { wire: Vec<u8>, pending: AwaitingPubcomp },
+    /// No retries left. The receiver has the message but may still hold the id,
+    /// so it is not used again in this session.
+    GaveUp { packet_id: u16 },
+    /// Another session sent this one; retry it there.
+    WrongSession { pending: AwaitingPubcomp },
+}
+
+pub fn publish_id_of(pending: AwaitingPubrec) -> u16 {
+    pending.id
+}
+
+pub fn release_id_of(pending: AwaitingPubcomp) -> u16 {
+    pending.id
+}
+
+/// Moves `pending` on with a received PUBREC. `reason_code` is the one in the
+/// packet's `Extras`, 0 in 3.1.1.
+pub fn pubrec(move pending: AwaitingPubrec, mut s: MqttSession, packet_id: u16, reason_code: u8) -> Pubrecked {
+    if pending.client_id != s.client_id || pending.id != packet_id {
+        return Pubrecked.NotMine { pending }
+    }
+    let AwaitingPubrec { client_id, id, wire, version, retries } = pending
+    if reason_code >= 0x80u8 {
+        release_id(mut s.ids, id)
+        return Pubrecked.Rejected { message: message_of(wire.view_of(), version) }
+    }
+    let release = pubrel_wire(id, version)
+    let again = release.clone()
+    Pubrecked.Release {
+        wire: again,
+        pending: AwaitingPubcomp { client_id, id, wire: release, retries: 0u64 },
+    }
+}
+
+fn pubrel_wire(packet_id: u16, version: blood_mqtt.codec.Version) -> Vec<u8> {
+    try {
+        blood_mqtt.codec.encode_as(blood_mqtt.codec.Packet.Pubrel { packet_id }, version, blood_mqtt.codec.Extras {})?
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => { assert false }
+    }
+}
+
+/// Settles `pending` with the packet id of a received PUBCOMP.
+pub fn pubcomp(move pending: AwaitingPubcomp, mut s: MqttSession, packet_id: u16) -> Pubcomped {
+    if pending.client_id != s.client_id || pending.id != packet_id {
+        return Pubcomped.NotMine { pending }
+    }
+    let AwaitingPubcomp { client_id, id, wire, retries } = pending
+    release_id(mut s.ids, id)
+    Pubcomped.Completed
+}
+
+/// Call when no PUBREC arrived in time.
+pub fn retry_publish(move pending: AwaitingPubrec, mut s: MqttSession) -> PublishRetried {
+    if pending.client_id != s.client_id { return PublishRetried.WrongSession { pending } }
+    let AwaitingPubrec { client_id, id, wire, version, retries } = pending
+    if retries >= MAX_RETRIES {
+        retire_id(mut s.ids)
+        return PublishRetried.GaveUp { message: message_of(wire.view_of(), version) }
+    }
+    wire[0u64] = wire[0u64] | 0x08u8
+    let again = wire.clone()
+    PublishRetried.Resend {
+        wire: again,
+        pending: AwaitingPubrec { client_id, id, wire, version, retries: retries + 1u64 },
+    }
+}
+
+/// Call when no PUBCOMP arrived in time.
+pub fn retry_release(move pending: AwaitingPubcomp, mut s: MqttSession) -> ReleaseRetried {
+    if pending.client_id != s.client_id { return ReleaseRetried.WrongSession { pending } }
+    let AwaitingPubcomp { client_id, id, wire, retries } = pending
+    if retries >= MAX_RETRIES {
+        retire_id(mut s.ids)
+        return ReleaseRetried.GaveUp { packet_id: id }
+    }
+    let again = wire.clone()
+    ReleaseRetried.Resend {
+        wire: again,
+        pending: AwaitingPubcomp { client_id, id, wire, retries: retries + 1u64 },
+    }
+}
+
+/// `abandon` before PUBREC. The receiver may already have the message, so
+/// publishing it on a new session can deliver it twice.
+pub fn abandon_publish(move pending: AwaitingPubrec, mut s: MqttSession) -> blood_mqtt.codec.Publish {
+    let AwaitingPubrec { client_id, id, wire, version, retries } = pending
+    if client_id == s.client_id { release_id(mut s.ids, id) }
+    message_of(wire.view_of(), version)
+}
+
+/// `abandon` after PUBREC: the receiver has the message, so nothing comes back.
+pub fn abandon_release(move pending: AwaitingPubcomp, mut s: MqttSession) {
+    let AwaitingPubcomp { client_id, id, wire, retries } = pending
+    if client_id == s.client_id { release_id(mut s.ids, id) }
+}
+
+/// What to do with an inbound QoS 2 PUBLISH. Send `wire` (PUBREC) either way.
+pub enum Arrival {
+    /// First time seen: hand the message to the application.
+    New { wire: Vec<u8> },
+    /// A resend of one already handed over: do not deliver it again.
+    Duplicate { wire: Vec<u8> },
+}
+
+/// Call for every inbound QoS 2 PUBLISH. On failure (packet id 0) the session
+/// is unchanged.
+pub fn receive_exactly_once(mut s: MqttSession, packet_id: u16) -> Arrival
+    fails { blood_mqtt.codec.CodecError }
+{
+    let wire = blood_mqtt.codec.encode_as(
+        blood_mqtt.codec.Packet.Pubrec { packet_id }, s.version, blood_mqtt.codec.Extras {},
+    )?
+    if is_in_use(s.received, packet_id) { return Arrival.Duplicate { wire } }
+    claim_id(mut s.received, packet_id)
+    Arrival.New { wire }
+}
+
+/// Call for every inbound PUBREL: forgets the id and returns the PUBCOMP to
+/// send. An unknown id is answered too, so the sender can finish; 5.0 is told
+/// it was not found.
+pub fn release_received(mut s: MqttSession, packet_id: u16) -> Vec<u8>
+    fails { blood_mqtt.codec.CodecError }
+{
+    let extras = blood_mqtt.codec.Extras {}
+    if !is_in_use(s.received, packet_id) { extras.reason_code = PACKET_ID_NOT_FOUND }
+    let wire = blood_mqtt.codec.encode_as(blood_mqtt.codec.Packet.Pubcomp { packet_id }, s.version, extras)?
+    release_id(mut s.received, packet_id)
+    wire
 }

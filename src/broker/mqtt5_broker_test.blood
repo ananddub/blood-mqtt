@@ -79,15 +79,16 @@ test "mqtt 5.0: broker: CONNACK states its limits and assigns a client id" {
     let .Some(seen) = take5(inbox) else { assert false }
     assert seen.packet is .Connack
     let assigned = false
-    let qos1_only = false
+    let qos_limit = false
     for i in 0u64..seen.extras.properties.len() {
         match seen.extras.properties[i] {
             blood_mqtt.codec.Property.AssignedClientId { value } => { assigned = !value.is_empty() }
-            blood_mqtt.codec.Property.MaximumQos { value } => { qos1_only = value == 1u8 }
+            blood_mqtt.codec.Property.MaximumQos { value } => { qos_limit = true }
             _ => {}
         }
     }
-    assert assigned && qos1_only
+    // Without a Maximum QoS, the client may use all three.
+    assert assigned && !qos_limit
     Broker.close(move broker)
     std.sync.Channel.release(move inbox)
 }
@@ -144,11 +145,11 @@ test "mqtt 5.0: broker: PUBACK says when nobody subscribed" {
     std.sync.Channel.release(move inbox)
 }
 
-test "mqtt 5.0: broker: QoS 2 and topic aliases end the connection with a reason" {
+test "mqtt 5.0: broker: QoS 3 and topic aliases end the connection with a reason" {
     let broker = Broker.new(Config {})
     let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
     let first = join(mut broker, connecting("q", true), inbox)
-    let two = blood_mqtt.codec.Packet.Publish { publish: publication("t", [1u8], 2u8, false) }
+    let two = blood_mqtt.codec.Packet.Publish { publish: publication("t", [1u8], 3u8, false) }
     assert broker.handle_as(first, two, blood_mqtt.codec.Extras {}) is .Violation
     assert reason_of(inbox) == .Some(blood_mqtt.codec.REASON_QOS_NOT_SUPPORTED)
     broker.drop_connection(first)

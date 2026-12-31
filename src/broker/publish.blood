@@ -97,7 +97,7 @@ fn fan_out(mut b: Broker, publisher: u64, copy: blood_mqtt.codec.Publish, expire
 }
 
 fn publish_from(mut b: Broker, publisher: u64, message: blood_mqtt.codec.Publish) -> Fanout fails { blood_mqtt.codec.CodecError } {
-    if message.qos > 1u8 { fail blood_mqtt.codec.CodecError { fault: blood_mqtt.codec.Fault.Unsupported } }
+    if message.qos > 2u8 { fail blood_mqtt.codec.CodecError { fault: blood_mqtt.codec.Fault.Unsupported } }
     if !blood_mqtt.codec.is_valid_topic_name(message.topic) {
         fail blood_mqtt.codec.CodecError { fault: blood_mqtt.codec.Fault.Malformed }
     }
@@ -114,7 +114,7 @@ fn publish_will(mut b: Broker, will: blood_mqtt.codec.Will) {
     let message = blood_mqtt.codec.Publish {
         topic: will.topic.clone(),
         payload: will.message.clone(),
-        qos: if will.qos > 1u8 { 1u8 } else { will.qos },
+        qos: if will.qos > 2u8 { 2u8 } else { will.qos },
         retain: will.retain,
         dup: false,
         packet_id: 0u16,

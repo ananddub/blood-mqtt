@@ -31,7 +31,7 @@ linear struct Writer {
     /// Packets ready to go out.
     batch: Batch,
     unacked: Vec<blood_mqtt.codec.Publish>,
-    /// New QoS 1 publishes waiting for room in the broker's window.
+    /// New QoS 1 and 2 publishes waiting for room in the broker's window.
     held: std.VecDeque<blood_mqtt.codec.Publish>,
     /// How many of `resend` this session has taken over.
     resent: u64,
@@ -154,14 +154,14 @@ fn write_loop(
 }
 
 /// Keeps a command that was taken from `outbox` but never sent, so that a QoS 1
-/// publish is still reported as unacknowledged.
+/// or 2 publish is still reported as unacknowledged.
 fn keep_unsent(mut unacked: Vec<blood_mqtt.codec.Publish>, move command: Command) {
     match move command {
         Command.Publish { topic, payload, qos, retain } => {
-            if qos == 1u8 { unacked.push(held_publish(move topic, move payload, qos, retain, Vec.new())) }
+            if qos > 0u8 { unacked.push(held_publish(move topic, move payload, qos, retain, Vec.new())) }
         }
         Command.PublishWith { topic, payload, qos, retain, properties } => {
-            if qos == 1u8 { unacked.push(held_publish(move topic, move payload, qos, retain, move properties)) }
+            if qos > 0u8 { unacked.push(held_publish(move topic, move payload, qos, retain, move properties)) }
         }
         Command.Send { packet } => {}
         Command.SendWith { packet, extras } => {}
@@ -178,6 +178,43 @@ fn emit(mut w: Writer, link: Link, packet: blood_mqtt.codec.Packet, move extras:
     count_write(link)
 }
 
+/// Queues an encoded packet that is waited for.
+fn answer(mut w: Writer, link: Link, wire: [u8]) needs { blood_mqtt.transport.Transport } {
+    w.batch.urgent = true
+    w.problem = Batch.add(mut w.batch, wire)
+    count_write(link)
+}
+
+/// Records an inbound QoS 2 PUBLISH in the session and tells the reader whether
+/// to deliver it. A repeat gets its PUBREC at once.
+fn arrived(mut w: Writer, link: Link, packet_id: u16) needs { blood_mqtt.transport.Transport } {
+    let verdict: Option<Vec<u8>> = try {
+        match blood_mqtt.session.receive_exactly_once(mut w.session, packet_id)? {
+            blood_mqtt.session.Arrival.New { wire } => Option.Some(wire),
+            blood_mqtt.session.Arrival.Duplicate { wire } => {
+                answer(mut w, link, wire.view_of())
+                Option.None
+            }
+        }
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => {
+            w.problem = Option.Some(End.Protocol { fault })
+            Option.None
+        }
+    }
+    let _told = link.verdicts.try_send(move verdict)
+}
+
+/// Forgets an inbound QoS 2 id and sends PUBCOMP.
+fn released(mut w: Writer, link: Link, packet_id: u16) needs { blood_mqtt.transport.Transport } {
+    try {
+        let wire = blood_mqtt.session.release_received(mut w.session, packet_id)?
+        answer(mut w, link, wire.view_of())
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => { w.problem = Option.Some(End.Protocol { fault }) }
+    }
+}
+
 /// Acts on one signal from the reader, the keep-alive task or the feeder.
 fn take_signal(mut w: Writer, move signal: Signal, link: Link, stop: std.tasks.CancelSource, waiting: bool)
     needs { blood_mqtt.transport.Transport }
@@ -188,6 +225,15 @@ fn take_signal(mut w: Writer, move signal: Signal, link: Link, stop: std.tasks.C
             w.batch.urgent = true
             emit(mut w, link, blood_mqtt.codec.Packet.Puback { packet_id }, blood_mqtt.codec.Extras {})
         }
+        Signal.Recorded { packet_id, reason_code } => {
+            if recorded(mut w.session, mut w.flights, link.version, packet_id, reason_code, w.retry_ns) is .Some(wire) {
+                answer(mut w, link, wire.view_of())
+            }
+        }
+        Signal.Completed { packet_id } => completed(mut w.session, mut w.flights, packet_id),
+        Signal.Arrived { packet_id } => arrived(mut w, link, packet_id),
+        Signal.Delivered { wire } => answer(mut w, link, wire.view_of()),
+        Signal.Released { packet_id } => released(mut w, link, packet_id),
         Signal.Ping => {
             w.batch.urgent = true
             emit(mut w, link, blood_mqtt.codec.Packet.Pingreq, blood_mqtt.codec.Extras {})

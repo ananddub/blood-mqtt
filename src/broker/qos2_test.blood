@@ -1,0 +1,207 @@
+// The QoS 2 handshake both ways, and the access rules, rate limits and metrics
+// as the broker applies them.
+namespace blood_mqtt.broker
+
+/// A 3.1.1 connection, with its CONNACK read.
+fn joined(mut b: Broker, client_id: str, clean: bool, out: std.sync.Channel<Vec<u8>>) -> u64 {
+    let conn = b.connect(connecting(client_id, clean), out.sink()) ?? 0u64
+    assert conn != 0u64
+    skip(out)
+    conn
+}
+
+fn publishing(mut b: Broker, conn: u64, topic: str, qos: u8) -> Next {
+    let publish = publication(topic, [1u8], qos, false)
+    if qos > 0u8 { publish.packet_id = 900u16 }
+    b.handle(conn, blood_mqtt.codec.Packet.Publish { publish })
+}
+
+/// The next packet's kind and packet id: 4 PUBACK, 5 PUBREC, 6 PUBREL, 7 PUBCOMP.
+fn answered_with(out: std.sync.Channel<Vec<u8>>, kind: u8, id: u16) -> bool {
+    match take(out) {
+        .Some(packet) => match packet {
+            blood_mqtt.codec.Packet.Puback { packet_id } => kind == 4u8 && packet_id == id,
+            blood_mqtt.codec.Packet.Pubrec { packet_id } => kind == 5u8 && packet_id == id,
+            blood_mqtt.codec.Packet.Pubrel { packet_id } => kind == 6u8 && packet_id == id,
+            blood_mqtt.codec.Packet.Pubcomp { packet_id } => kind == 7u8 && packet_id == id,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+test "broker qos 2: a publish repeated before its PUBREL is routed once" {
+    let from = inbox()
+    let to = inbox()
+    let broker = Broker.new(Config {})
+    let publisher = joined(mut broker, "p", true, from)
+    let subscriber = joined(mut broker, "s", true, to)
+    let _codes = broker.subscribe(subscriber, 1u16, wanting("t", 2u8))
+    skip(to)
+
+    for _ in 0u64..2u64 {
+        assert publishing(mut broker, publisher, "t", 2u8) is .Continue
+        assert answered_with(from, 5u8, 900u16)
+    }
+    assert to.len() == 1u64
+    assert broker.handle(publisher, blood_mqtt.codec.Packet.Pubrel { packet_id: 900u16 }) is .Continue
+    assert answered_with(from, 7u8, 900u16)
+    // A repeated PUBREL is completed again, and the id is then free.
+    assert broker.handle(publisher, blood_mqtt.codec.Packet.Pubrel { packet_id: 900u16 }) is .Continue
+    assert answered_with(from, 7u8, 900u16)
+    assert publishing(mut broker, publisher, "t", 2u8) is .Continue
+    assert to.len() == 2u64
+    broker.close()
+    from.release()
+    to.release()
+}
+
+test "broker qos 2: delivery is PUBLISH, PUBREC, PUBREL, PUBCOMP" {
+    let out = inbox()
+    let broker = Broker.new(Config { max_inflight: 1u64 })
+    let conn = joined(mut broker, "s", false, out)
+    let _codes = broker.subscribe(conn, 1u16, wanting("t", 2u8))
+    skip(out)
+    put(mut broker, publication("t", [1u8], 2u8, false))
+    put(mut broker, publication("t", [2u8], 2u8, false))
+
+    let .Some(id) = publish_is(out, "t", 2u8, false, false) else { assert false }
+    // PUBACK means nothing for a QoS 2 message.
+    let _wrong = broker.handle(conn, blood_mqtt.codec.Packet.Puback { packet_id: id })
+    assert broker.sessions[0u64].inflight.len() == 1u64 && out.len() == 0u64
+
+    let _rec = broker.handle(conn, blood_mqtt.codec.Packet.Pubrec { packet_id: id })
+    assert answered_with(out, 6u8, id)
+    // The message is let go of, but the window is held until PUBCOMP.
+    assert broker.sessions[0u64].bytes == 2u64 && out.len() == 0u64
+
+    // A new connection gets the PUBREL again, not the PUBLISH.
+    broker.drop_connection(conn)
+    let again = inbox()
+    let second = joined(mut broker, "s", false, again)
+    assert answered_with(again, 6u8, id)
+
+    let _comp = broker.handle(second, blood_mqtt.codec.Packet.Pubcomp { packet_id: id })
+    let .Some(next) = publish_is(again, "t", 2u8, false, false) else { assert false }
+    let _rec2 = broker.handle(second, blood_mqtt.codec.Packet.Pubrec { packet_id: next })
+    assert answered_with(again, 6u8, next)
+    let _comp2 = broker.handle(second, blood_mqtt.codec.Packet.Pubcomp { packet_id: next })
+    assert broker.sessions[0u64].inflight.is_empty() && broker.qos1_bytes == 0u64
+    broker.close()
+    out.release()
+    again.release()
+}
+
+test "broker qos 2: publishes waiting for PUBREL are bounded" {
+    let out = inbox()
+    let broker = Broker.new(Config { max_awaiting_rel: 1u64 })
+    let conn = joined(mut broker, "p", true, out)
+    assert publishing(mut broker, conn, "t", 2u8) is .Continue
+    let second = publication("t", [1u8], 2u8, false)
+    second.packet_id = 901u16
+    assert broker.handle(conn, blood_mqtt.codec.Packet.Publish { publish: second }) is .Violation
+    broker.close()
+    out.release()
+}
+
+fn guarded() -> Acl {
+    let rules = Acl.new(AclEffect.Allow)
+    try {
+        rules.add(AclRule { subject: AclSubject.Anyone, access: AclAccess.ReadWrite, effect: AclEffect.Deny, filter: "secret/#" })?
+    } catch {
+        std.Malformed { at } => assert false,
+    }
+    rules
+}
+
+test "broker acl: publishes, subscriptions, deliveries and wills are checked" {
+    let from = inbox()
+    let to = inbox()
+    let refused = inbox()
+    let broker = Broker.new(Config { acl: .Some(guarded()) })
+    let publisher = joined(mut broker, "p", true, from)
+    let subscriber = joined(mut broker, "s", true, to)
+    let denied = broker.subscribe(subscriber, 1u16, wanting("secret/a", 1u8)) ?? Vec.new()
+    assert denied[0u64] == blood_mqtt.codec.SUBACK_FAILURE
+    skip(to)
+    // A wide filter is let in, and each delivery is judged.
+    let _wide = broker.subscribe(subscriber, 2u16, wanting("#", 1u8))
+    skip(to)
+
+    assert publishing(mut broker, publisher, "secret/a", 1u8) is .Continue
+    assert answered_with(from, 4u8, 900u16)
+    put(mut broker, publication("secret/a", [1u8], 0u8, false))
+    assert to.len() == 0u64
+    assert publishing(mut broker, publisher, "open", 0u8) is .Continue
+    assert to.len() == 1u64
+
+    assert broker.connect(with_will("w", "secret/will", false), refused.sink()).is_none()
+    broker.close()
+    from.release()
+    to.release()
+    refused.release()
+}
+
+test "broker limits: a connection that publishes too fast is closed" {
+    let out = inbox()
+    let broker = Broker.new(Config { publish_rate: 1u64, publish_burst: 2u64 })
+    let conn = joined(mut broker, "p", true, out)
+    assert publishing(mut broker, conn, "t", 0u8) is .Continue
+    assert publishing(mut broker, conn, "t", 0u8) is .Continue
+    assert publishing(mut broker, conn, "t", 0u8) is .Violation
+    broker.close()
+    out.release()
+}
+
+test "broker limits: a client id that keeps connecting is refused" {
+    let first = inbox()
+    let second = inbox()
+    let third = inbox()
+    let broker = Broker.new(Config { max_connects: 1u64 })
+    let _one = joined(mut broker, "c", true, first)
+    assert broker.connect(connecting("c", true), second.sink()).is_none()
+    assert connack_is(second, false, 3u8)
+    let _other = joined(mut broker, "d", true, third)
+    broker.close()
+    first.release()
+    second.release()
+    third.release()
+}
+
+fn read_metrics(m: std.sync.Shared<BrokerMetrics>) -> MetricsSnapshot {
+    std.sync.Shared.with(m, { shared => shared.snapshot() })
+}
+
+test "broker metrics: brought up to date by publish_metrics" {
+    let from = inbox()
+    let to = inbox()
+    let broker = Broker.new(Config {})
+    broker.watch(true)
+    let metrics = broker.metrics()
+    let publisher = joined(mut broker, "p", true, from)
+    let subscriber = joined(mut broker, "s", true, to)
+    let _codes = broker.subscribe(subscriber, 1u16, wanting("t", 1u8))
+    skip(to)
+
+    broker.begin_batch()
+    let _a = publishing(mut broker, publisher, "t", 0u8)
+    let _b = publishing(mut broker, publisher, "t", 0u8)
+    broker.end_batch()
+    let _c = publishing(mut broker, publisher, "t", 1u8)
+    assert read_metrics(metrics).messages_in == 0u64
+
+    broker.publish_metrics()
+    let now = read_metrics(metrics)
+    assert now.active_connections == 2u64 && now.messages_in == 3u64 && now.messages_out == 3u64
+    assert now.dropped_qos0 == 0u64 && now.bytes_queued > 0u64
+
+    broker.disconnect(publisher)
+    broker.disconnect(subscriber)
+    broker.publish_metrics()
+    let after = read_metrics(metrics)
+    assert after.active_connections == 0u64 && after.bytes_queued == 0u64
+    std.sync.Shared.release(move metrics)
+    broker.close()
+    from.release()
+    to.release()
+}

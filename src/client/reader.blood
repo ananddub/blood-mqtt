@@ -34,6 +34,16 @@ fn apply_connack(link: Link, properties: [blood_mqtt.codec.Property]) {
     }
 }
 
+/// Asks the writer, which owns the session, whether a QoS 2 PUBLISH is new.
+/// `.None` for a repeat, and when the writer is gone.
+fn ask_if_new(link: Link, packet_id: u16) -> Option<Vec<u8>> {
+    let _queued = link.signals.send(Signal.Arrived { packet_id })
+    while !link.written.is_cancelled() {
+        if link.verdicts.recv_timeout(SLICE_NS) is .Ok(verdict) { return move verdict }
+    }
+    .None
+}
+
 /// Handles one packet from the broker. `Some` ends the session.
 fn dispatch(
     move packet: blood_mqtt.codec.Packet,
@@ -43,6 +53,7 @@ fn dispatch(
     notices: std.sync.Channel<Notice>,
 ) -> Option<End> {
     let ack: u16 = 0u16
+    let exactly_once = false
     if !link.connected.is_cancelled() {
         // CONNACK must come first.
         match packet {
@@ -62,7 +73,23 @@ fn dispatch(
             let _previous = link.pongs.fetch_add(1u64, std.sync.Ordering.SeqCst)
             return Option.None
         }
-        blood_mqtt.codec.Packet.Publish { publish } => { ack = publish.packet_id }
+        blood_mqtt.codec.Packet.Publish { publish } => {
+            ack = publish.packet_id
+            exactly_once = publish.qos == 2u8
+        }
+        // Handshake steps the application has no use for.
+        blood_mqtt.codec.Packet.Pubrec { packet_id } => {
+            let reason_code = extras.reason_code
+            notify(link, notices, packet, move extras)
+            let _queued = link.signals.send(Signal.Recorded { packet_id, reason_code })
+            return Option.None
+        }
+        blood_mqtt.codec.Packet.Pubrel { packet_id } => {
+            notify(link, notices, packet, move extras)
+            let _queued = link.signals.send(Signal.Released { packet_id })
+            return Option.None
+        }
+        blood_mqtt.codec.Packet.Pubcomp { packet_id } => {}
         blood_mqtt.codec.Packet.Puback { packet_id } => {}
         blood_mqtt.codec.Packet.Suback { packet_id, return_codes } => {}
         blood_mqtt.codec.Packet.Unsuback { packet_id } => {}
@@ -82,7 +109,16 @@ fn dispatch(
     // The writer settles the publish; the application hears about it too.
     match packet {
         blood_mqtt.codec.Packet.Puback { packet_id } => { let _queued = link.signals.send(Signal.Received { packet_id }) }
+        blood_mqtt.codec.Packet.Pubcomp { packet_id } => { let _queued = link.signals.send(Signal.Completed { packet_id }) }
         _ => {}
+    }
+    if exactly_once {
+        if ask_if_new(link, ack) is .Some(wire) {
+            let _delivered = inbox.send(move packet)
+            let _queued = link.signals.send(Signal.Delivered { wire })
+        }
+        link.delivering.store(0u64, std.sync.Ordering.SeqCst)
+        return Option.None
     }
     // A closed channel means the application or the session is finishing.
     let _delivered = inbox.send(move packet)

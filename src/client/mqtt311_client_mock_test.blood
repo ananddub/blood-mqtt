@@ -201,7 +201,7 @@ test "mqtt 3.1.1: client mock: a packet before CONNACK is a protocol error" {
     }
 }
 
-test "mqtt 3.1.1: client mock: an untracked PUBLISH and QoS 2 are refused" {
+test "mqtt 3.1.1: client mock: an untracked PUBLISH and QoS 3 are refused" {
     provide { blood_mqtt.transport.MockTransport, std.tasks.PoolTasks, Patient } {
         mock_reply(blood_mqtt.codec.Packet.Connack { session_present: false, return_code: 0u8 })
         let raw = blood_mqtt.codec.Publish {
@@ -211,7 +211,7 @@ test "mqtt 3.1.1: client mock: an untracked PUBLISH and QoS 2 are refused" {
     }
     provide { blood_mqtt.transport.MockTransport, std.tasks.PoolTasks, Patient } {
         mock_reply(blood_mqtt.codec.Packet.Connack { session_present: false, return_code: 0u8 })
-        let qos2 = Command.Publish { topic: "t", payload: [], qos: 2u8, retain: false }
-        assert scripted([move qos2]).end is .Protocol
+        let qos3 = Command.Publish { topic: "t", payload: [], qos: 3u8, retain: false }
+        assert scripted([move qos3]).end is .Protocol
     }
 }

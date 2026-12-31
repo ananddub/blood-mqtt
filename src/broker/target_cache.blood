@@ -58,6 +58,8 @@ fn take_targets(mut b: Broker, publisher: u64, topic: str) -> Resolved {
     let targets: Vec<Target> = Vec.new()
     for found in b.router.matches_from(topic, publisher) {
         let .Some(session) = session_keyed(b, found.client) else { continue }
+        // Rules are fixed, so what they answer is cached with the targets.
+        if !may(b, session, AclAccess.Read, topic) { continue }
         targets.push(Target { session, qos: found.qos, retain_as_published: found.retain_as_published })
     }
     if !shared || targets.len() > CACHED_TARGETS { return Resolved { targets, slot: .None } }

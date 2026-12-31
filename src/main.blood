@@ -1,19 +1,49 @@
 // MQTT 3.1.1 and 5.0 broker, with a subscriber, a publisher and a demo.
 //
 //     blood run                                 a broker on 127.0.0.1:1883
-//     blood run -- broker [port]                the same, on another port
+//     blood run -- broker [port] [flags]        the same, with options
 //     blood run -- demo                         broker, sub and pub in one process
 //     blood run -- sub <filter> [port]          print messages, reconnecting
 //     blood run -- pub <topic> <text> [port]    publish once at QoS 1
 //
+// Broker flags (`blood run -- help` lists them) add event loops, a Prometheus
+// endpoint, WebSocket and TLS listeners. `broker` may be left out before them.
+//
 // The broker has no users configured, so anyone who can reach it may connect;
-// it listens on 127.0.0.1 only. External clients may speak MQTT 3.1.1 or
-// 5.0, with QoS 0 or 1.
+// every listener is on 127.0.0.1 only. External clients may speak MQTT 3.1.1
+// or 5.0, with QoS 0, 1 or 2.
 namespace blood_mqtt
 
 /// The port used when the command line names none.
 const DEFAULT_PORT: u16 = 1883u16
+/// The port registered for MQTT over TLS.
+const DEFAULT_TLS_PORT: u16 = 8883u16
 
+const USAGE: str = """
+usage: blood_mqtt [broker] [port] [flags]
+       blood_mqtt demo | sub <filter> [port] | pub <topic> <text> [port]
+
+broker flags:
+  --shards <n>           event loops; 0 is one per CPU (default 1)
+  --metrics-port <port>  Prometheus GET /metrics
+  --ws-port <port>       MQTT over WebSocket
+  --tls-cert <file>      certificate chain (PEM); with --tls-key, serves TLS
+  --tls-key <file>       its private key (PEM, not encrypted)
+  --tls-ca <file>        require client certificates signed by this CA (mTLS)
+  --tls-port <port>      the TLS port (default 8883)
+"""
+
+/// What the `broker` command was asked for.
+struct BrokerArgs {
+    port: u16,
+    shards: u64,
+    metrics_port: Option<u16>,
+    ws_port: Option<u16>,
+    tls_port: Option<u16>,
+    cert: Option<str>,
+    key: Option<str>,
+    ca: Option<str>,
+}
 /// Runs an open broker (`blood_mqtt.broker`, default `Config`) on `listener`
 /// until `stop` is cancelled. Its sessions and retained messages end with it.
 pub fn serve(listener: std.os.Fd, stop: std.tasks.CancelSource) needs { std.sys.Net, std.tasks.Tasks } {
@@ -36,32 +66,209 @@ fn port_at(args: [str], i: u64) -> u16 fails { std.Malformed } {
     number.to_u16()
 }
 
-fn run_command(args: [str]) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
-    let command: str = if args.is_empty() { "broker" } else { args[0].clone() }
+/// `args[i]` as a number up to `most`.
+fn number_at(args: [str], i: u64, most: u64) -> u64 fails { std.Malformed } {
+    if i >= args.len() { fail std.Malformed { at: i } }
+    let number: Option<u64> = try { Option.Some(std.num.parse_u64(args[i])?) } catch {
+        std.Malformed { at } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    let .Some(value) = number else { fail std.Malformed { at: i } }
+    if value > most { fail std.Malformed { at: i } }
+    value
+}
+
+/// The value after the flag at `i - 1`.
+fn text_at(args: [str], i: u64) -> str fails { std.Malformed } {
+    if i >= args.len() || args[i].is_empty() || args[i].starts_with("--") { fail std.Malformed { at: i } }
+    args[i].clone()
+}
+
+/// The arguments of `broker`, from `args[first]` on. `Malformed` names the one
+/// at fault; past the end, a value was missing.
+fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
+    let found = BrokerArgs {
+        port: DEFAULT_PORT,
+        shards: 1u64,
+        metrics_port: .None,
+        ws_port: .None,
+        tls_port: .None,
+        cert: .None,
+        key: .None,
+        ca: .None,
+    }
+    let i = first
+    if i < args.len() && !args[i].starts_with("--") {
+        found.port = port_at(args, i)?
+        i = i + 1u64
+    }
+    while i < args.len() {
+        let flag = args[i].clone()
+        let value = i + 1u64
+        if flag == "--shards" {
+            found.shards = number_at(args, value, 1024u64)?
+        } else if flag == "--metrics-port" {
+            let _checked = text_at(args, value)?
+            found.metrics_port = .Some(port_at(args, value)?)
+        } else if flag == "--ws-port" {
+            let _checked = text_at(args, value)?
+            found.ws_port = .Some(port_at(args, value)?)
+        } else if flag == "--tls-port" {
+            let _checked = text_at(args, value)?
+            found.tls_port = .Some(port_at(args, value)?)
+        } else if flag == "--tls-cert" {
+            found.cert = .Some(text_at(args, value)?)
+        } else if flag == "--tls-key" {
+            found.key = .Some(text_at(args, value)?)
+        } else if flag == "--tls-ca" {
+            found.ca = .Some(text_at(args, value)?)
+        } else {
+            fail std.Malformed { at: i }
+        }
+        i = i + 2u64
+    }
+    // Half of TLS would leave a port the caller believes is protected unserved.
+    let tls = found.cert.is_some()
+    if found.key.is_some() != tls || (!tls && (found.ca.is_some() || found.tls_port.is_some())) {
+        fail std.Malformed { at: args.len() }
+    }
+    found
+}
+
+/// The TLS context `asked` describes, as a list of one, or of none.
+fn tls_contexts(asked: BrokerArgs) -> Vec<blood_mqtt.transport.TlsContext>
+    needs { blood_mqtt.transport.OpenSsl }
+    fails { blood_mqtt.transport.TlsError }
+{
+    let contexts: Vec<blood_mqtt.transport.TlsContext> = Vec.new_linear()
+    errdefer free_contexts(move contexts)
+    if asked.cert is .Some(cert) {
+        let key: str = asked.key.clone() ?? ""
+        let config = blood_mqtt.transport.TlsConfig.server(cert, key)
+        config.ca_file = asked.ca.clone()
+        config.verify_peer = asked.ca.is_some()
+        Vec.push_linear(mut contexts, blood_mqtt.transport.TlsContext.new(config)?)
+    }
+    contexts
+}
+
+fn free_contexts(move contexts: Vec<blood_mqtt.transport.TlsContext>) needs { blood_mqtt.transport.OpenSsl } {
+    Vec.drain_with(move contexts) { move context => blood_mqtt.transport.TlsContext.free(move context) }
+}
+
+/// A list holding a listener on 127.0.0.1:`port`, or nothing without a port.
+fn optional_listener(port: Option<u16>) -> Vec<std.os.Fd> needs { std.sys.Net } fails { std.sys.IoError } {
+    let listeners: Vec<std.os.Fd> = Vec.new_linear()
+    errdefer blood_mqtt.broker.close_listeners(move listeners)
+    if port is .Some(number) {
+        Vec.push_linear(mut listeners, std.sys.Net.listen(std.sys.SocketAddr.localhost(number), std.sys.ListenOptions {})?)
+    }
+    listeners
+}
+
+/// Serves all that `asked` names until the process is ended.
+fn run_broker(asked: BrokerArgs)
+    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, blood_mqtt.transport.OpenSsl }
+    fails { std.sys.IoError, blood_mqtt.transport.TlsError }
+{
+    let options = blood_mqtt.broker.ServerOptions { max_connections: blood_mqtt.broker.MAX_CONNECTIONS }
+    let shard_config = blood_mqtt.broker.ShardConfig { shards: asked.shards, options }
+    let shards = blood_mqtt.broker.shard_count(shard_config)
+    let address = std.sys.SocketAddr.localhost(asked.port)
+    let tls_port = asked.tls_port ?? DEFAULT_TLS_PORT
+
+    // Everything that can fail is opened before anything is served.
+    let contexts = tls_contexts(asked)?
+    defer free_contexts(move contexts)
+    let listeners: Vec<std.os.Fd> = if shards == 1u64 {
+        optional_listener(.Some(asked.port))?
+    } else {
+        blood_mqtt.broker.listen_shards(address, shards)?
+    }
+    defer blood_mqtt.broker.close_listeners(move listeners)
+    let scraped = optional_listener(asked.metrics_port)?
+    defer blood_mqtt.broker.close_listeners(move scraped)
+    let websocket = optional_listener(asked.ws_port)?
+    defer blood_mqtt.broker.close_listeners(move websocket)
+    let secured = optional_listener(if asked.cert.is_some() { .Some(tls_port) } else { .None })?
+    defer blood_mqtt.broker.close_listeners(move secured)
+
+    let broker = std.sync.Mutex.new(blood_mqtt.broker.Broker.new(blood_mqtt.broker.Config {
+        max_sessions: blood_mqtt.broker.MAX_CONNECTIONS,
+    }))
+    let metrics = broker.with { b => b.metrics() }
+    say("broker on 127.0.0.1:${asked.port} (MQTT 3.1.1 and 5.0), $shards event loop(s), Ctrl+C to stop")
+    if asked.metrics_port is .Some(port) { say("metrics on http://127.0.0.1:$port/metrics") }
+    if asked.ws_port is .Some(port) { say("WebSocket on ws://127.0.0.1:$port") }
+    if asked.cert.is_some() {
+        let clients: str = if asked.ca.is_some() { ", client certificates required" } else { "" }
+        say("TLS on 127.0.0.1:$tls_port$clients")
+    }
+
+    // Never cancelled while serving: Ctrl-C ends the process.
+    let stop = std.tasks.CancelSource.new()
+    let none: Vec<blood_mqtt.transport.TlsContext> = Vec.new_linear()
+    scope {
+        let beside: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        if Vec.len_linear(scraped) > 0u64 {
+            Vec.push_linear(mut beside, fork {
+                blood_mqtt.broker.serve_metrics(Vec.view_linear(scraped)[0u64], metrics, stop)
+            })
+        }
+        if Vec.len_linear(websocket) > 0u64 {
+            Vec.push_linear(mut beside, fork {
+                blood_mqtt.broker.serve_front(
+                    Vec.view_linear(websocket)[0u64], address, Vec.view_linear(none),
+                    blood_mqtt.broker.MAX_CONNECTIONS, stop,
+                )
+            })
+        }
+        if Vec.len_linear(secured) > 0u64 {
+            Vec.push_linear(mut beside, fork {
+                blood_mqtt.broker.serve_front(
+                    Vec.view_linear(secured)[0u64], address, Vec.view_linear(contexts),
+                    blood_mqtt.broker.MAX_CONNECTIONS, stop,
+                )
+            })
+        }
+        if shards == 1u64 {
+            blood_mqtt.broker.serve(Vec.view_linear(listeners)[0u64], broker, options, stop)
+        } else {
+            blood_mqtt.broker.serve_sharded(Vec.view_linear(listeners), broker, shard_config, stop)
+        }
+        std.tasks.CancelSource.cancel(stop)
+        Vec.drain_with(move beside) { move task => std.tasks.Task.join_ok(move task) }
+    }
+    free_contexts(move none)
+    std.tasks.CancelSource.close(move stop)
+    std.sync.Shared.release(move metrics)
+    std.sync.Mutex.into_inner(move broker).close()
+}
+
+fn run_command(args: [str])
+    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, blood_mqtt.transport.OpenSsl }
+    fails { std.sys.IoError, std.Malformed, blood_mqtt.transport.TlsError }
+{
+    // Flags alone ask for a broker.
+    let bare = args.is_empty() || (args[0].starts_with("--") && args[0] != "--help")
+    let command: str = if bare { "broker" } else { args[0].clone() }
     if command == "demo" {
         demo()?
     } else if command == "broker" {
-        let port = port_at(args, 1u64)?
-        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
-        defer std.sys.Net.close_quiet(move listener)
-        say("broker on 127.0.0.1:$port (MQTT 3.1.1 and 5.0), Ctrl+C to stop")
-        // Never cancelled: Ctrl-C ends the process.
-        let stop = std.tasks.CancelSource.new()
-        serve(listener, stop)
-        std.tasks.CancelSource.close(move stop)
+        run_broker(broker_args(args, if bare { 0u64 } else { 1u64 })?)?
     } else if command == "sub" && args.len() >= 2u64 {
         subscribe(port_at(args, 2u64)?, args[1], 0u64)
     } else if command == "pub" && args.len() >= 3u64 {
         let ok = publish_once(port_at(args, 3u64)?, args[1], args[2])
         say(if ok { "published" } else { "publish failed" })
     } else {
-        say("usage: [broker [port]] | demo | sub <filter> [port] | pub <topic> <text> [port]")
+        say(USAGE)
     }
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     let args = std.os.args()
-    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, blood_mqtt.transport.OpenSsl } {
         try {
             run_command(args)?
             0u8
@@ -71,7 +278,30 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
                 1u8
             }
             std.Malformed { at } => {
-                std.sys.Stdio.eprintln("bad port number")
+                if at < args.len() {
+                    let bad = args[at].clone()
+                    std.sys.Stdio.eprintln("bad argument: $bad")
+                } else {
+                    std.sys.Stdio.eprintln("a flag is missing: check the values and the --tls-* flags")
+                }
+                std.sys.Stdio.eprintln(USAGE)
+                1u8
+            }
+            blood_mqtt.transport.TlsError.Load { file, .. } => {
+                let which: str = match file {
+                    blood_mqtt.transport.TlsFile.Ca => "--tls-ca",
+                    blood_mqtt.transport.TlsFile.Certificate => "--tls-cert",
+                    blood_mqtt.transport.TlsFile.Key => "--tls-key",
+                }
+                std.sys.Stdio.eprintln("TLS: cannot load the file of $which (missing, not PEM, or the key does not match)")
+                1u8
+            }
+            blood_mqtt.transport.TlsError.Config { .. }
+            | blood_mqtt.transport.TlsError.CertificateRejected { .. }
+            | blood_mqtt.transport.TlsError.Protocol { .. }
+            | blood_mqtt.transport.TlsError.Socket { .. }
+            | blood_mqtt.transport.TlsError.OutOfMemory => {
+                std.sys.Stdio.eprintln("TLS setup failed")
                 1u8
             }
         }

@@ -53,9 +53,9 @@ fn serve(script: Script, stop: std.tasks.CancelSource) -> bool needs { blood_mqt
     if !reply(blood_mqtt.codec.Packet.Connack { session_present: false, return_code: 0u8 }) { return false }
     match script {
         Script.HangUp => true,
-        // PUBREC (QoS 2) is not supported by the codec. No DISCONNECT follows
-        // an error: the connection just drops.
-        Script.SendGarbage => send_wire([0x50u8, 0x02u8, 0x00u8, 0x01u8]).is_none() && next(mut received).is_none(),
+        // Packet type 15 does not exist in 3.1.1. No DISCONNECT follows an
+        // error: the connection just drops.
+        Script.SendGarbage => send_wire([0xF0u8, 0x00u8]).is_none() && next(mut received).is_none(),
         Script.Exchange => {
             // The client's QoS 1 publish, which we acknowledge.
             let got = next(mut received)

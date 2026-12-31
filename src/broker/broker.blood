@@ -19,12 +19,16 @@
 // `std.sync.Mutex`: the server takes it once per batch of packets.
 //
 // Each connection speaks the version of its CONNECT, and messages cross between
-// 3.1.1 and 5.0 clients (properties reach 5.0 subscribers only). QoS 2, topic
+// 3.1.1 and 5.0 clients (properties reach 5.0 subscribers only). Topic
 // aliases, subscription identifiers, shared subscriptions and enhanced
 // authentication are not offered.
 //
 // Sessions and retained messages live in memory: a restart forgets them.
 namespace blood_mqtt.broker
+
+/// 5.0 reason codes the codec does not name.
+const REASON_PACKET_ID_NOT_FOUND: u8 = 0x92u8
+const REASON_MESSAGE_RATE_TOO_HIGH: u8 = 0x96u8
 
 /// A session expiry interval that never ends.
 const FOREVER: u32 = 4_294_967_295u32
@@ -36,10 +40,11 @@ struct Kept {
     expires_ns: u64,
 }
 
-/// A QoS 1 message in the client's window, until its PUBACK.
+/// A QoS 1 or 2 message in the client's window, until its PUBACK or PUBCOMP.
 struct Inflight {
     packet_id: u16,
     /// The PUBLISH, kept as a packet so that encoding it copies nothing first.
+    /// A PUBREL once a QoS 2 message has had its PUBREC.
     packet: blood_mqtt.codec.Packet,
     expires_ns: u64,
     sent_at_ns: u64,
@@ -75,6 +80,10 @@ struct Session {
     queued: std.VecDeque<Kept>,
     /// Weight of everything in `inflight` and `queued`.
     bytes: u64,
+    /// Ids of the QoS 2 publishes routed and waiting for PUBREL.
+    awaiting_rel: std.Set<u16>,
+    /// What this connection may still publish, under `publish_rate`.
+    bucket: TokenBucket,
 }
 
 /// What one event loop has to write. A broker that is not sharded has one.
@@ -134,6 +143,13 @@ pub linear struct Broker {
     priv joining: u64,
     /// While `watched`, the bytes waiting for each connection's writer.
     priv held: std.Map<u64, u64>,
+    /// Connections refused for connecting too often.
+    priv flaps: FlapGuard,
+    /// Counted here under the lock, and moved to `metrics` by `publish_metrics`.
+    priv tally: Tally,
+    /// Bytes waiting for all writers together.
+    priv held_total: u64,
+    priv metrics: std.sync.Shared<BrokerMetrics>,
     /// The size of the last batched chunk, to size the next one.
     priv chunk_hint: u64,
 }
@@ -156,7 +172,47 @@ pub enum Next {
     Violation,
 }
 
+/// What has happened since the metrics were last brought up to date.
+@derive(Copy)
+struct Tally {
+    opened: u64,
+    closed: u64,
+    messages_in: u64,
+    messages_out: u64,
+    dropped_qos0: u64,
+    /// `held_total` as the metrics last had it.
+    held_reported: u64,
+}
+
+fn Tally.new() -> Tally {
+    Tally { opened: 0u64, closed: 0u64, messages_in: 0u64, messages_out: 0u64, dropped_qos0: 0u64, held_reported: 0u64 }
+}
+
+/// A share of the broker's metrics, readable without its lock. The caller
+/// releases it (`std.sync.Shared.release`).
+pub fn Broker.metrics(b: Broker) -> std.sync.Shared<BrokerMetrics> {
+    std.sync.Shared.share(b.metrics)
+}
+
+/// Brings the metrics up to date. A server calls it once a turn of its loop.
+pub fn Broker.publish_metrics(mut b: Broker) {
+    let tally = b.tally
+    let held = b.held_total
+    b.tally = Tally.new()
+    b.tally.held_reported = held
+    std.sync.Shared.with(b.metrics, { m =>
+        for _ in 0u64..tally.opened { m.connection_opened() }
+        for _ in 0u64..tally.closed { m.connection_closed() }
+        if tally.messages_in != 0u64 { m.add_messages_in(tally.messages_in) }
+        if tally.messages_out != 0u64 { m.add_messages_out(tally.messages_out) }
+        if tally.dropped_qos0 != 0u64 { m.add_dropped_qos0(tally.dropped_qos0) }
+        if held > tally.held_reported { m.add_bytes_queued(held - tally.held_reported) }
+        if held < tally.held_reported { m.sub_bytes_queued(tally.held_reported - held) }
+    })
+}
+
 pub fn Broker.new(move config: Config) -> Broker {
+    let flaps = FlapGuard.new(config.max_connects, config.connect_window_ns, config.connect_ban_ns, config.max_sessions)
     Broker {
         config,
         sessions: Vec.new(),
@@ -179,14 +235,20 @@ pub fn Broker.new(move config: Config) -> Broker {
         outbound: [Outbound.new()],
         joining: 0u64,
         held: std.Map.new(),
+        flaps,
+        tally: Tally.new(),
+        held_total: 0u64,
+        metrics: std.sync.Shared.new(BrokerMetrics.new()),
         chunk_hint: 0u64,
     }
 }
 
 /// Releases every connection's sink.
 pub fn Broker.close(move b: Broker) {
-    let Broker { config, sessions, links, link_at, session_at, key_on, name_at, router, targets, retained, retained_at, retained_bytes, qos1_bytes, last_number, batching, pending, pending_index, watched, outbound, joining, held, chunk_hint } = move b
+    b.publish_metrics()
+    let Broker { config, sessions, links, link_at, session_at, key_on, name_at, router, targets, retained, retained_at, retained_bytes, qos1_bytes, last_number, batching, pending, pending_index, watched, outbound, joining, held, flaps, tally, held_total, metrics, chunk_hint } = move b
     Vec.drain_with(move links) { move link => release_link(move link) }
+    std.sync.Shared.release(move metrics)
 }
 
 fn release_link(move link: Link) {
@@ -231,7 +293,9 @@ fn link_of(b: Broker, conn: u64) -> Option<u64> {
 /// Releases the connection's sink, if it still has one.
 fn drop_link(mut b: Broker, conn: u64) {
     let .Some(i) = b.link_at.remove(conn) else { return }
-    let _held = b.held.remove(conn)
+    let held = b.held.remove(conn) ?? 0u64
+    b.held_total = b.held_total - held
+    b.tally.closed = b.tally.closed + 1u64
     try { release_link(Vec.swap_remove(mut b.links, i)?) } catch {
         // `link_at` names a place in `links`.
         std.NotFound => assert false,

@@ -329,6 +329,7 @@ fn deliver_ready(mut l: Loop, broker: std.sync.Mutex<Broker>) needs { std.sys.Ne
         report_drained(mut b, l.drained.view_of())
         take_ready_of(mut b, shard, mut l.ready)
         take_wakes(mut b, shard, mut l.wake)
+        b.publish_metrics()
     }
     l.drained.clear()
     l.more = false
@@ -342,6 +343,7 @@ fn deliver_ready(mut l: Loop, broker: std.sync.Mutex<Broker>) needs { std.sys.Ne
     l.more = broker.with { mut b =>
         report_drained(mut b, l.drained.view_of())
         take_wakes(mut b, shard, mut l.wake)
+        b.publish_metrics()
         has_ready(b, shard)
     }
     l.drained.clear()

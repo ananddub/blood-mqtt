@@ -13,9 +13,8 @@ test "mqtt 3.1.1: broker fan-out: every matching client gets one copy" {
 
     let _one = broker.subscribe(a, 1u16, wanting("home/+/temp", 1u8))
     let _two = broker.subscribe(a, 2u16, wanting("home/#", 0u8))
-    // QoS 2 is granted as 1.
     let granted = broker.subscribe(b, 3u16, wanting("#", 2u8)) ?? Vec.new()
-    assert granted.len() == 1u64 && granted[0u64] == 1u8
+    assert granted.len() == 1u64 && granted[0u64] == 2u8
     let _three = broker.subscribe(c, 4u16, wanting("office/#", 1u8))
     skip(first)
     skip(first)
@@ -170,7 +169,7 @@ test "mqtt 3.1.1: broker will: published when the connection drops, not on DISCO
     taker.release()
 }
 
-test "mqtt 3.1.1: broker: publish rejects a bad topic and QoS 2" {
+test "mqtt 3.1.1: broker: publish rejects a bad topic and QoS 3" {
     let broker = Broker.new(Config {})
     let wildcard = try {
         let _sent = broker.publish(publication("a/#", [1u8], 0u8, false))?
@@ -178,12 +177,12 @@ test "mqtt 3.1.1: broker: publish rejects a bad topic and QoS 2" {
     } catch {
         blood_mqtt.codec.CodecError { fault } => true,
     }
-    let qos2 = try {
-        let _sent = broker.publish(publication("a", [1u8], 2u8, false))?
+    let qos3 = try {
+        let _sent = broker.publish(publication("a", [1u8], 3u8, false))?
         false
     } catch {
         blood_mqtt.codec.CodecError { fault } => true,
     }
-    assert wildcard && qos2
+    assert wildcard && qos3
     broker.close()
 }

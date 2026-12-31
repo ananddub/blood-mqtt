@@ -1,0 +1,379 @@
+// The QoS 2 handshakes, both ways, for MQTT 3.1.1 and 5.0: over the mock
+// transport, then over loopback TCP. Uses the helpers of the other client tests.
+namespace blood_mqtt.client
+
+const ACCEPTED: blood_mqtt.codec.Packet = blood_mqtt.codec.Packet.Connack { session_present: false, return_code: 0u8 }
+
+fn incoming(id: u16, dup: bool) -> blood_mqtt.codec.Packet {
+    blood_mqtt.codec.Packet.Publish {
+        publish: blood_mqtt.codec.Publish { topic: "in", payload: [5u8], qos: 2u8, retain: false, dup, packet_id: id },
+    }
+}
+
+fn is_qos2(packet: blood_mqtt.codec.Packet, id: u16, dup: bool) -> bool {
+    match packet {
+        blood_mqtt.codec.Packet.Publish { publish } => publish.qos == 2u8 && publish.packet_id == id && publish.dup == dup,
+        _ => false,
+    }
+}
+
+fn is_pubrec(packet: blood_mqtt.codec.Packet, id: u16) -> bool {
+    match packet {
+        blood_mqtt.codec.Packet.Pubrec { packet_id } => packet_id == id,
+        _ => false,
+    }
+}
+
+fn is_pubrel(packet: blood_mqtt.codec.Packet, id: u16) -> bool {
+    match packet {
+        blood_mqtt.codec.Packet.Pubrel { packet_id } => packet_id == id,
+        _ => false,
+    }
+}
+
+fn is_pubcomp(packet: blood_mqtt.codec.Packet, id: u16) -> bool {
+    match packet {
+        blood_mqtt.codec.Packet.Pubcomp { packet_id } => packet_id == id,
+        _ => false,
+    }
+}
+
+fn qos2(topic: str) -> Command {
+    Command.Publish { topic: topic.clone(), payload: [7u8], qos: 2u8, retain: false }
+}
+
+/// How many messages, PUBACKs and PUBCOMPs `inbox` still holds, by kind.
+fn delivered(inbox: std.sync.Channel<blood_mqtt.codec.Packet>) -> (u64, u64) {
+    let messages = 0u64
+    let completions = 0u64
+    while inbox.try_recv() is .Ok(packet) {
+        match packet {
+            blood_mqtt.codec.Packet.Publish { publish } => { messages = messages + 1u64 }
+            blood_mqtt.codec.Packet.Pubcomp { packet_id } => { completions = completions + 1u64 }
+            _ => {}
+        }
+    }
+    (messages, completions)
+}
+
+/// Ignores the first PUBLISH and the first PUBREL, so both are sent again.
+fn slow_receiver(stop: std.tasks.CancelSource) -> bool needs { blood_mqtt.transport.MockControl, std.tasks.Tasks } {
+    if !mock_await(1u64) { return false }
+    mock_reply(ACCEPTED)
+    if !mock_await(3u64) { return false }
+    mock_reply(blood_mqtt.codec.Packet.Pubrec { packet_id: 1u16 })
+    if !mock_await(5u64) { return false }
+    let sent = mock_sent()
+    let ok = is_qos2(sent[1u64], 1u16, false) && is_qos2(sent[2u64], 1u16, true)
+        && is_pubrel(sent[3u64], 1u16) && is_pubrel(sent[4u64], 1u16)
+    mock_reply(blood_mqtt.codec.Packet.Pubcomp { packet_id: 1u16 })
+    std.tasks.CancelSource.cancel(stop)
+    ok
+}
+
+test "mqtt 3.1.1: client qos2: an unanswered PUBLISH and PUBREL are sent again" {
+    provide { blood_mqtt.transport.MockTransport, std.tasks.PoolTasks, Patient } {
+        let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+        let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+        let _queued = outbox.send(qos2("t"))
+        let stop = std.tasks.CancelSource.new()
+
+        let report = scope {
+            let served = fork { slow_receiver(stop) }
+            let report = run(options(0u16, 150u64, 5_000u64), outbox, inbox, stop)
+            assert std.tasks.Task.join_ok(move served)
+            report
+        }
+        assert report.end is .Stopped
+        assert report.unacked.is_empty()
+        let (messages, completions) = delivered(inbox)
+        assert messages == 0u64 && completions == 1u64
+
+        std.tasks.CancelSource.close(move stop)
+        std.sync.Channel.release(move outbox)
+        std.sync.Channel.release(move inbox)
+    }
+}
+
+/// Sends one message twice before releasing it, then reuses its id.
+fn repeating_sender(stop: std.tasks.CancelSource) -> bool needs { blood_mqtt.transport.MockControl, std.tasks.Tasks } {
+    if !mock_await(1u64) { return false }
+    mock_reply(ACCEPTED)
+    mock_reply(incoming(9u16, false))
+    if !mock_await(2u64) { return false }
+    mock_reply(incoming(9u16, true))
+    if !mock_await(3u64) { return false }
+    mock_reply(blood_mqtt.codec.Packet.Pubrel { packet_id: 9u16 })
+    if !mock_await(4u64) { return false }
+    // A PUBREL sent again is answered again.
+    mock_reply(blood_mqtt.codec.Packet.Pubrel { packet_id: 9u16 })
+    if !mock_await(5u64) { return false }
+    mock_reply(incoming(9u16, false))
+    if !mock_await(6u64) { return false }
+    let sent = mock_sent()
+    let ok = is_pubrec(sent[1u64], 9u16) && is_pubrec(sent[2u64], 9u16) && is_pubcomp(sent[3u64], 9u16)
+        && is_pubcomp(sent[4u64], 9u16) && is_pubrec(sent[5u64], 9u16)
+    std.tasks.CancelSource.cancel(stop)
+    ok
+}
+
+test "mqtt 3.1.1: client qos2: a repeated inbound PUBLISH is delivered once" {
+    provide { blood_mqtt.transport.MockTransport, std.tasks.PoolTasks, Patient } {
+        let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+        let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+        let stop = std.tasks.CancelSource.new()
+
+        let report = scope {
+            let served = fork { repeating_sender(stop) }
+            let report = run(options(0u16, 5_000u64, 5_000u64), outbox, inbox, stop)
+            assert std.tasks.Task.join_ok(move served)
+            report
+        }
+        assert report.end is .Stopped
+        // Before and after its id was released.
+        let (messages, completions) = delivered(inbox)
+        assert messages == 2u64 && completions == 0u64
+
+        std.tasks.CancelSource.close(move stop)
+        std.sync.Channel.release(move outbox)
+        std.sync.Channel.release(move inbox)
+    }
+}
+
+/// Answers the PUBLISH only if `record`, and never completes.
+fn silent_receiver(record: bool) -> bool needs { blood_mqtt.transport.MockControl, std.tasks.Tasks } {
+    if !mock_await(1u64) { return false }
+    mock_reply(ACCEPTED)
+    if !mock_await(2u64) { return false }
+    if record { mock_reply(blood_mqtt.codec.Packet.Pubrec { packet_id: 1u16 }) }
+    true
+}
+
+/// How many publishes a session that gives up hands back.
+fn gives_up(record: bool) -> u64 needs { blood_mqtt.transport.Transport, blood_mqtt.transport.MockControl, std.tasks.Tasks } {
+    let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+    let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+    let _queued = outbox.send(qos2("t"))
+    let stop = std.tasks.CancelSource.new()
+
+    let report = scope {
+        let served = fork { silent_receiver(record) }
+        let report = run(options(0u16, 20u64, 1_000u64), outbox, inbox, stop)
+        assert std.tasks.Task.join_ok(move served)
+        report
+    }
+    assert report.end is .Undelivered
+
+    std.tasks.CancelSource.close(move stop)
+    std.sync.Channel.release(move outbox)
+    std.sync.Channel.release(move inbox)
+    report.unacked.len()
+}
+
+test "mqtt 3.1.1: client qos2: a publish comes back only if it had no PUBREC" {
+    provide { blood_mqtt.transport.MockTransport, std.tasks.PoolTasks, Patient } {
+        assert gives_up(false) == 1u64
+    }
+    provide { blood_mqtt.transport.MockTransport, std.tasks.PoolTasks, Patient } {
+        assert gives_up(true) == 0u64
+    }
+}
+
+fn mock5_reply(packet: blood_mqtt.codec.Packet, reason_code: u8) needs { blood_mqtt.transport.MockControl } {
+    let extras = blood_mqtt.codec.Extras {}
+    extras.reason_code = reason_code
+    try {
+        blood_mqtt.transport.MockControl.feed(
+            blood_mqtt.codec.encode_as(packet, blood_mqtt.codec.Version.V5, extras)?.view_of(),
+        )
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => { assert false }
+    }
+}
+
+/// The 5.0 packets the client has sent, with their reason codes.
+fn mock5_sent() -> (Vec<blood_mqtt.codec.Packet>, Vec<u8>) needs { blood_mqtt.transport.MockControl } {
+    let pending = std.bytes.Bytes.new()
+    pending.push_bytes(blood_mqtt.transport.MockControl.sent().view_of())
+    let packets: Vec<blood_mqtt.codec.Packet> = Vec.new()
+    let reasons: Vec<u8> = Vec.new()
+    let at = 0u64
+    loop {
+        let found = try {
+            match blood_mqtt.codec.decode_as(pending.view_of()[at..pending.len()], 65536u64, blood_mqtt.codec.Version.V5)? {
+                blood_mqtt.codec.Framed.NeedMore => false,
+                blood_mqtt.codec.Framed.Complete { packet, extras, version, used } => {
+                    reasons.push(extras.reason_code)
+                    packets.push(move packet)
+                    at = at + used
+                    true
+                }
+            }
+        } catch {
+            blood_mqtt.codec.CodecError { fault } => false,
+        }
+        if !found { break }
+    }
+    (packets, reasons)
+}
+
+fn mock5_await(count: u64) -> bool needs { blood_mqtt.transport.MockControl, std.tasks.Tasks } {
+    for i in 0u64..5_000u64 {
+        let (packets, reasons) = mock5_sent()
+        if packets.len() >= count { return true }
+        try { std.tasks.sleep(std.time.millis(1i64))? } catch {
+            std.tasks.Cancelled {} => return false,
+        }
+    }
+    false
+}
+
+/// Refuses the first publish, takes the second, publishes one of its own, and
+/// sends a PUBREC for an id nobody uses.
+fn broker5(stop: std.tasks.CancelSource) -> bool needs { blood_mqtt.transport.MockControl, std.tasks.Tasks } {
+    if !mock5_await(1u64) { return false }
+    mock5_reply(ACCEPTED, 0u8)
+    if !mock5_await(3u64) { return false }
+    mock5_reply(blood_mqtt.codec.Packet.Pubrec { packet_id: 1u16 }, blood_mqtt.codec.REASON_NOT_AUTHORIZED)
+    mock5_reply(blood_mqtt.codec.Packet.Pubrec { packet_id: 2u16 }, 0u8)
+    if !mock5_await(4u64) { return false }
+    mock5_reply(blood_mqtt.codec.Packet.Pubcomp { packet_id: 2u16 }, 0u8)
+    mock5_reply(incoming(3u16, false), 0u8)
+    if !mock5_await(5u64) { return false }
+    mock5_reply(blood_mqtt.codec.Packet.Pubrel { packet_id: 3u16 }, 0u8)
+    if !mock5_await(6u64) { return false }
+    mock5_reply(blood_mqtt.codec.Packet.Pubrec { packet_id: 77u16 }, 0u8)
+    if !mock5_await(7u64) { return false }
+    let (sent, reasons) = mock5_sent()
+    let ok = is_qos2(sent[1u64], 1u16, false) && is_qos2(sent[2u64], 2u16, false)
+        && is_pubrel(sent[3u64], 2u16) && reasons[3u64] == 0u8
+        && is_pubrec(sent[4u64], 3u16) && is_pubcomp(sent[5u64], 3u16) && reasons[5u64] == 0u8
+        // Packet Identifier not found.
+        && is_pubrel(sent[6u64], 77u16) && reasons[6u64] == 0x92u8
+    std.tasks.CancelSource.cancel(stop)
+    ok
+}
+
+test "mqtt 5.0: client qos2: both handshakes, a refused PUBREC and a stray one" {
+    provide { blood_mqtt.transport.MockTransport, std.tasks.PoolTasks, Patient } {
+        let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+        let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+        let notices: std.sync.Channel<Notice> = std.sync.Channel.unbounded()
+        let _refused = outbox.send(qos2("no"))
+        let _taken = outbox.send(qos2("yes"))
+        let stop = std.tasks.CancelSource.new()
+        let settings = options(0u16, 5_000u64, 5_000u64)
+        settings.version = blood_mqtt.codec.Version.V5
+
+        let report = scope {
+            let served = fork { broker5(stop) }
+            let report = run_with_notices(settings, outbox, inbox, notices, stop)
+            assert std.tasks.Task.join_ok(move served)
+            report
+        }
+        assert report.end is .Stopped
+        // The refused one is settled, not handed back.
+        assert report.unacked.is_empty()
+        let (messages, completions) = delivered(inbox)
+        assert messages == 1u64 && completions == 1u64
+        let refusals = 0u64
+        while notices.try_recv() is .Ok(notice) {
+            if notice.packet is .Pubrec(_) && notice.extras.reason_code == blood_mqtt.codec.REASON_NOT_AUTHORIZED {
+                refusals = refusals + 1u64
+            }
+        }
+        assert refusals == 1u64
+
+        std.tasks.CancelSource.close(move stop)
+        std.sync.Channel.release(move outbox)
+        std.sync.Channel.release(move inbox)
+        std.sync.Channel.release(move notices)
+    }
+}
+
+/// Accepts one client, completes its QoS 2 publish, sends it one of our own,
+/// then asks it to stop and reads its DISCONNECT.
+fn tcp_qos2_broker(listener: std.os.Fd, version: blood_mqtt.codec.Version, stop: std.tasks.CancelSource) -> bool
+    needs { std.sys.Net }
+{
+    let ok = false
+    try {
+        let conn: std.os.Fd = std.sys.Net.accept(listener)?
+        provide { blood_mqtt.transport.TcpTransport(move conn) } {
+            let received = blood_mqtt.transport.Inbox.new()
+            let extras = blood_mqtt.codec.Extras {}
+            let _connect = blood_mqtt.transport.recv_as(mut received, 65536u64, version)?
+            blood_mqtt.transport.send_as(ACCEPTED, version, extras)?
+
+            let publish = blood_mqtt.transport.recv_as(mut received, 65536u64, version)?
+            let recorded = is_qos2(publish.packet, 1u16, false)
+            blood_mqtt.transport.send_as(blood_mqtt.codec.Packet.Pubrec { packet_id: 1u16 }, version, extras)?
+            let release = blood_mqtt.transport.recv_as(mut received, 65536u64, version)?
+            let released = is_pubrel(release.packet, 1u16)
+            blood_mqtt.transport.send_as(blood_mqtt.codec.Packet.Pubcomp { packet_id: 1u16 }, version, extras)?
+
+            blood_mqtt.transport.send_as(incoming(4u16, false), version, extras)?
+            let pubrec = blood_mqtt.transport.recv_as(mut received, 65536u64, version)?
+            let got = is_pubrec(pubrec.packet, 4u16)
+            blood_mqtt.transport.send_as(blood_mqtt.codec.Packet.Pubrel { packet_id: 4u16 }, version, extras)?
+            let pubcomp = blood_mqtt.transport.recv_as(mut received, 65536u64, version)?
+            let completed = is_pubcomp(pubcomp.packet, 4u16)
+
+            std.tasks.CancelSource.cancel(stop)
+            let bye = blood_mqtt.transport.recv_as(mut received, 65536u64, version)?
+            ok = recorded && released && got && completed && bye.packet is .Disconnect
+        }
+    } catch {
+        std.sys.IoError { path, kind } => { ok = false }
+        blood_mqtt.transport.TransportError.Closed
+        | blood_mqtt.transport.TransportError.Truncated
+        | blood_mqtt.transport.TransportError.TimedOut
+        | blood_mqtt.transport.TransportError.Failed { .. } => { ok = false }
+        blood_mqtt.codec.CodecError { fault } => { ok = false }
+    }
+    ok
+}
+
+fn tcp_qos2(version: blood_mqtt.codec.Version) -> bool
+    needs { std.sys.Net, std.tasks.Tasks }
+    fails { std.sys.IoError, blood_mqtt.transport.TransportError }
+{
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let fd = blood_mqtt.transport.dial(std.sys.SocketAddr.localhost(port), .None)?
+
+    let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+    let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+    let _queued = outbox.send(qos2("out"))
+    let stop = std.tasks.CancelSource.new()
+    let settings = options(0u16, 5_000u64, 5_000u64)
+    settings.version = version
+
+    let ok = scope {
+        let served = fork { tcp_qos2_broker(listener, version, stop) }
+        let report = provide { blood_mqtt.transport.TcpTransport(move fd) } { run(settings, outbox, inbox, stop) }
+        let broker_ok = std.tasks.Task.join_ok(move served)
+        let (messages, completions) = delivered(inbox)
+        broker_ok && report.end is .Stopped && report.unacked.is_empty() && messages == 1u64 && completions == 1u64
+    }
+
+    std.tasks.CancelSource.close(move stop)
+    std.sync.Channel.release(move outbox)
+    std.sync.Channel.release(move inbox)
+    ok
+}
+
+@timeout(ms: 30000)
+test "mqtt 3.1.1: client qos2: tcp, both handshakes" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        assert tcp_qos2(blood_mqtt.codec.Version.V311)?
+    }
+}
+
+@timeout(ms: 30000)
+test "mqtt 5.0: client qos2: tcp, both handshakes" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        assert tcp_qos2(blood_mqtt.codec.Version.V5)?
+    }
+}

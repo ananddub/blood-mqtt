@@ -6,9 +6,9 @@
 //     }
 //
 // Four tasks run in one scope:
-//   reader     Transport -> `inbox`; CONNACK, PUBACK and PINGRESP handling
+//   reader     Transport -> `inbox`; CONNACK, the QoS 1 and 2 handshakes, PINGRESP
 //   writer     `outbox` -> Transport; the only task that sends, and the owner of
-//              the `MqttSession` and its unacknowledged QoS 1 publishes
+//              the `MqttSession` with its unfinished QoS 1 and 2 exchanges
 //   feeder     while the writer is idle, takes its next command from `outbox`
 //   keep-alive asks the writer for a PINGREQ, see keepalive.blood
 //
@@ -17,8 +17,13 @@
 // the same connection, and reports reason codes and properties on
 // the channel given to
 // `run_with_notices`. It does not use topic aliases (do not set Topic Alias
-// Maximum), QoS 2, enhanced authentication, or check the broker's Maximum
+// Maximum), enhanced authentication, or check the broker's Maximum
 // Packet Size.
+//
+// QoS 2 takes four packets each way: PUBLISH, PUBREC, PUBREL, PUBCOMP. An
+// inbound message reaches `inbox` once, before its PUBREC is sent. Both halves
+// last as long as the session: a later connection does not know what an earlier
+// one received, and a publish that had no PUBREC may then arrive twice.
 //
 // Cancelling `stop` (or closing `outbox`) ends the session cleanly: queued commands are sent, PUBACKs
 // are awaited, then DISCONNECT. A task that hits an error records why and cancels
@@ -27,7 +32,7 @@
 //   client.blood      the public types, `run` and one session's tasks
 //   reader.blood      packets coming in
 //   writer.blood      commands going out, and the end of a session
-//   flights.blood     QoS 1 publishes awaiting PUBACK
+//   flights.blood     QoS 1 and 2 publishes on their way out
 //   batch.blood       packets gathered into one send
 //   feeder.blood      wakes an idle writer when `outbox` gets a command
 //   keepalive.blood, reconnect.blood
@@ -44,7 +49,7 @@ pub struct Options {
     max_packet: u64 = 1_048_576u64,
     /// Time allowed for CONNECT and CONNACK.
     connect_timeout_ms: u64 = 10_000u64,
-    /// How long a QoS 1 publish waits for PUBACK before it is sent again. After
+    /// How long a QoS 1 or 2 publish waits for an answer before it is sent again. After
     /// `blood_mqtt.session.MAX_RETRIES` resends the session ends.
     retry_ms: u64 = 5_000u64,
     /// Time a clean stop waits for queued commands and PUBACKs.
@@ -54,7 +59,8 @@ pub struct Options {
     version: blood_mqtt.codec.Version = blood_mqtt.codec.Version.V311,
 }
 
-/// A CONNACK, PUBACK, SUBACK, UNSUBACK or DISCONNECT from a 5.0 broker.
+/// A CONNACK, PUBACK, PUBREC, PUBREL, PUBCOMP, SUBACK, UNSUBACK or DISCONNECT
+/// from a 5.0 broker.
 pub struct Notice {
     packet: blood_mqtt.codec.Packet,
     extras: blood_mqtt.codec.Extras,
@@ -62,7 +68,7 @@ pub struct Notice {
 
 /// What goes on `outbox`.
 pub enum Command {
-    /// The session picks the packet id and tracks a QoS 1 publish.
+    /// The session picks the packet id and tracks a QoS 1 or 2 publish.
     Publish { topic: str, payload: Vec<u8>, qos: u8, retain: bool },
     /// Sent as it is: SUBSCRIBE, or DISCONNECT to stop. A PUBLISH here is
     /// refused, because it would not be tracked.
@@ -81,6 +87,16 @@ enum Signal {
     Received { packet_id: u16 },
     /// We owe the broker a PUBACK.
     Owed { packet_id: u16 },
+    /// PUBREC for our QoS 2 publish.
+    Recorded { packet_id: u16, reason_code: u8 },
+    /// PUBCOMP for our QoS 2 publish.
+    Completed { packet_id: u16 },
+    /// A QoS 2 PUBLISH came in: the reader waits on `verdicts`.
+    Arrived { packet_id: u16 },
+    /// That message is in `inbox`: send its PUBREC.
+    Delivered { wire: Vec<u8> },
+    /// PUBREL from the broker: we owe it a PUBCOMP.
+    Released { packet_id: u16 },
     /// The keep-alive task wants a PINGREQ.
     Ping,
     /// The feeder took the command the writer asked for.
@@ -107,16 +123,17 @@ pub enum End {
     Io,
     ConnectTimeout,
     KeepAliveExpired,
-    /// A QoS 1 publish got no PUBACK after every resend.
+    /// A QoS 1 or 2 publish went unanswered after every resend.
     Undelivered,
-    /// All 65535 packet ids are waiting for PUBACK.
+    /// All 65535 packet ids are held by unfinished publishes.
     OutOfPacketIds,
 }
 
 pub struct Report {
     end: End,
-    /// QoS 1 publishes that were sent and never acknowledged. Publish them again
-    /// on a new session. Commands never taken stay queued on `outbox`.
+    /// QoS 1 publishes never acknowledged, and QoS 2 ones that got no PUBREC.
+    /// Publish them again on a new session. A QoS 2 publish with a PUBREC is not
+    /// here: the broker has it. Commands never taken stay queued on `outbox`.
     unacked: Vec<blood_mqtt.codec.Publish>,
     /// How many times CONNACK accepted the session.
     connections: u64,
@@ -135,6 +152,9 @@ struct Link {
     /// 1 while the reader waits for room in `inbox` or `outbox`.
     delivering: std.sync.Atomic<u64>,
     signals: std.sync.Channel<Signal>,
+    /// The writer's answer to `Arrived`: the PUBREC to send once the message is
+    /// delivered, or `.None` for a repeat that must not be.
+    verdicts: std.sync.Channel<Option<Vec<u8>>>,
     /// The writer asking the feeder for one command.
     wanted: std.sync.Channel<()>,
     /// The first reason to end wins.
@@ -157,8 +177,9 @@ fn finish(why: End, link: Link, stop: std.tasks.CancelSource) {
 /// stays open until its `provide` block ends. See `run_reconnecting` to keep a
 /// session alive across connections.
 ///
-/// `inbox` receives CONNACK, then every PUBLISH, PUBACK, SUBACK and UNSUBACK. A
-/// 5.0 PUBACK may carry a failure, which only `run_with_notices` shows. Keep reading
+/// `inbox` receives CONNACK, then every PUBLISH, PUBACK, PUBCOMP, SUBACK and
+/// UNSUBACK. A 5.0 PUBACK may carry a failure, and a 5.0 PUBREC that does ends
+/// the publish without a PUBCOMP: only `run_with_notices` shows those. Keep reading
 /// it: a full `inbox` pauses the connection. `stop` is always cancelled by the
 /// time this returns.
 pub fn run(
@@ -174,8 +195,8 @@ pub fn run(
     report
 }
 
-/// `run` that also reports, for a 5.0 session, every CONNACK, PUBACK, SUBACK,
-/// UNSUBACK and DISCONNECT with its reason codes and properties. A notice that
+/// `run` that also reports, for a 5.0 session, every CONNACK, PUBACK, PUBREC,
+/// PUBREL, PUBCOMP, SUBACK, UNSUBACK and DISCONNECT with its reason codes and properties. A notice that
 /// does not fit is dropped. Closes `notices` too.
 pub fn run_with_notices(
     options: Options,
@@ -201,6 +222,7 @@ fn new_link(options: Options) -> Link {
         delivering: std.sync.Atomic.new(0u64),
         signals: std.sync.Channel.new(1024u64),
         wanted: std.sync.Channel.new(1u64),
+        verdicts: std.sync.Channel.new(1u64),
         ended: std.sync.Channel.new(1u64),
         connected: std.tasks.CancelSource.new(),
         goodbye: std.tasks.CancelSource.new(),
@@ -235,7 +257,7 @@ fn watch_session(options: Options, link: Link, stop: std.tasks.CancelSource, use
 /// Releases what the session's tasks shared and says how it ended.
 fn report_of(move link: Link, move unacked: Vec<blood_mqtt.codec.Publish>) -> Report {
     let Link {
-        version, tick, receive_max, writes, pongs, delivering, signals, wanted, ended, connected, goodbye, written,
+        version, tick, receive_max, writes, pongs, delivering, signals, verdicts, wanted, ended, connected, goodbye, written,
     } = link
     let end = match ended.try_recv() {
         .Ok(reason) => reason,
@@ -244,6 +266,7 @@ fn report_of(move link: Link, move unacked: Vec<blood_mqtt.codec.Publish>) -> Re
     let connections: u64 = if connected.is_cancelled() { 1u64 } else { 0u64 }
     std.sync.Channel.release(move signals)
     std.sync.Channel.release(move wanted)
+    std.sync.Channel.release(move verdicts)
     std.sync.Channel.release(move ended)
     std.tasks.CancelSource.close(move connected)
     std.tasks.CancelSource.close(move goodbye)
