@@ -81,13 +81,13 @@ fn dispatch(
     link.delivering.store(1u64, std.sync.Ordering.SeqCst)
     // The writer settles the publish; the application hears about it too.
     match packet {
-        blood_mqtt.codec.Packet.Puback { packet_id } => { let _queued = link.acks.send(Ack.Received { packet_id }) }
+        blood_mqtt.codec.Packet.Puback { packet_id } => { let _queued = link.signals.send(Signal.Received { packet_id }) }
         _ => {}
     }
     // A closed channel means the application or the session is finishing.
     let _delivered = inbox.send(move packet)
     // QoS 0 has no packet id and is not acknowledged.
-    if ack != 0u16 { let _queued = link.acks.send(Ack.Owed { packet_id: ack }) }
+    if ack != 0u16 { let _queued = link.signals.send(Signal.Owed { packet_id: ack }) }
     link.delivering.store(0u64, std.sync.Ordering.SeqCst)
     Option.None
 }

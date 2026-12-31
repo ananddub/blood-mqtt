@@ -136,3 +136,15 @@ test "mqtt 5.0: codec: bad properties and reason codes are refused" {
     // Reserved subscription option bits.
     assert refused5([0x82u8, 7u8, 0u8, 1u8, 0u8, 0u8, 1u8, 0x61u8, 0x40u8])
 }
+
+test "mqtt 5.0: codec: PUBLISH header bytes with a packet id and a property" {
+    let publish = Publish {
+        topic: "t", payload: [0x68u8], qos: 1u8, retain: true, dup: false, packet_id: 7u16,
+        properties: [Property.PayloadFormat { value: 1u8 }],
+    }
+    assert encodes_to(
+        Packet.Publish { publish },
+        Extras {},
+        [0x33u8, 9u8, 0u8, 1u8, 0x74u8, 0u8, 7u8, 2u8, 0x01u8, 1u8, 0x68u8],
+    )
+}

@@ -11,58 +11,6 @@ pub enum Decoded {
     Complete { packet: Packet, used: u64 },
 }
 
-/// A read position inside one packet body.
-struct Reader {
-    pos: u64,
-}
-
-fn left(r: Reader, body: [u8]) -> u64 {
-    body.len() - r.pos
-}
-
-fn read_u8(mut r: Reader, body: [u8]) -> u8 fails { CodecError } {
-    malformed_unless(left(r, body) >= 1u64)?
-    let value = body[r.pos]
-    r.pos = r.pos + 1u64
-    value
-}
-
-fn read_u16(mut r: Reader, body: [u8]) -> u16 fails { CodecError } {
-    let high = read_u8(mut r, body)?
-    let low = read_u8(mut r, body)?
-    (high.to_u64() * 256u64 + low.to_u64()).to_u16()
-}
-
-fn read_packet_id(mut r: Reader, body: [u8]) -> u16 fails { CodecError } {
-    let id = read_u16(mut r, body)?
-    malformed_unless(id != 0u16)?
-    id
-}
-
-fn read_exact(mut r: Reader, body: [u8], count: u64) -> Vec<u8> fails { CodecError } {
-    malformed_unless(left(r, body) >= count)?
-    let out: Vec<u8> = body[r.pos..r.pos + count].to_vec()
-    r.pos = r.pos + count
-    out
-}
-
-fn read_binary(mut r: Reader, body: [u8]) -> Vec<u8> fails { CodecError } {
-    let count = read_u16(mut r, body)?.to_u64()
-    read_exact(mut r, body, count)?
-}
-
-/// A length-prefixed UTF-8 string without U+0000.
-fn read_string(mut r: Reader, body: [u8]) -> str fails { CodecError } {
-    let count = read_u16(mut r, body)?.to_u64()
-    malformed_unless(left(r, body) >= count)?
-    let decoded = try { std.text.from_utf8_slice(body[r.pos..r.pos + count])? } catch {
-        std.Malformed { at } => fail CodecError { fault: Fault.Malformed },
-    }
-    r.pos = r.pos + count
-    malformed_unless(!decoded.contains("\0"))?
-    decoded
-}
-
 /// `any_level` accepts protocol level 5 as well as 4.
 fn decode_connect(mut r: Reader, body: [u8], any_level: bool) -> (Connect, Version) fails { CodecError } {
     let protocol = read_string(mut r, body)?
@@ -233,8 +181,8 @@ fn decode_body(first: u8, body: [u8], wanted_version: Version, any_level: bool) 
             let packet_id = read_packet_id(mut r, body)?
             if v5 { extras.properties = read_properties(mut r, body, IN_SUBSCRIBE)? }
             let (subscriptions, options) = decode_subscriptions(mut r, body, version)?
-            if v5 { extras.options = options.clone() }
-            Packet.Subscribe { packet_id, subscriptions: subscriptions.clone() }
+            if v5 { extras.options = move options }
+            Packet.Subscribe { packet_id, subscriptions: move subscriptions }
         }
         9u8 => {
             let packet_id = read_packet_id(mut r, body)?
@@ -297,8 +245,8 @@ pub fn decode_as(input: [u8], max_size: u64, version: Version) -> Framed fails {
 /// `max_size` limits a whole packet, so a peer cannot make the caller buffer
 /// 256 MB just by announcing it. It is checked before the body arrives.
 pub fn decode(input: [u8], max_size: u64) -> Decoded fails { CodecError } {
-    match decode_framed(input, max_size, Version.V311, false)? {
+    match move decode_framed(input, max_size, Version.V311, false)? {
         Framed.NeedMore => Decoded.NeedMore,
-        Framed.Complete { packet, extras, version, used } => Decoded.Complete { packet: packet.clone(), used },
+        Framed.Complete { packet, extras, version, used } => Decoded.Complete { packet: move packet, used },
     }
 }

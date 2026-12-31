@@ -61,7 +61,8 @@ pub fn Broker.subscribe_as(
             let message = b.retained[j].message.clone()
             let expires_ns = b.retained[j].expires_ns
             let qos: u8 = if codes[n] < message.qos { codes[n] } else { message.qos }
-            let _accepted = deliver(mut b, i, message, qos, true, expires_ns)
+            let shared = SharedQos0.new()
+            let _accepted = deliver(mut b, i, message, qos, true, expires_ns, mut shared)
         }
     }
     .Some(codes)

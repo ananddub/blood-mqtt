@@ -22,10 +22,8 @@ pub struct SessionError {
 
 pub linear struct MqttSession {
     client_id: str,
-    /// Where the search for the next free packet id starts.
-    next_id: u16,
     /// Ids of publishes that are still in flight.
-    in_use: Vec<u16>,
+    ids: PacketIds,
     /// The protocol version PUBLISH and DISCONNECT are encoded in.
     version: blood_mqtt.codec.Version,
 }
@@ -60,40 +58,7 @@ pub fn open_as(connect: blood_mqtt.codec.Connect, version: blood_mqtt.codec.Vers
     let wire = blood_mqtt.codec.encode_as(
         blood_mqtt.codec.Packet.Connect { connect: connect.clone() }, version, blood_mqtt.codec.Extras {},
     )?
-    Opened { session: MqttSession { client_id, next_id: 1u16, in_use: Vec.new(), version }, wire }
-}
-
-fn id_after(id: u16) -> u16 {
-    // Packet id 0 is not allowed on the wire.
-    if id == 65535u16 { 1u16 } else { id + 1u16 }
-}
-
-fn is_in_use(s: MqttSession, id: u16) -> bool {
-    for i in 0u64..s.in_use.len() {
-        if s.in_use[i] == id { return true }
-    }
-    false
-}
-
-fn free_id(s: MqttSession) -> u16 fails { SessionError } {
-    if s.in_use.len() >= 65535u64 { fail SessionError { fault: SessionFault.NoFreePacketId } }
-    let id = s.next_id
-    loop {
-        if !is_in_use(s, id) { break }
-        id = id_after(id)
-    }
-    id
-}
-
-fn release_id(mut s: MqttSession, id: u16) {
-    for i in 0u64..s.in_use.len() {
-        if s.in_use[i] == id {
-            // Order does not matter: move the last id into the gap.
-            s.in_use[i] = s.in_use[s.in_use.len() - 1u64]
-            s.in_use.truncate(s.in_use.len() - 1u64)
-            return
-        }
-    }
+    Opened { session: MqttSession { client_id, ids: no_ids(), version }, wire }
 }
 
 /// `publish_with` without properties.
@@ -117,7 +82,7 @@ pub fn publish_with(
     let kept: Vec<blood_mqtt.codec.Property> = Vec.new()
     for i in 0u64..properties.len() { kept.push(properties[i].clone()) }
     let packet_id = 0u16
-    if qos == 1u8 { packet_id = free_id(s)? }
+    if qos == 1u8 { packet_id = peek_id(s.ids)? }
     let message = blood_mqtt.codec.Publish {
         topic: topic.clone(),
         payload: payload.to_vec(),
@@ -127,13 +92,13 @@ pub fn publish_with(
         packet_id,
         properties: kept,
     }
-    let wire = blood_mqtt.codec.encode_as(
-        blood_mqtt.codec.Packet.Publish { publish: message.clone() }, s.version, blood_mqtt.codec.Extras {},
-    )?
+    let packet = blood_mqtt.codec.Packet.Publish { publish: message }
+    let wire = blood_mqtt.codec.encode_as(packet, s.version, blood_mqtt.codec.Extras {})?
     if qos == 0u8 { return Sent.Untracked { wire } }
 
-    s.in_use.push(packet_id)
-    s.next_id = id_after(packet_id)
+    claim_id(mut s.ids, packet_id)
+    // Take the message back out of the packet rather than encode a copy of it.
+    let blood_mqtt.codec.Packet.Publish { publish: message } = move packet else { assert false }
     let pending = InFlightPublish {
         client_id: s.client_id.clone(),
         message,
@@ -145,14 +110,14 @@ pub fn publish_with(
 
 /// Ends the session, unless publishes are still in flight.
 pub fn disconnect(move s: MqttSession) -> Disconnected fails { blood_mqtt.codec.CodecError } {
-    let count = s.in_use.len()
+    let count = s.ids.count
     if count > 0u64 { return Disconnected.Busy { session: s, in_flight: count } }
-    let MqttSession { client_id, next_id, in_use, version } = s
+    let MqttSession { client_id, ids, version } = s
     Disconnected.Closed { wire: blood_mqtt.codec.encode_as(blood_mqtt.codec.Packet.Disconnect, version, blood_mqtt.codec.Extras {})? }
 }
 
 /// Ends a session whose connection is gone, without building DISCONNECT. Settle
 /// its publishes first (`ack`, `retry` or `abandon`): none can be after this.
 pub fn discard(move s: MqttSession) {
-    let MqttSession { client_id, next_id, in_use, version } = s
+    let MqttSession { client_id, ids, version } = s
 }

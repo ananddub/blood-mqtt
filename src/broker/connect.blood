@@ -173,7 +173,7 @@ fn open_session(mut b: Broker, key: u64, move client_id: str, move owner: Option
         will: .None,
         last_packet_id: 0u16,
         inflight: Vec.new(),
-        queued: Vec.new(),
+        queued: std.VecDeque.new(),
     })
 }
 
@@ -182,13 +182,16 @@ fn resume_delivery(mut b: Broker, i: u64) {
     // What no longer fits in the client's window waits again, in order.
     while b.sessions[i].inflight.len() > window_of(b, i) {
         let .Some(last) = Vec.try_remove(mut b.sessions[i].inflight, b.sessions[i].inflight.len() - 1u64) else { break }
-        let waiting = Kept { message: last.message.clone(), expires_ns: last.expires_ns }
-        // Index 0 is always in range.
-        try { b.sessions[i].queued.insert(0u64, move waiting)? } catch { std.NotFound => { assert false } }
+        let Inflight { packet_id, packet, expires_ns, sent_at_ns, due, sent } = move last
+        match move packet {
+            blood_mqtt.codec.Packet.Publish { publish } =>
+                b.sessions[i].queued.push_front(Kept { message: move publish, expires_ns }),
+            _ => assert false,
+        }
     }
     // Unacknowledged messages go again, in order, before anything queued.
     for j in 0u64..b.sessions[i].inflight.len() {
-        resend(mut b, i, j, std.perf.now_ns())
+        b.sessions[i].inflight[j].due = true
     }
     pump(mut b, i)
 }

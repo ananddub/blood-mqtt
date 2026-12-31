@@ -1,0 +1,100 @@
+// Wire primitives: the fields packets and properties are built from, written
+// to `Bytes` and read through a `Reader` over one packet body.
+namespace blood_mqtt.codec
+
+fn malformed_unless(ok: bool) fails { CodecError } {
+    if !ok { fail CodecError { fault: Fault.Malformed } }
+}
+
+/// Binary data and strings are prefixed with a 2-byte big-endian length.
+fn push_binary(mut out: std.bytes.Bytes, data: [u8]) fails { CodecError } {
+    if data.len() > 65535u64 { fail CodecError { fault: Fault.TooLarge } }
+    out.push_u16_be(data.len().to_u16())
+    out.push_bytes(data)
+}
+
+fn check_string(text: str) fails { CodecError } {
+    // MQTT forbids U+0000 inside strings.
+    malformed_unless(!text.contains("\0"))?
+    if text.len() > 65535u64 { fail CodecError { fault: Fault.TooLarge } }
+}
+
+fn push_string(mut out: std.bytes.Bytes, text: str) fails { CodecError } {
+    check_string(text)?
+    out.push_u16_be(text.len().to_u16())
+    out.push_str(text)
+}
+
+fn push_packet_id(mut out: std.bytes.Bytes, id: u16) fails { CodecError } {
+    malformed_unless(id != 0u16)?
+    out.push_u16_be(id)
+}
+
+/// A read position inside one packet body.
+struct Reader {
+    pos: u64,
+}
+
+fn left(r: Reader, body: [u8]) -> u64 {
+    body.len() - r.pos
+}
+
+fn read_u8(mut r: Reader, body: [u8]) -> u8 fails { CodecError } {
+    malformed_unless(left(r, body) >= 1u64)?
+    let value = body[r.pos]
+    r.pos = r.pos + 1u64
+    value
+}
+
+fn read_u16(mut r: Reader, body: [u8]) -> u16 fails { CodecError } {
+    let high = read_u8(mut r, body)?
+    let low = read_u8(mut r, body)?
+    (high.to_u64() * 256u64 + low.to_u64()).to_u16()
+}
+
+fn read_packet_id(mut r: Reader, body: [u8]) -> u16 fails { CodecError } {
+    let id = read_u16(mut r, body)?
+    malformed_unless(id != 0u16)?
+    id
+}
+
+fn read_exact(mut r: Reader, body: [u8], count: u64) -> Vec<u8> fails { CodecError } {
+    malformed_unless(left(r, body) >= count)?
+    let out: Vec<u8> = body[r.pos..r.pos + count].to_vec()
+    r.pos = r.pos + count
+    out
+}
+
+fn read_binary(mut r: Reader, body: [u8]) -> Vec<u8> fails { CodecError } {
+    let count = read_u16(mut r, body)?.to_u64()
+    read_exact(mut r, body, count)?
+}
+
+/// A length-prefixed UTF-8 string without U+0000.
+fn read_string(mut r: Reader, body: [u8]) -> str fails { CodecError } {
+    let count = read_u16(mut r, body)?.to_u64()
+    malformed_unless(left(r, body) >= count)?
+    let decoded = try { std.text.from_utf8_slice(body[r.pos..r.pos + count])? } catch {
+        std.Malformed { at } => fail CodecError { fault: Fault.Malformed },
+    }
+    r.pos = r.pos + count
+    malformed_unless(!decoded.contains("\0"))?
+    decoded
+}
+
+fn read_u32(mut r: Reader, body: [u8]) -> u32 fails { CodecError } {
+    let high = read_u16(mut r, body)?.to_u64()
+    let low = read_u16(mut r, body)?.to_u64()
+    (high * 65536u64 + low).to_u32()
+}
+
+/// A variable-length integer inside a packet body: running out is malformed.
+fn read_body_varint(mut r: Reader, body: [u8]) -> u64 fails { CodecError } {
+    match read_varint(body, r.pos)? {
+        Varint.Partial => fail CodecError { fault: Fault.Malformed },
+        Varint.Complete { value, size } => {
+            r.pos = r.pos + size
+            value
+        }
+    }
+}

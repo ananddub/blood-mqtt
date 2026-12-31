@@ -5,10 +5,11 @@
 //         let report = blood_mqtt.client.run(options, outbox, inbox, stop)
 //     }
 //
-// Three tasks run in one scope:
+// Four tasks run in one scope:
 //   reader     Transport -> `inbox`; CONNACK, PUBACK and PINGRESP handling
 //   writer     `outbox` -> Transport; the only task that sends, and the owner of
 //              the `MqttSession` and its unacknowledged QoS 1 publishes
+//   feeder     while the writer is idle, takes its next command from `outbox`
 //   keep-alive asks the writer for a PINGREQ, see keepalive.blood
 //
 // `Options.version` picks MQTT 3.1.1 (the default) or 5.0. With 5.0 the client
@@ -27,6 +28,7 @@
 //   reader.blood      packets coming in
 //   writer.blood      commands going out, and the end of a session
 //   flights.blood     QoS 1 publishes awaiting PUBACK
+//   feeder.blood      wakes an idle writer when `outbox` gets a command
 //   keepalive.blood, reconnect.blood
 namespace blood_mqtt.client
 
@@ -71,16 +73,19 @@ pub enum Command {
     SendWith { packet: blood_mqtt.codec.Packet, extras: blood_mqtt.codec.Extras },
 }
 
-/// PUBACK traffic from the reader to the writer. It has its own channel, so a
-/// backlog on `outbox`, or closing it, does not hold acknowledgements up.
-@derive(Copy)
-enum Ack {
+/// What wakes the writer. PUBACK traffic has its own channel, so a backlog on
+/// `outbox`, or closing it, does not hold acknowledgements up.
+enum Signal {
     /// The broker acknowledged our publish.
     Received { packet_id: u16 },
     /// We owe the broker a PUBACK.
     Owed { packet_id: u16 },
     /// The keep-alive task wants a PINGREQ.
     Ping,
+    /// The feeder took the command the writer asked for.
+    Queued { command: Command },
+    /// The feeder found `outbox` closed.
+    OutboxClosed,
 }
 
 /// Why a session ended.
@@ -128,7 +133,9 @@ struct Link {
     pongs: std.sync.Atomic<u64>,
     /// 1 while the reader waits for room in `inbox` or `outbox`.
     delivering: std.sync.Atomic<u64>,
-    acks: std.sync.Channel<Ack>,
+    signals: std.sync.Channel<Signal>,
+    /// The writer asking the feeder for one command.
+    wanted: std.sync.Channel<()>,
     /// The first reason to end wins.
     ended: std.sync.Channel<End>,
     /// Cancelled once CONNACK accepts the session.
@@ -191,7 +198,8 @@ fn new_link(options: Options) -> Link {
         writes: std.sync.Atomic.new(0u64),
         pongs: std.sync.Atomic.new(0u64),
         delivering: std.sync.Atomic.new(0u64),
-        acks: std.sync.Channel.new(1024u64),
+        signals: std.sync.Channel.new(1024u64),
+        wanted: std.sync.Channel.new(1u64),
         ended: std.sync.Channel.new(1u64),
         connected: std.tasks.CancelSource.new(),
         goodbye: std.tasks.CancelSource.new(),
@@ -226,14 +234,15 @@ fn watch_session(options: Options, link: Link, stop: std.tasks.CancelSource, use
 /// Releases what the session's tasks shared and says how it ended.
 fn report_of(move link: Link, move unacked: Vec<blood_mqtt.codec.Publish>) -> Report {
     let Link {
-        version, tick, receive_max, writes, pongs, delivering, acks, ended, connected, goodbye, written,
+        version, tick, receive_max, writes, pongs, delivering, signals, wanted, ended, connected, goodbye, written,
     } = link
     let end = match ended.try_recv() {
         .Ok(reason) => reason,
         .Err(_) => End.Stopped,
     }
     let connections: u64 = if connected.is_cancelled() { 1u64 } else { 0u64 }
-    std.sync.Channel.release(move acks)
+    std.sync.Channel.release(move signals)
+    std.sync.Channel.release(move wanted)
     std.sync.Channel.release(move ended)
     std.tasks.CancelSource.close(move connected)
     std.tasks.CancelSource.close(move goodbye)
@@ -264,6 +273,7 @@ fn run_session(
             left
         }
         let keeper = fork { keep_alive_loop(link, stop) }
+        let feeder = fork { feed_loop(outbox, link) }
 
         watch_session(options, link, stop, user_stop)
         // The writer flushes and says goodbye, or gives up on an error.
@@ -275,7 +285,13 @@ fn run_session(
         std.tasks.CancelToken.cancel(std.tasks.scope_token())
         std.tasks.Task.join_ok(move reader)
         std.tasks.Task.join_ok(move keeper)
+        std.tasks.Task.join_ok(move feeder)
         std.tasks.Task.join_ok(move writer)
+    }
+
+    // The feeder may have taken a command the writer never got to.
+    while link.signals.try_recv() is .Ok(signal) {
+        if move signal is .Queued { command } { keep_unsent(mut unacked, move command) }
     }
 
     report_of(move link, move unacked)

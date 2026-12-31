@@ -95,17 +95,3 @@ pub layer MockTransport: Transport, MockControl {
         std.sync.Shared.with_mutex<MockState, bool>(state, |mut st: MockState| { st.shut_down })
     }
 }
-
-/// The next 3.1.1 packet, or `.None` once the connection has ended or sent bytes
-/// that are not MQTT.
-pub fn next_packet(mut inbox: Inbox, max_size: u64) -> Option<blood_mqtt.codec.Packet> needs { Transport } {
-    try {
-        Option.Some(recv_packet(mut inbox, max_size)?)
-    } catch {
-        TransportError.Closed
-        | TransportError.Truncated
-        | TransportError.TimedOut
-        | TransportError.Failed { .. } => Option.None,
-        blood_mqtt.codec.CodecError { fault } => Option.None,
-    }
-}

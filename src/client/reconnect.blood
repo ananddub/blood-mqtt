@@ -51,7 +51,7 @@ fn connect_once(
     addr: std.sys.SocketAddr,
     dial_timeout_ms: u64,
     options: Options,
-    resend: [blood_mqtt.codec.Publish],
+    move resend: Vec<blood_mqtt.codec.Publish>,
     outbox: std.sync.Channel<Command>,
     inbox: std.sync.Channel<blood_mqtt.codec.Packet>,
     notices: std.sync.Channel<Notice>,
@@ -74,9 +74,7 @@ fn connect_once(
         | blood_mqtt.transport.TransportError.TimedOut
         | blood_mqtt.transport.TransportError.Failed { .. } => {
             // Nothing was sent, so everything is still to be resent.
-            let unacked: Vec<blood_mqtt.codec.Publish> = Vec.new()
-            for i in 0u64..resend.len() { unacked.push(resend[i].clone()) }
-            Report { end: End.Io, unacked, connections: 0u64 }
+            Report { end: End.Io, unacked: resend, connections: 0u64 }
         }
     }
     std.tasks.CancelSource.close(move stop)
@@ -117,16 +115,18 @@ pub fn run_reconnecting_with_notices(
     let failures = 0u64
     let delay = reconnect.initial_delay_ms
     while !stop.is_cancelled() {
-        let report = connect_once(addr, reconnect.dial_timeout_ms, options, unacked, outbox, inbox, notices, stop)
-        end = report.end
-        unacked = report.unacked.clone()
-        connections = connections + report.connections
+        let resend = std.mem.replace(mut unacked, Vec.new())
+        let report = connect_once(addr, reconnect.dial_timeout_ms, options, move resend, outbox, inbox, notices, stop)
+        let Report { end: why, unacked: left, connections: accepted } = report
+        end = why
+        unacked = left
+        connections = connections + accepted
         if stop.is_cancelled() {
             end = End.Stopped
             break
         }
         if !is_retryable(end) { break }
-        if report.connections > 0u64 {
+        if accepted > 0u64 {
             failures = 0u64
             delay = reconnect.initial_delay_ms
         } else {

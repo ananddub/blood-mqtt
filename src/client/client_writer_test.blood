@@ -1,0 +1,82 @@
+// How quickly and in what order the writer acts, over the mock transport. Uses
+// the helpers of the mock tests.
+namespace blood_mqtt.client
+
+/// Feeds QoS 1 publishes one at a time, each after the PUBACK for the last.
+fn one_at_a_time(count: u64) -> bool needs { blood_mqtt.transport.MockControl, std.tasks.Tasks } {
+    for i in 0u64..count {
+        mock_reply(blood_mqtt.codec.Packet.Publish {
+            publish: blood_mqtt.codec.Publish {
+                topic: "t", payload: [1u8], qos: 1u8, retain: false, dup: false, packet_id: 9u16,
+            },
+        })
+        // CONNECT, then one PUBACK for every publish so far.
+        if !mock_await(2u64 + i) { return false }
+    }
+    true
+}
+
+test "mqtt 3.1.1: client writer: a PUBACK does not wait for an idle outbox" {
+    provide { blood_mqtt.transport.MockTransport, std.tasks.PoolTasks, Patient } {
+        let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+        let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+        let stop = std.tasks.CancelSource.new()
+
+        let report = scope {
+            let served = fork {
+                if !mock_await(1u64) { false } else {
+                    mock_reply(blood_mqtt.codec.Packet.Connack { session_present: false, return_code: 0u8 })
+                    let start = std.perf.now_ns()
+                    let answered = one_at_a_time(100u64)
+                    let took = std.perf.now_ns() - start
+                    std.tasks.CancelSource.cancel(stop)
+                    // A writer that sleeps a slice per PUBACK takes a second.
+                    answered && took < 500_000_000u64
+                }
+            }
+            let report = run(options(0u16, 5_000u64, 1_000u64), outbox, inbox, stop)
+            assert std.tasks.Task.join_ok(move served)
+            report
+        }
+        assert report.end is .Stopped
+
+        std.tasks.CancelSource.close(move stop)
+        std.sync.Channel.release(move outbox)
+        std.sync.Channel.release(move inbox)
+    }
+}
+
+test "mqtt 3.1.1: client writer: commands to an idle client go out in order, PUBACKs in any" {
+    provide { blood_mqtt.transport.MockTransport, std.tasks.PoolTasks, Patient } {
+        let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+        let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+        let stop = std.tasks.CancelSource.new()
+
+        let report = scope {
+            let served = fork {
+                if !mock_await(1u64) { false } else {
+                    mock_reply(blood_mqtt.codec.Packet.Connack { session_present: false, return_code: 0u8 })
+                    // The session is up and `outbox` is still empty.
+                    let _connack = inbox.recv_timeout(5_000_000_000u64)
+                    for i in 0u64..3u64 { let _queued = outbox.send(qos1("t")) }
+                    let published = mock_await(4u64)
+                    let sent = mock_sent()
+                    let ordered = published && is_publish(sent[1u64], 1u16, false)
+                        && is_publish(sent[2u64], 2u16, false) && is_publish(sent[3u64], 3u16, false)
+                    for id in [2u16, 3u16, 1u16] { mock_reply(blood_mqtt.codec.Packet.Puback { packet_id: id }) }
+                    outbox.close()
+                    ordered
+                }
+            }
+            let report = run(options(0u16, 5_000u64, 5_000u64), outbox, inbox, stop)
+            assert std.tasks.Task.join_ok(move served)
+            report
+        }
+        assert report.end is .Stopped
+        assert report.unacked.is_empty()
+
+        std.tasks.CancelSource.close(move stop)
+        std.sync.Channel.release(move outbox)
+        std.sync.Channel.release(move inbox)
+    }
+}

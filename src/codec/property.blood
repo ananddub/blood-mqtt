@@ -1,0 +1,230 @@
+// MQTT 5.0 properties: the type, where each one may appear, and its bytes.
+namespace blood_mqtt.codec
+
+pub enum Property {
+    PayloadFormat { value: u8 },
+    MessageExpiry { seconds: u32 },
+    ContentType { value: str },
+    ResponseTopic { value: str },
+    CorrelationData { value: Vec<u8> },
+    SubscriptionIdentifier { value: u64 },
+    SessionExpiry { seconds: u32 },
+    AssignedClientId { value: str },
+    ServerKeepAlive { seconds: u16 },
+    AuthenticationMethod { value: str },
+    AuthenticationData { value: Vec<u8> },
+    RequestProblemInfo { value: u8 },
+    WillDelay { seconds: u32 },
+    RequestResponseInfo { value: u8 },
+    ResponseInformation { value: str },
+    ServerReference { value: str },
+    ReasonString { value: str },
+    ReceiveMaximum { value: u16 },
+    TopicAliasMaximum { value: u16 },
+    TopicAlias { value: u16 },
+    MaximumQos { value: u8 },
+    RetainAvailable { value: u8 },
+    UserProperty { name: str, value: str },
+    MaximumPacketSize { value: u32 },
+    WildcardAvailable { value: u8 },
+    SubscriptionIdAvailable { value: u8 },
+    SharedAvailable { value: u8 },
+}
+
+// Where a property list sits: the packet type, or `IN_WILL`.
+const IN_WILL: u8 = 0u8
+const IN_CONNECT: u8 = 1u8
+const IN_CONNACK: u8 = 2u8
+const IN_PUBLISH: u8 = 3u8
+const IN_PUBACK: u8 = 4u8
+const IN_PUBREC: u8 = 5u8
+const IN_PUBREL: u8 = 6u8
+const IN_PUBCOMP: u8 = 7u8
+const IN_SUBSCRIBE: u8 = 8u8
+const IN_SUBACK: u8 = 9u8
+const IN_UNSUBSCRIBE: u8 = 10u8
+const IN_UNSUBACK: u8 = 11u8
+const IN_DISCONNECT: u8 = 14u8
+
+fn property_id(p: Property) -> u8 {
+    match p {
+        Property.PayloadFormat { value } => 0x01u8,
+        Property.MessageExpiry { seconds } => 0x02u8,
+        Property.ContentType { value } => 0x03u8,
+        Property.ResponseTopic { value } => 0x08u8,
+        Property.CorrelationData { value } => 0x09u8,
+        Property.SubscriptionIdentifier { value } => 0x0Bu8,
+        Property.SessionExpiry { seconds } => 0x11u8,
+        Property.AssignedClientId { value } => 0x12u8,
+        Property.ServerKeepAlive { seconds } => 0x13u8,
+        Property.AuthenticationMethod { value } => 0x15u8,
+        Property.AuthenticationData { value } => 0x16u8,
+        Property.RequestProblemInfo { value } => 0x17u8,
+        Property.WillDelay { seconds } => 0x18u8,
+        Property.RequestResponseInfo { value } => 0x19u8,
+        Property.ResponseInformation { value } => 0x1Au8,
+        Property.ServerReference { value } => 0x1Cu8,
+        Property.ReasonString { value } => 0x1Fu8,
+        Property.ReceiveMaximum { value } => 0x21u8,
+        Property.TopicAliasMaximum { value } => 0x22u8,
+        Property.TopicAlias { value } => 0x23u8,
+        Property.MaximumQos { value } => 0x24u8,
+        Property.RetainAvailable { value } => 0x25u8,
+        Property.UserProperty { name, value } => 0x26u8,
+        Property.MaximumPacketSize { value } => 0x27u8,
+        Property.WildcardAvailable { value } => 0x28u8,
+        Property.SubscriptionIdAvailable { value } => 0x29u8,
+        Property.SharedAvailable { value } => 0x2Au8,
+    }
+}
+
+fn allowed_in(id: u8, place: u8) -> bool {
+    match id {
+        0x01u8 | 0x02u8 | 0x03u8 | 0x08u8 | 0x09u8 => place == IN_PUBLISH || place == IN_WILL,
+        0x0Bu8 => place == IN_PUBLISH || place == IN_SUBSCRIBE,
+        0x11u8 => place == IN_CONNECT || place == IN_CONNACK || place == IN_DISCONNECT,
+        0x12u8 | 0x13u8 | 0x1Au8 | 0x24u8 | 0x25u8 | 0x28u8 | 0x29u8 | 0x2Au8 => place == IN_CONNACK,
+        0x15u8 | 0x16u8 | 0x21u8 | 0x22u8 | 0x27u8 => place == IN_CONNECT || place == IN_CONNACK,
+        0x17u8 | 0x19u8 => place == IN_CONNECT,
+        0x18u8 => place == IN_WILL,
+        0x1Cu8 => place == IN_CONNACK || place == IN_DISCONNECT,
+        0x1Fu8 => place == IN_CONNACK || place == IN_PUBACK || place == IN_PUBREC || place == IN_PUBREL
+            || place == IN_PUBCOMP || place == IN_SUBACK || place == IN_UNSUBACK || place == IN_DISCONNECT,
+        0x23u8 => place == IN_PUBLISH,
+        0x26u8 => true,
+        _ => false,
+    }
+}
+
+/// The value rules that go beyond the wire type.
+fn has_valid_value(p: Property) -> bool {
+    match p {
+        Property.PayloadFormat { value } => value <= 1u8,
+        Property.RequestProblemInfo { value } => value <= 1u8,
+        Property.RequestResponseInfo { value } => value <= 1u8,
+        Property.MaximumQos { value } => value <= 1u8,
+        Property.RetainAvailable { value } => value <= 1u8,
+        Property.WildcardAvailable { value } => value <= 1u8,
+        Property.SubscriptionIdAvailable { value } => value <= 1u8,
+        Property.SharedAvailable { value } => value <= 1u8,
+        Property.SubscriptionIdentifier { value } => value > 0u64,
+        Property.ReceiveMaximum { value } => value > 0u16,
+        Property.TopicAlias { value } => value > 0u16,
+        Property.MaximumPacketSize { value } => value > 0u32,
+        Property.ResponseTopic { value } => is_valid_topic_name(value),
+        _ => true,
+    }
+}
+
+/// A list is legal when every property belongs there, has a legal value, and
+/// appears once. User properties may repeat, as may the subscription
+/// identifiers of a PUBLISH.
+fn check_properties(properties: [Property], place: u8) fails { CodecError } {
+    for i in 0u64..properties.len() {
+        let id = property_id(properties[i])
+        malformed_unless(allowed_in(id, place) && has_valid_value(properties[i]))?
+        if id == 0x26u8 || (id == 0x0Bu8 && place == IN_PUBLISH) { continue }
+        for j in 0u64..i {
+            malformed_unless(property_id(properties[j]) != id)?
+        }
+    }
+}
+
+/// The length of the list, then each property.
+fn push_properties(mut out: std.bytes.Bytes, properties: [Property], place: u8) fails { CodecError } {
+    check_properties(properties, place)?
+    let list = std.bytes.Bytes.new()
+    for i in 0u64..properties.len() {
+        list.push_byte(property_id(properties[i]))
+        match properties[i] {
+            Property.PayloadFormat { value } => list.push_byte(value),
+            Property.RequestProblemInfo { value } => list.push_byte(value),
+            Property.RequestResponseInfo { value } => list.push_byte(value),
+            Property.MaximumQos { value } => list.push_byte(value),
+            Property.RetainAvailable { value } => list.push_byte(value),
+            Property.WildcardAvailable { value } => list.push_byte(value),
+            Property.SubscriptionIdAvailable { value } => list.push_byte(value),
+            Property.SharedAvailable { value } => list.push_byte(value),
+            Property.ServerKeepAlive { seconds } => list.push_u16_be(seconds),
+            Property.ReceiveMaximum { value } => list.push_u16_be(value),
+            Property.TopicAliasMaximum { value } => list.push_u16_be(value),
+            Property.TopicAlias { value } => list.push_u16_be(value),
+            Property.MessageExpiry { seconds } => list.push_u32_be(seconds),
+            Property.SessionExpiry { seconds } => list.push_u32_be(seconds),
+            Property.WillDelay { seconds } => list.push_u32_be(seconds),
+            Property.MaximumPacketSize { value } => list.push_u32_be(value),
+            Property.SubscriptionIdentifier { value } => push_varint(mut list, value)?,
+            Property.ContentType { value } => push_string(mut list, value)?,
+            Property.ResponseTopic { value } => push_string(mut list, value)?,
+            Property.AssignedClientId { value } => push_string(mut list, value)?,
+            Property.AuthenticationMethod { value } => push_string(mut list, value)?,
+            Property.ResponseInformation { value } => push_string(mut list, value)?,
+            Property.ServerReference { value } => push_string(mut list, value)?,
+            Property.ReasonString { value } => push_string(mut list, value)?,
+            Property.CorrelationData { value } => push_binary(mut list, value)?,
+            Property.AuthenticationData { value } => push_binary(mut list, value)?,
+            Property.UserProperty { name, value } => {
+                push_string(mut list, name)?
+                push_string(mut list, value)?
+            }
+        }
+    }
+    push_varint(mut out, list.len())?
+    out.push_bytes(list.view_of())
+}
+
+fn read_property(mut r: Reader, body: [u8]) -> Property fails { CodecError } {
+    let id = read_body_varint(mut r, body)?
+    match id {
+        0x01u64 => Property.PayloadFormat { value: read_u8(mut r, body)? },
+        0x02u64 => Property.MessageExpiry { seconds: read_u32(mut r, body)? },
+        0x03u64 => Property.ContentType { value: read_string(mut r, body)? },
+        0x08u64 => Property.ResponseTopic { value: read_string(mut r, body)? },
+        0x09u64 => Property.CorrelationData { value: read_binary(mut r, body)? },
+        0x0Bu64 => Property.SubscriptionIdentifier { value: read_body_varint(mut r, body)? },
+        0x11u64 => Property.SessionExpiry { seconds: read_u32(mut r, body)? },
+        0x12u64 => Property.AssignedClientId { value: read_string(mut r, body)? },
+        0x13u64 => Property.ServerKeepAlive { seconds: read_u16(mut r, body)? },
+        0x15u64 => Property.AuthenticationMethod { value: read_string(mut r, body)? },
+        0x16u64 => Property.AuthenticationData { value: read_binary(mut r, body)? },
+        0x17u64 => Property.RequestProblemInfo { value: read_u8(mut r, body)? },
+        0x18u64 => Property.WillDelay { seconds: read_u32(mut r, body)? },
+        0x19u64 => Property.RequestResponseInfo { value: read_u8(mut r, body)? },
+        0x1Au64 => Property.ResponseInformation { value: read_string(mut r, body)? },
+        0x1Cu64 => Property.ServerReference { value: read_string(mut r, body)? },
+        0x1Fu64 => Property.ReasonString { value: read_string(mut r, body)? },
+        0x21u64 => Property.ReceiveMaximum { value: read_u16(mut r, body)? },
+        0x22u64 => Property.TopicAliasMaximum { value: read_u16(mut r, body)? },
+        0x23u64 => Property.TopicAlias { value: read_u16(mut r, body)? },
+        0x24u64 => Property.MaximumQos { value: read_u8(mut r, body)? },
+        0x25u64 => Property.RetainAvailable { value: read_u8(mut r, body)? },
+        0x26u64 => {
+            let name = read_string(mut r, body)?
+            Property.UserProperty { name, value: read_string(mut r, body)? }
+        }
+        0x27u64 => Property.MaximumPacketSize { value: read_u32(mut r, body)? },
+        0x28u64 => Property.WildcardAvailable { value: read_u8(mut r, body)? },
+        0x29u64 => Property.SubscriptionIdAvailable { value: read_u8(mut r, body)? },
+        0x2Au64 => Property.SharedAvailable { value: read_u8(mut r, body)? },
+        _ => fail CodecError { fault: Fault.Malformed },
+    }
+}
+
+fn read_properties(mut r: Reader, body: [u8], place: u8) -> Vec<Property> fails { CodecError } {
+    let size = read_body_varint(mut r, body)?
+    malformed_unless(left(r, body) >= size)?
+    let end = r.pos + size
+    let properties: Vec<Property> = Vec.new()
+    while r.pos < end {
+        properties.push(read_property(mut r, body[0u64..end])?)
+    }
+    check_properties(properties, place)?
+    properties
+}
+
+fn has_topic_alias(properties: [Property]) -> bool {
+    for i in 0u64..properties.len() {
+        if properties[i] is .TopicAlias { return true }
+    }
+    false
+}

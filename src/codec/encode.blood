@@ -4,33 +4,10 @@
 // The body is built first so that its length is known.
 namespace blood_mqtt.codec
 
-fn malformed_unless(ok: bool) fails { CodecError } {
-    if !ok { fail CodecError { fault: Fault.Malformed } }
-}
-
-/// Binary data and strings are prefixed with a 2-byte big-endian length.
-fn push_binary(mut out: std.bytes.Bytes, data: [u8]) fails { CodecError } {
-    if data.len() > 65535u64 { fail CodecError { fault: Fault.TooLarge } }
-    out.push_u16_be(data.len().to_u16())
-    out.push_bytes(data)
-}
-
-fn push_string(mut out: std.bytes.Bytes, text: str) fails { CodecError } {
-    // MQTT forbids U+0000 inside strings.
-    malformed_unless(!text.contains("\0"))?
-    if text.len() > 65535u64 { fail CodecError { fault: Fault.TooLarge } }
-    out.push_u16_be(text.len().to_u16())
-    out.push_str(text)
-}
-
-fn push_packet_id(mut out: std.bytes.Bytes, id: u16) fails { CodecError } {
-    malformed_unless(id != 0u16)?
-    out.push_u16_be(id)
-}
-
 /// Fixed header followed by the body.
 fn frame(first_byte: u8, body: std.bytes.Bytes) -> Vec<u8> fails { CodecError } {
-    let out = std.bytes.Bytes.new()
+    // 5 bytes hold the largest fixed header.
+    let out = std.bytes.Bytes.with_capacity(body.len() + 5u64)
     out.push_byte(first_byte)
     push_varint(mut out, body.len())?
     out.push_bytes(body.view_of())
@@ -68,31 +45,61 @@ fn encode_connect(c: Connect, version: Version) -> Vec<u8> fails { CodecError } 
     frame(0x10u8, body)?
 }
 
-fn has_topic_alias(properties: [Property]) -> bool {
-    for i in 0u64..properties.len() {
-        if properties[i] is .TopicAlias { return true }
-    }
-    false
+/// Appends one whole PUBLISH to `out`; a `packet_id` of 0 means there is none
+/// (QoS 0). The length is worked out first, so the payload is copied once.
+/// False, with `out` untouched, if the packet would be longer than `max_size`.
+fn push_publish(
+    mut out: std.bytes.Bytes,
+    first_byte: u8,
+    topic: str,
+    packet_id: u16,
+    payload: [u8],
+    version: Version,
+    properties: [Property],
+    max_size: u64,
+) -> bool fails { CodecError } {
+    check_string(topic)?
+    let v5 = version.is_v5()
+    let list = std.bytes.Bytes.new()
+    if v5 && !properties.is_empty() { push_properties(mut list, properties, IN_PUBLISH)? }
+    // No properties is a length of zero, one byte: written without a buffer.
+    let bare = v5 && properties.is_empty()
+    let id_size: u64 = if packet_id != 0u16 { 2u64 } else { 0u64 }
+    let bare_size: u64 = if bare { 1u64 } else { 0u64 }
+    let length = 2u64 + topic.len() + id_size + list.len() + bare_size + payload.len()
+    if length > MAX_REMAINING_LENGTH { fail CodecError { fault: Fault.TooLarge } }
+    if 1u64 + varint_size(length) + length > max_size { return false }
+    out.push_byte(first_byte)
+    push_varint(mut out, length)?
+    out.push_u16_be(topic.len().to_u16())
+    out.push_str(topic)
+    if packet_id != 0u16 { out.push_u16_be(packet_id) }
+    if bare { out.push_byte(0u8) }
+    out.push_bytes(list.view_of())
+    // The payload is whatever is left; it has no length prefix.
+    out.push_bytes(payload)
+    true
 }
 
 fn encode_publish(p: Publish, version: Version) -> Vec<u8> fails { CodecError } {
     // In 5.0 a topic alias may stand in for the name.
     let aliased = version.is_v5() && p.topic.is_empty() && has_topic_alias(p.properties)
     malformed_unless(p.qos <= 2u8 && (aliased || is_valid_topic_name(p.topic)))?
-    // QoS 0 is never redelivered and has no packet id.
-    malformed_unless(p.qos > 0u8 || (!p.dup && p.packet_id == 0u16))?
+    // QoS 0 is never redelivered and has no packet id; QoS 1 and 2 need one.
+    malformed_unless(if p.qos == 0u8 { !p.dup && p.packet_id == 0u16 } else { p.packet_id != 0u16 })?
 
     let first = 0x30u8 | (p.qos << 1u8)
     if p.dup { first = first | 0x08u8 }
     if p.retain { first = first | 0x01u8 }
 
-    let body = std.bytes.Bytes.new()
-    push_string(mut body, p.topic)?
-    if p.qos > 0u8 { push_packet_id(mut body, p.packet_id)? }
-    if version.is_v5() { push_properties(mut body, p.properties, IN_PUBLISH)? }
-    // The payload is whatever is left; it has no length prefix.
-    body.push_bytes(p.payload)
-    frame(first, body)?
+    // Room for the headers; long property lists just grow the buffer.
+    let out = std.bytes.Bytes.with_capacity(p.topic.len() + p.payload.len() + 16u64)
+    // The format's own limit is checked inside, so no caller limit is needed.
+    let _fits = push_publish(
+        mut out, first, p.topic, p.packet_id, p.payload.view_of(), version, p.properties.view_of(),
+        MAX_REMAINING_LENGTH + 5u64,
+    )?
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Appends a QoS 0 PUBLISH to `out` without building a `Publish`, so fanning a
@@ -107,30 +114,9 @@ pub fn push_publish_qos0(
     properties: [Property],
     max_size: u64,
 ) -> bool fails { CodecError } {
-    malformed_unless(is_valid_topic_name(topic) && !topic.contains("\0"))?
-    if topic.len() > 65535u64 { fail CodecError { fault: Fault.TooLarge } }
-    let v5 = version.is_v5()
-    let extra = std.bytes.Bytes.new()
-    if v5 && !properties.is_empty() { push_properties(mut extra, properties, IN_PUBLISH)? }
-    // No properties is a length of zero, one byte.
-    let bare = v5 && properties.is_empty()
-    let length: u64 = 2u64 + topic.len() + extra.len() + payload.len() + (if bare { 1u64 } else { 0u64 })
-    if length > MAX_REMAINING_LENGTH { fail CodecError { fault: Fault.TooLarge } }
-    let size = 2u64
-    let rest = length
-    while rest > 127u64 {
-        rest = rest / 128u64
-        size = size + 1u64
-    }
-    if size + length > max_size { return false }
-    out.push_byte(if retain { 0x31u8 } else { 0x30u8 })
-    push_varint(mut out, length)?
-    out.push_u16_be(topic.len().to_u16())
-    out.push_str(topic)
-    if bare { out.push_byte(0u8) }
-    out.push_bytes(extra.view_of())
-    out.push_bytes(payload)
-    true
+    malformed_unless(is_valid_topic_name(topic))?
+    let first: u8 = if retain { 0x31u8 } else { 0x30u8 }
+    push_publish(mut out, first, topic, 0u16, payload, version, properties, max_size)?
 }
 
 fn encode_subscribe(packet_id: u16, subscriptions: [Subscription], version: Version, extras: Extras) -> Vec<u8> fails { CodecError } {

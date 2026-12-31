@@ -11,8 +11,9 @@
 // its buffers, not threads. Each turn of the loop:
 //   reads    one read per ready socket; every packet in it goes to the broker,
 //            a batch per hold of the lock
-//   writes   all that is waiting for a connection in one call; what a socket
-//            will not take is kept until it is writable again
+//   writes   once a turn (sooner if a queue is filling), all that is waiting for
+//            a connection in one call; what a socket will not take is kept until
+//            it is writable again
 //   timers   CONNECT and keep-alive deadlines, stalled closes, redelivery
 // A connection's channel holds what its socket is not ready for. When that is
 // full the broker drops QoS 0 messages and redelivers QoS 1 ones later.
@@ -110,7 +111,7 @@ fn event_loop(
             if event.writable {
                 if l.at.lookup(event.token.raw) is .Some(i) { write_client(mut l, broker, i) }
             }
-            deliver_ready(mut l, broker)
+            deliver_backlog(mut l, broker, options)
         }
         let now = std.perf.now_ns()
         if now - redelivered_at >= redeliver_ns {

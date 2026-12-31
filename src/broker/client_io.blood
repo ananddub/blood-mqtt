@@ -174,7 +174,7 @@ fn handle_packets(
         Next.Violation => leave(mut l, broker, i, false),
     }
     // Between batches, so that queues do not fill while there is more to read.
-    deliver_ready(mut l, broker)
+    deliver_backlog(mut l, broker, options)
     Step.More
 }
 
@@ -266,6 +266,15 @@ fn write_client(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) needs { std
             close_client(mut l, i)
         }
     }
+}
+
+/// `deliver_ready`, but only once some connection has a quarter of its queue
+/// waiting. Until then more is left to gather, for fewer writes.
+fn deliver_backlog(mut l: Loop, broker: std.sync.Mutex<Broker>, options: ServerOptions)
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let waiting = broker.with { mut b => b.backlog() }
+    if waiting >= std.num.max(options.queue / 4u64, 1u64) { deliver_ready(mut l, broker) }
 }
 
 /// Writes to every connection the broker has queued something for.

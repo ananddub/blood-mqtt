@@ -209,7 +209,7 @@ test "mqtt 3.1.1: session: QoS 2 is refused and leaves the session usable" {
 test "mqtt 3.1.1: session: packet ids wrap past zero and skip ids in flight" {
     let s = start("a")
     let first = send_tracked(mut s)
-    s.next_id = 65535u16
+    s.ids.next = 65535u16
     let last = send_tracked(mut s)
     let wrapped = send_tracked(mut s)
     assert packet_id_of(last) == 65535u16
@@ -218,5 +218,72 @@ test "mqtt 3.1.1: session: packet ids wrap past zero and skip ids in flight" {
     settle(move first, mut s)
     settle(move last, mut s)
     settle(move wrapped, mut s)
+    let _bye = finish(move s)
+}
+
+test "mqtt 3.1.1: session qos 1: abandon gives the message back and frees the id" {
+    let s = start("a")
+    let message = abandon(send_tracked(mut s), mut s)
+    assert message.packet_id == 1u16 && std.bytes.eq(message.payload, [0x68u8, 0x69u8])
+    assert !is_in_use(s.ids, 1u16) && s.ids.count == 0u64
+    let _bye = finish(move s)
+}
+
+test "mqtt 3.1.1: session qos 1: abandon on another session frees nothing there" {
+    let a = start("a")
+    let b = start("b")
+    let from_a = send_tracked(mut a)
+    let from_b = send_tracked(mut b)
+    let message = abandon(move from_a, mut b)
+    assert message.packet_id == 1u16
+    // Both sessions used id 1; `b` still holds its own.
+    assert is_in_use(a.ids, 1u16) && is_in_use(b.ids, 1u16)
+    settle(move from_b, mut b)
+    discard(move a)
+    let _bye = finish(move b)
+}
+
+test "mqtt 3.1.1: session: discard ends a session with a publish in flight" {
+    let s = start("a")
+    let pending = send_tracked(mut s)
+    discard(move s)
+    // The publish outlives its session and still gives the message back.
+    let other = start("b")
+    let message = abandon(move pending, mut other)
+    assert std.bytes.eq(message.payload, [0x68u8, 0x69u8])
+    let _bye = finish(move other)
+}
+
+test "mqtt 3.1.1: session qos 1: running out of packet ids leaves the session unchanged" {
+    let s = start("a")
+    for i in 1u64..65536u64 { claim_id(mut s.ids, i.to_u16()) }
+    let exhausted = try {
+        match publish(mut s, "t", [1u8], 1u8, false)? {
+            Sent.Untracked { wire } => false,
+            Sent.Tracked { wire, pending } => {
+                settle(move pending, mut s)
+                false
+            }
+        }
+    } catch {
+        SessionError { fault } => true,
+        blood_mqtt.codec.CodecError { fault } => false,
+    }
+    assert exhausted
+    assert s.ids.count == 65535u64 && s.ids.next == 1u16
+    // QoS 0 needs no id, and one released id is found again across full words.
+    match send_qos(mut s, 0u8) {
+        Sent.Untracked { wire } => assert !wire.is_empty(),
+        Sent.Tracked { wire, pending } => {
+            settle(move pending, mut s)
+            assert false
+        }
+    }
+    release_id(mut s.ids, 40_000u16)
+    let pending = send_tracked(mut s)
+    assert packet_id_of(pending) == 40_000u16
+    settle(move pending, mut s)
+    for i in 1u64..65536u64 { release_id(mut s.ids, i.to_u16()) }
+    assert s.ids.count == 0u64
     let _bye = finish(move s)
 }

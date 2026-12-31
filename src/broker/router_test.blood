@@ -63,3 +63,49 @@ test "broker router: leaving and unsubscribing keep the other clients' routes" {
     router.subscribe(5u64, "t", 1u8)
     assert router.matches("t").len() == 3u64
 }
+
+/// Whether the router and `topic_matches` agree on one filter and name.
+fn routed_like_matched(router: Router, filter: str, name: str) -> bool {
+    (router.matches(name).len() == 1u64) == topic_matches(filter, name)
+}
+
+test "broker router: the tree agrees with topic_matches" {
+    let filters: Vec<str> = [
+        "a", "a/b", "a/+", "a/#", "+", "+/+", "#", "+/b/#", "a//c", "a/+/c", "/x", "+/x",
+        "$$SYS/#", "+/load", "a/b/c/#",
+    ]
+    let names: Vec<str> = [
+        "a", "b", "a/", "a/b", "a/c", "a/b/c", "a/b/c/d", "a//c", "/x", "x/b", "$$SYS", "$$SYS/load", "x/load",
+    ]
+    for f in 0u64..filters.len() {
+        let router = Router.new()
+        router.subscribe(1u64, filters[f], 0u8)
+        for n in 0u64..names.len() { assert routed_like_matched(router, filters[f], names[n]) }
+    }
+}
+
+test "broker router: unsubscribing prunes only what no filter needs" {
+    let router = Router.new()
+    router.subscribe(1u64, "a/b/c", 0u8)
+    router.subscribe(2u64, "a/b", 0u8)
+    assert router.unsubscribe(1u64, "a/b/c")
+    assert router.matches("a/b/c").is_empty()
+    assert router.matches("a/b").len() == 1u64
+    // The places that were freed are used again.
+    router.subscribe(3u64, "d/e", 1u8)
+    assert router.matches("d/e")[0u64].client == 3u64
+    router.remove_client(2u64)
+    router.remove_client(3u64)
+    assert router.matches("a/b").is_empty() && router.matches("d/e").is_empty()
+    assert router.tree.nodes.len() == router.tree.free.len() + 1u64
+}
+
+test "broker router: a filter with very many levels is routed" {
+    let filter = "a"
+    for i in 0u64..20_000u64 { filter.push("/a") }
+    let router = Router.new()
+    router.subscribe(1u64, filter, 0u8)
+    assert router.matches(filter).len() == 1u64
+    router.remove_client(1u64)
+    assert router.matches(filter).is_empty()
+}

@@ -42,7 +42,7 @@ pub fn ack(move pending: InFlightPublish, mut s: MqttSession, packet_id: u16) ->
         return Acked.NotMine { pending }
     }
     let InFlightPublish { client_id, message, wire, retries } = pending
-    release_id(mut s, packet_id)
+    release_id(mut s.ids, packet_id)
     Acked.Delivered
 }
 
@@ -51,7 +51,7 @@ pub fn ack(move pending: InFlightPublish, mut s: MqttSession, packet_id: u16) ->
 pub fn abandon(move pending: InFlightPublish, mut s: MqttSession) -> blood_mqtt.codec.Publish {
     let InFlightPublish { client_id, message, wire, retries } = pending
     // Another session's packet id means nothing here.
-    if client_id == s.client_id { release_id(mut s, message.packet_id) }
+    if client_id == s.client_id { release_id(mut s.ids, message.packet_id) }
     message
 }
 
@@ -60,7 +60,7 @@ pub fn retry(move pending: InFlightPublish, mut s: MqttSession) -> Retried {
     if pending.client_id != s.client_id { return Retried.WrongSession { pending } }
     let InFlightPublish { client_id, message, wire, retries } = pending
     if retries >= MAX_RETRIES {
-        release_id(mut s, message.packet_id)
+        release_id(mut s.ids, message.packet_id)
         return Retried.GaveUp { message }
     }
     message.dup = true

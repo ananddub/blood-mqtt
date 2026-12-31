@@ -5,6 +5,17 @@
 //   0 -> 00        127 -> 7F        128 -> 80 01        16384 -> 80 80 01
 namespace blood_mqtt.codec
 
+/// How many bytes `push_varint` writes for `value`.
+fn varint_size(value: u64) -> u64 {
+    let size = 1u64
+    let rest = value
+    while rest > 127u64 {
+        rest = rest / 128u64
+        size = size + 1u64
+    }
+    size
+}
+
 pub fn push_varint(mut out: std.bytes.Bytes, value: u64) fails { CodecError } {
     if value > MAX_REMAINING_LENGTH { fail CodecError { fault: Fault.TooLarge } }
     let rest = value

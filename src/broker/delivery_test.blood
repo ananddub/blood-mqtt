@@ -1,0 +1,89 @@
+// Delivery: full connection queues and messages shared by many subscribers.
+namespace blood_mqtt.broker
+
+/// The first payload byte of the next PUBLISH, if its DUP flag is `dup`; 255
+/// otherwise.
+fn payload_of(inbox: std.sync.Channel<Vec<u8>>, dup: bool) -> u8 {
+    match publish_on(inbox) {
+        .Some(publish) => if publish.dup == dup { publish.payload[0u64] } else { 255u8 },
+        .None => 255u8,
+    }
+}
+
+fn numbered(number: u8) -> blood_mqtt.codec.Publish {
+    publication("q", [number], 1u8, false)
+}
+
+test "mqtt 5.0: broker qos 1: what a full queue held up is sent later, in order" {
+    let narrow = std.sync.Channel.new<Vec<u8>>(2u64)
+    let broker = Broker.new(Config {})
+    let conn = join(mut broker, connecting("n", true), narrow)
+    let _codes = broker.subscribe(conn, 1u16, wanting("q", 1u8))
+    skip(narrow)
+
+    for number in 1u8..4u8 { put(mut broker, numbered(number)) }
+    assert payload_of(narrow, false) == 1u8 && payload_of(narrow, false) == 2u8
+    assert narrow.len() == 0u64
+
+    // There is room again: a new message goes behind the one that waited.
+    put(mut broker, numbered(4u8))
+    assert payload_of(narrow, false) == 3u8 && payload_of(narrow, false) == 4u8
+
+    put(mut broker, numbered(5u8))
+    put(mut broker, numbered(6u8))
+    put(mut broker, numbered(7u8))
+    skip(narrow)
+    skip(narrow)
+    // Nothing else arrives, so the timer is what sends it. It is not a resend.
+    assert broker.redeliver(std.perf.now_ns()) == 0u64
+    assert payload_of(narrow, false) == 7u8
+    broker.close()
+    narrow.release()
+}
+
+test "broker qos 0: one message shared by subscribers of both versions" {
+    let old = inbox()
+    let new = inbox()
+    let small = inbox()
+    let broker = Broker.new(Config {})
+    let first = broker.connect(connecting("old", true), old.sink()) ?? 0u64
+    skip(old)
+    let second = join(mut broker, connecting("new", true), new)
+    let limited = connecting("small", true)
+    limited.properties.push(blood_mqtt.codec.Property.MaximumPacketSize { value: 5u32 })
+    let third = join(mut broker, limited, small)
+    let _a = broker.subscribe(first, 1u16, wanting("t", 0u8))
+    let _b = broker.subscribe(second, 1u16, wanting("t", 0u8))
+    let _c = broker.subscribe(third, 1u16, wanting("t", 0u8))
+    skip(old)
+    skip(new)
+    skip(small)
+
+    broker.watch(true)
+    let fanout = try {
+        broker.begin_batch()
+        let one = broker.publish(publication("t", [1u8], 0u8, false))?
+        let two = broker.publish(publication("t", [2u8], 0u8, false))?
+        broker.end_batch()
+        one.queued + two.queued + 10u64 * (one.dropped + two.dropped)
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => 0u64,
+    }
+    // Two reach two subscribers; the third accepts nothing that long.
+    assert fanout == 24u64
+    // One write each holds both messages.
+    assert broker.backlog() == 1u64
+    assert old.len() == 1u64 && new.len() == 1u64 && small.len() == 0u64
+    let both = match old.try_recv() {
+        .Ok(wire) => std.bytes.eq(wire, [0x30u8, 4u8, 0u8, 1u8, 0x74u8, 1u8, 0x30u8, 4u8, 0u8, 1u8, 0x74u8, 2u8]),
+        .Err(e) => false,
+    }
+    assert both
+    let ready: Vec<u64> = Vec.new()
+    broker.take_ready(mut ready)
+    assert ready.len() == 2u64 && broker.backlog() == 0u64
+    broker.close()
+    old.release()
+    new.release()
+    small.release()
+}

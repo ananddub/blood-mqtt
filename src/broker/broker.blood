@@ -2,6 +2,7 @@
 // QoS 1 delivery. It does no I/O; `server.blood` puts it on TCP.
 //
 //   broker.blood     the state itself, and finding and dropping its entries
+//   router.blood     subscriptions; topic_tree.blood finds who wants a name
 //   connect.blood    CONNECT, takeover, disconnect, wills and expiry
 //   publish.blood    routing a message to its subscribers, and retaining it
 //   delivery.blood   queueing bytes for a connection, batching and QoS 1
@@ -34,11 +35,16 @@ struct Kept {
     expires_ns: u64,
 }
 
+/// A QoS 1 message in the client's window, until its PUBACK.
 struct Inflight {
+    packet_id: u16,
+    /// The PUBLISH, kept as a packet so that encoding it copies nothing first.
+    packet: blood_mqtt.codec.Packet,
     expires_ns: u64,
-    message: blood_mqtt.codec.Publish,
     sent_at_ns: u64,
-    /// It reached the connection's queue once, so a resend carries DUP.
+    /// Still to be put on the connection's queue.
+    due: bool,
+    /// It reached a connection's queue once, so it goes again with DUP set.
     sent: bool,
 }
 
@@ -65,7 +71,7 @@ struct Session {
     last_packet_id: u16,
     inflight: Vec<Inflight>,
     /// QoS 1 messages waiting for room in `inflight`.
-    queued: Vec<Kept>,
+    queued: std.VecDeque<Kept>,
 }
 
 linear struct Link {
@@ -93,8 +99,11 @@ pub linear struct Broker {
     /// Connection number to its place in `pending`.
     priv pending_index: std.Map<u64, u64>,
     priv watched: bool,
-    /// While `watched`, the connections something has been queued for.
-    priv ready: Vec<u64>,
+    /// While `watched`, the connections something has been queued for, and how
+    /// many writes each has had since they were last taken.
+    priv ready: std.Map<u64, u64>,
+    /// The most writes any one of them has had.
+    priv backlog: u64,
 }
 
 /// What happened to one published message.
@@ -130,13 +139,14 @@ pub fn Broker.new(move config: Config) -> Broker {
         pending: Vec.new(),
         pending_index: std.Map.new(),
         watched: false,
-        ready: Vec.new(),
+        ready: std.Map.new(),
+        backlog: 0u64,
     }
 }
 
 /// Releases every connection's sink.
 pub fn Broker.close(move b: Broker) {
-    let Broker { config, sessions, links, link_at, session_at, key_on, router, retained, last_number, batching, pending, pending_index, watched, ready } = move b
+    let Broker { config, sessions, links, link_at, session_at, key_on, router, retained, last_number, batching, pending, pending_index, watched, ready, backlog } = move b
     Vec.drain_with(move links) { move link => release_link(move link) }
 }
 

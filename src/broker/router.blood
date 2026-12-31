@@ -20,8 +20,8 @@ fn level_end(text: str, from: u64) -> u64 {
     end
 }
 
-/// `topic_matches` for a filter and a name already known to be valid. It
-/// compares in place: it runs for every route on every message.
+/// `topic_matches` for a filter and a name already known to be valid, comparing
+/// in place. Routing uses the tree instead.
 fn levels_match(filter: str, name: str) -> bool {
     // '$' is 36, '+' 43, '#' 35 and '/' 47.
     if name.byte(0u64) == 36u8 && (filter.byte(0u64) == 43u8 || filter.byte(0u64) == 35u8) { return false }
@@ -47,21 +47,6 @@ fn levels_match(filter: str, name: str) -> bool {
     false
 }
 
-struct Route {
-    filter: str,
-    qos: u8,
-    /// 5.0 subscription option bits (`NO_LOCAL`, `RETAIN_AS_PUBLISHED`, ...).
-    options: u8,
-    /// The filter is well formed; checked once, when subscribing.
-    valid: bool,
-}
-
-/// The subscriptions of one client.
-struct ClientRoutes {
-    client: u64,
-    routes: Vec<Route>,
-}
-
 /// One client that should receive a message.
 @derive(Copy)
 pub struct Match {
@@ -72,16 +57,15 @@ pub struct Match {
     retain_as_published: bool = false,
 }
 
-/// Routes are grouped by client, so that a client leaving costs the same
-/// however many others there are.
+/// The tree answers who wants a name; `filters` remembers what each client asked
+/// for, so that a client leaving costs the same however many others there are.
 pub struct Router {
-    priv clients: Vec<ClientRoutes>,
-    /// Where each client is in `clients`.
-    priv index: std.Map<u64, u64>,
+    priv tree: TopicTree,
+    priv filters: std.Map<u64, Vec<str>>,
 }
 
 pub fn Router.new() -> Router {
-    Router { clients: Vec.new(), index: std.Map.new() }
+    Router { tree: TopicTree.new(), filters: std.Map.new() }
 }
 
 /// Adds a subscription, or replaces the QoS of the same client and filter.
@@ -90,47 +74,42 @@ pub fn Router.subscribe(mut r: Router, client: u64, filter: str, qos: u8) {
     let _existed = r.subscribe_with(client, filter, qos, 0u8)
 }
 
+/// Where `filter` is among `filters`.
+fn position_of(filters: [str], filter: str) -> Option<u64> {
+    for i in 0u64..filters.len() {
+        if filters[i] == filter { return .Some(i) }
+    }
+    .None
+}
+
 /// `subscribe` with 5.0 option bits. True if it replaced a subscription.
 pub fn Router.subscribe_with(mut r: Router, client: u64, filter: str, qos: u8, options: u8) -> bool {
-    let valid = blood_mqtt.codec.is_valid_topic_filter(filter)
-    let route = Route { filter: filter.clone(), qos, options, valid }
-    let .Some(i) = r.index.lookup(client) else {
-        r.index.insert(client, r.clients.len())
-        r.clients.push(ClientRoutes { client, routes: [move route] })
-        return false
+    if blood_mqtt.codec.is_valid_topic_filter(filter) {
+        r.tree.insert(filter, client, Subscribed { qos, options })
     }
-    for j in 0u64..r.clients[i].routes.len() {
-        if r.clients[i].routes[j].filter == filter {
-            r.clients[i].routes[j] = move route
-            return true
-        }
-    }
-    r.clients[i].routes.push(move route)
-    false
+    let filters = r.filters.remove(client) ?? Vec.new()
+    let existed = position_of(filters.view_of(), filter).is_some()
+    if !existed { filters.push(filter.clone()) }
+    r.filters.insert(client, move filters)
+    existed
 }
 
 /// Drops one subscription. False if the client did not have it.
 pub fn Router.unsubscribe(mut r: Router, client: u64, filter: str) -> bool {
-    let .Some(i) = r.index.lookup(client) else { return false }
-    for j in 0u64..r.clients[i].routes.len() {
-        if r.clients[i].routes[j].filter == filter {
-            let _gone = Vec.try_remove(mut r.clients[i].routes, j)
-            if r.clients[i].routes.is_empty() { r.remove_client(client) }
-            return true
-        }
+    let .Some(filters) = r.filters.remove(client) else { return false }
+    let at = position_of(filters.view_of(), filter)
+    if at is .Some(i) {
+        r.tree.remove(filter, client)
+        let _gone = Vec.try_remove(mut filters, i)
     }
-    false
+    if !filters.is_empty() { r.filters.insert(client, move filters) }
+    at.is_some()
 }
 
-/// Drops every subscription of `client`. The last client takes its place, so
-/// nothing else moves.
+/// Drops every subscription of `client`.
 pub fn Router.remove_client(mut r: Router, client: u64) {
-    let .Some(i) = r.index.remove(client) else { return }
-    let _gone = try Vec.swap_remove(mut r.clients, i)
-    if i < r.clients.len() {
-        let moved = r.clients[i].client
-        r.index.insert(moved, i)
-    }
+    let .Some(filters) = r.filters.remove(client) else { return }
+    for i in 0u64..filters.len() { r.tree.remove(filters[i], client) }
 }
 
 /// Each matching client appears once, however many of its filters match.
@@ -142,20 +121,27 @@ pub fn Router.matches(r: Router, name: str) -> Vec<Match> {
 pub fn Router.matches_from(r: Router, name: str, publisher: u64) -> Vec<Match> {
     let found: Vec<Match> = Vec.new()
     if !blood_mqtt.codec.is_valid_topic_name(name) { return found }
-    for i in 0u64..r.clients.len() {
-        let client = r.clients[i].client
-        let matched = false
-        let qos = 0u8
-        let keeps = false
-        for j in 0u64..r.clients[i].routes.len() {
-            let options = r.clients[i].routes[j].options
-            if client == publisher && (options & blood_mqtt.codec.NO_LOCAL) != 0u8 { continue }
-            if !r.clients[i].routes[j].valid || !levels_match(r.clients[i].routes[j].filter, name) { continue }
-            matched = true
-            if r.clients[i].routes[j].qos > qos { qos = r.clients[i].routes[j].qos }
-            if (options & blood_mqtt.codec.RETAIN_AS_PUBLISHED) != 0u8 { keeps = true }
+    let nodes = r.tree.matching(name)
+    // Only a client with filters in two places can turn up twice.
+    let overlapping = nodes.len() > 1u64
+    let place: std.Map<u64, u64> = std.Map.new()
+    for n in 0u64..nodes.len() {
+        let clients = r.tree.nodes[nodes[n]].subscribers.keys_view()
+        for c in 0u64..clients.len() {
+            let client = clients[c]
+            let .Some(subscribed) = r.tree.nodes[nodes[n]].subscribers.lookup(client) else { continue }
+            if client == publisher && (subscribed.options & blood_mqtt.codec.NO_LOCAL) != 0u8 { continue }
+            let keeps = (subscribed.options & blood_mqtt.codec.RETAIN_AS_PUBLISHED) != 0u8
+            if overlapping {
+                if place.lookup(client) is .Some(at) {
+                    if subscribed.qos > found[at].qos { found[at].qos = subscribed.qos }
+                    if keeps { found[at].retain_as_published = true }
+                    continue
+                }
+                place.insert(client, found.len())
+            }
+            found.push(Match { client, qos: subscribed.qos, retain_as_published: keeps })
         }
-        if matched { found.push(Match { client, qos, retain_as_published: keeps }) }
     }
     found
 }

@@ -66,7 +66,7 @@ fn keep_alive_loop(link: Link, stop: std.tasks.CancelSource) needs { std.tasks.T
             Action.Idle => {}
             // A full queue is fine: the writer is busy, and the expiry above
             // catches a stuck one.
-            Action.Ping => { let _ignored = link.acks.try_send(Ack.Ping) }
+            Action.Ping => { let _ignored = link.signals.try_send(Signal.Ping) }
             Action.Expired => { finish(End.KeepAliveExpired, link, stop) }
         }
     }

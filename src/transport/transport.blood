@@ -48,10 +48,15 @@ pub fn Inbox.len(inbox: Inbox) -> u64 {
     inbox.bytes.len() - inbox.start
 }
 
-/// Appends bytes the caller read itself, for a transport that must not wait.
-pub fn Inbox.push(mut inbox: Inbox, bytes: [u8]) {
+/// Drops what is already decoded, ahead of appending more.
+fn Inbox.compact(mut inbox: Inbox) {
     inbox.bytes.consume(inbox.start)
     inbox.start = 0u64
+}
+
+/// Appends bytes the caller read itself, for a transport that must not wait.
+pub fn Inbox.push(mut inbox: Inbox, bytes: [u8]) {
+    inbox.compact()
     inbox.bytes.push_bytes(bytes)
 }
 
@@ -65,8 +70,7 @@ pub fn Inbox.trim(mut inbox: Inbox) {
 
 /// Appends the next read to what is waiting.
 fn fill(mut inbox: Inbox) needs { Transport } fails { TransportError } {
-    inbox.bytes.consume(inbox.start)
-    inbox.start = 0u64
+    inbox.compact()
     if Transport.recv(mut inbox.bytes, READ_CHUNK)? == 0u64 {
         if inbox.len() > 0u64 { fail TransportError.Truncated }
         fail TransportError.Closed
@@ -89,13 +93,27 @@ pub fn recv_packet(mut inbox: Inbox, max_size: u64) -> blood_mqtt.codec.Packet
     fails { TransportError, blood_mqtt.codec.CodecError }
 {
     loop {
-        match blood_mqtt.codec.decode(inbox.bytes.view_of()[inbox.start..inbox.bytes.len()], max_size)? {
+        match move blood_mqtt.codec.decode(inbox.bytes.view_of()[inbox.start..inbox.bytes.len()], max_size)? {
             blood_mqtt.codec.Decoded.NeedMore => fill(mut inbox)?,
             blood_mqtt.codec.Decoded.Complete { packet, used } => {
                 inbox.start = inbox.start + used
-                return packet.clone()
+                return move packet
             }
         }
+    }
+}
+
+/// The next 3.1.1 packet, or `.None` once the connection has ended or sent bytes
+/// that are not MQTT.
+pub fn next_packet(mut inbox: Inbox, max_size: u64) -> Option<blood_mqtt.codec.Packet> needs { Transport } {
+    try {
+        Option.Some(recv_packet(mut inbox, max_size)?)
+    } catch {
+        TransportError.Closed
+        | TransportError.Truncated
+        | TransportError.TimedOut
+        | TransportError.Failed { .. } => Option.None,
+        blood_mqtt.codec.CodecError { fault } => Option.None,
     }
 }
 
@@ -121,11 +139,11 @@ pub struct Received {
 pub fn buffered_as(mut inbox: Inbox, max_size: u64, version: blood_mqtt.codec.Version) -> Option<Received>
     fails { blood_mqtt.codec.CodecError }
 {
-    match blood_mqtt.codec.decode_as(inbox.bytes.view_of()[inbox.start..inbox.bytes.len()], max_size, version)? {
+    match move blood_mqtt.codec.decode_as(inbox.bytes.view_of()[inbox.start..inbox.bytes.len()], max_size, version)? {
         blood_mqtt.codec.Framed.NeedMore => .None,
         blood_mqtt.codec.Framed.Complete { packet, extras, version: found, used } => {
             inbox.start = inbox.start + used
-            .Some(Received { packet: packet.clone(), extras: extras.clone(), version: found })
+            .Some(Received { packet: move packet, extras: move extras, version: found })
         }
     }
 }

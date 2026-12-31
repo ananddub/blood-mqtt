@@ -50,15 +50,27 @@ fn held_publish(
     blood_mqtt.codec.Publish { topic, payload, qos, retain, dup: false, packet_id: 0u16, properties }
 }
 
-/// Drops the flight that `packet_id` acknowledges.
+/// Drops the flight that `packet_id` acknowledges. PUBACKs mostly arrive in the
+/// order sent, so the search usually ends at the first flight.
 fn settle(mut session: blood_mqtt.session.MqttSession, mut flights: Vec<Flight>, packet_id: u16) {
-    Vec.drain_with(move std.mem.replace(mut flights, Vec.new_linear())) { move flight =>
+    for i in 0u64..flights.len() {
+        if blood_mqtt.session.packet_id_of(flights[i].pending) != packet_id { continue }
+        // `try_remove` keeps the rest in publish order, which resending needs.
+        let .Some(flight) = Vec.try_remove(mut flights, i) else { return }
         let Flight { pending, due_ns } = flight
         match blood_mqtt.session.ack(move pending, mut session, packet_id) {
             blood_mqtt.session.Acked.Delivered => {}
             blood_mqtt.session.Acked.NotMine { pending } => flights.push_linear(Flight { pending, due_ns }),
         }
+        return
     }
+}
+
+fn any_due(flights: Vec<Flight>, now: u64) -> bool {
+    for i in 0u64..flights.len() {
+        if now >= flights[i].due_ns { return true }
+    }
+    false
 }
 
 /// Resends every publish whose PUBACK is overdue. While `hold`, the PUBACK may
@@ -71,12 +83,16 @@ fn retry_overdue(
     hold: bool,
 ) -> Option<End> needs { blood_mqtt.transport.Transport } {
     let now = std.perf.now_ns()
+    if hold {
+        for i in 0u64..flights.len() { flights[i].due_ns = now + retry_ns }
+        return .None
+    }
+    // The list is only rebuilt when something has to be resent.
+    if !any_due(flights, now) { return .None }
     let problem: Option<End> = .None
     Vec.drain_with(move std.mem.replace(mut flights, Vec.new_linear())) { move flight =>
         let Flight { pending, due_ns } = flight
-        if hold {
-            flights.push_linear(Flight { pending, due_ns: now + retry_ns })
-        } else if now < due_ns || problem.is_some() {
+        if now < due_ns || problem.is_some() {
             flights.push_linear(Flight { pending, due_ns })
         } else {
             match blood_mqtt.session.retry(move pending, mut session) {
