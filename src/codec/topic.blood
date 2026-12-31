@@ -14,17 +14,26 @@ struct Marks {
     wildcard: bool,
 }
 
-/// Finds them all in one pass over `text`.
+/// Finds them all in one pass over `text`, 16 bytes at a time. All three are
+/// at most `+`, so a block with no byte that low is done in one test.
 fn marks_of(text: str) -> Marks {
+    let bytes: [u8] = text
+    let size = bytes.len()
     let nul = false
     let wildcard = false
-    for i in 0u64..text.len() {
-        let byte = text.byte(i)
-        // All three are at most `+`, so most bytes cost one comparison.
-        if byte <= PLUS {
-            if byte == NUL { nul = true }
-            if byte == PLUS || byte == HASH { wildcard = true }
+    let start = 0u64
+    while start < size {
+        // The last block is padded with 0xFF, which is above `+`.
+        let block = std.simd.u8x16.load_tail(bytes, start, 0xFFu8)
+        if std.simd.u8x16.in_range(block, NUL, PLUS).bitmask() != 0u16 {
+            let end: u64 = if size - start > 16u64 { start + 16u64 } else { size }
+            for i in start..end {
+                let byte = bytes[i]
+                if byte == NUL { nul = true }
+                if byte == PLUS || byte == HASH { wildcard = true }
+            }
         }
+        start = start + 16u64
     }
     Marks { nul, wildcard }
 }

@@ -1,0 +1,171 @@
+// Codec hot paths. Run: blood bench -k bench_codec
+//
+// Inputs are built before the timed loop. Strings are read from a `Vec` at a
+// `black_box` index, and wire bytes sliced to a `black_box` length, so the
+// compiler cannot work an answer out ahead of time.
+namespace blood_mqtt.codec
+
+/// 27 bytes, a typical topic name.
+const BENCH_TOPIC: str = "sensors/room-12/temperature"
+const BENCH_LIMIT: u64 = 1_048_576u64
+
+fn bench_properties() -> Vec<Property> {
+    [Property.MessageExpiry { seconds: 60u32 }, Property.ContentType { value: "application/json" }]
+}
+
+/// A QoS 0 PUBLISH as it arrives from the network.
+fn bench_wire(payload_size: u64, version: Version, properties: [Property]) -> Vec<u8> {
+    let payload: Vec<u8> = Vec.filled(payload_size, 0x41u8)
+    let out = std.bytes.Bytes.new()
+    let written = try {
+        push_publish_qos0(mut out, BENCH_TOPIC, payload.view_of(), false, version, properties, BENCH_LIMIT)?
+    } catch {
+        CodecError { fault } => false,
+    }
+    assert written
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The bytes `decode` used; 0 if it did not produce a packet.
+fn bench_used_311(input: [u8]) -> u64 {
+    try {
+        match decode(input, BENCH_LIMIT)? {
+            Decoded.NeedMore => 0u64,
+            Decoded.Complete { packet, used } => used,
+        }
+    } catch {
+        CodecError { fault } => 0u64,
+    }
+}
+
+fn bench_used_5(input: [u8]) -> u64 {
+    try {
+        match decode_as(input, BENCH_LIMIT, Version.V5)? {
+            Framed.NeedMore => 0u64,
+            Framed.Complete { packet, extras, version, used } => used,
+        }
+    } catch {
+        CodecError { fault } => 0u64,
+    }
+}
+
+fn bench_decode_311(mut b: std.perf.Bencher, payload_size: u64) -> u64 {
+    let wire = bench_wire(payload_size, Version.V311, [])
+    assert bench_used_311(wire.view_of()) == wire.len()
+    let total = 0u64
+    while b.step() {
+        total = total.wrapping_add(bench_used_311(wire.view_of()[0u64..wire.len().black_box()]))
+    }
+    total
+}
+
+fn bench_decode_5(mut b: std.perf.Bencher, payload_size: u64, move properties: Vec<Property>) -> u64 {
+    let wire = bench_wire(payload_size, Version.V5, properties.view_of())
+    assert bench_used_5(wire.view_of()) == wire.len()
+    let total = 0u64
+    while b.step() {
+        total = total.wrapping_add(bench_used_5(wire.view_of()[0u64..wire.len().black_box()]))
+    }
+    total
+}
+
+pub fn bench_codec_decode_publish_311_64b(mut b: std.perf.Bencher) -> u64 {
+    bench_decode_311(mut b, 64u64)
+}
+
+pub fn bench_codec_decode_publish_311_1k(mut b: std.perf.Bencher) -> u64 {
+    bench_decode_311(mut b, 1024u64)
+}
+
+pub fn bench_codec_decode_publish_5_64b(mut b: std.perf.Bencher) -> u64 {
+    bench_decode_5(mut b, 64u64, [])
+}
+
+pub fn bench_codec_decode_publish_5_1k(mut b: std.perf.Bencher) -> u64 {
+    bench_decode_5(mut b, 1024u64, [])
+}
+
+pub fn bench_codec_decode_publish_5_props_64b(mut b: std.perf.Bencher) -> u64 {
+    bench_decode_5(mut b, 64u64, bench_properties())
+}
+
+/// The length of one encoded packet; 0 if it was not encoded.
+fn bench_encoded(topic: str, payload: [u8], version: Version, properties: [Property], expiry: Option<u32>) -> u64 {
+    try {
+        match encode_publish_qos0(topic, payload, false, version, properties, expiry, BENCH_LIMIT)? {
+            Option.Some(wire) => wire.len(),
+            Option.None => 0u64,
+        }
+    } catch {
+        CodecError { fault } => 0u64,
+    }
+}
+
+fn bench_encode(
+    mut b: std.perf.Bencher,
+    payload_size: u64,
+    version: Version,
+    move properties: Vec<Property>,
+    expiry: Option<u32>,
+) -> u64 {
+    let payload: Vec<u8> = Vec.filled(payload_size, 0x41u8)
+    assert bench_encoded(BENCH_TOPIC, payload.view_of(), version, properties.view_of(), expiry) > payload_size
+    let topics: Vec<str> = [BENCH_TOPIC.clone()]
+    let total = 0u64
+    while b.step() {
+        let body = payload.view_of()[0u64..payload.len().black_box()]
+        total = total.wrapping_add(bench_encoded(topics[0u64.black_box()], body, version, properties.view_of(), expiry))
+    }
+    total
+}
+
+pub fn bench_codec_encode_publish_qos0_311_64b(mut b: std.perf.Bencher) -> u64 {
+    bench_encode(mut b, 64u64, Version.V311, [], .None)
+}
+
+pub fn bench_codec_encode_publish_qos0_311_1k(mut b: std.perf.Bencher) -> u64 {
+    bench_encode(mut b, 1024u64, Version.V311, [], .None)
+}
+
+pub fn bench_codec_encode_publish_qos0_5_64b(mut b: std.perf.Bencher) -> u64 {
+    bench_encode(mut b, 64u64, Version.V5, [], .None)
+}
+
+pub fn bench_codec_encode_publish_qos0_5_props_64b(mut b: std.perf.Bencher) -> u64 {
+    bench_encode(mut b, 64u64, Version.V5, bench_properties(), .Some(30u32))
+}
+
+pub fn bench_codec_topic_name(mut b: std.perf.Bencher) -> u64 {
+    let topics: Vec<str> = [BENCH_TOPIC.clone()]
+    let valid = 0u64
+    while b.step() {
+        if is_valid_topic_name(topics[0u64.black_box()]) { valid = valid.wrapping_add(1u64.black_box()) }
+    }
+    valid
+}
+
+pub fn bench_codec_topic_filter(mut b: std.perf.Bencher) -> u64 {
+    let filters: Vec<str> = ["sensors/+/temperature/#"]
+    let valid = 0u64
+    while b.step() {
+        if is_valid_topic_filter(filters[0u64.black_box()]) { valid = valid.wrapping_add(1u64.black_box()) }
+    }
+    valid
+}
+
+pub fn bench_codec_topic_shared_filter(mut b: std.perf.Bencher) -> u64 {
+    let filters: Vec<str> = ["$$share/workers/sensors/+/temperature"]
+    let size = 0u64
+    while b.step() {
+        let found = try {
+            match parse_shared_filter(filters[0u64.black_box()])? {
+                Option.Some(shared) => shared.filter.len(),
+                Option.None => 0u64,
+            }
+        } catch {
+            CodecError { fault } => 0u64,
+        }
+        size = size.wrapping_add(found.black_box())
+    }
+    size
+}

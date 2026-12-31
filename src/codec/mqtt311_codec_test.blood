@@ -277,3 +277,26 @@ test "codec: topic names and filters refuse bad characters" {
     assert !is_valid_topic_filter("a/+b")
     assert !is_valid_topic_filter("#/")
 }
+
+test "codec: the block scan sees a marked byte at every position" {
+    let marks: Vec<str> = ["+", "#", "\0"]
+    for size in 0u64..40u64 {
+        let plain: str = ""
+        for i in 0u64..size { plain.push("a") }
+        assert !marks_of(plain).nul && !marks_of(plain).wildcard
+        for at in 0u64..size {
+            for m in 0u64..marks.len() {
+                let text: str = ""
+                for i in 0u64..size {
+                    if i == at { text.push(marks[m]) } else { text.push("a") }
+                }
+                let found = marks_of(text)
+                assert found.wildcard == (m < 2u64)
+                assert found.nul == (m == 2u64)
+            }
+        }
+    }
+    // Bytes below `+` that are allowed, and bytes above 0x7F.
+    assert is_valid_topic_name("a topic $$with (odd) bytes & an accent é, past one block")
+    assert !is_valid_topic_name("éééééééééééééééééééé/+")
+}

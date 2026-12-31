@@ -160,3 +160,46 @@ test "codec: encode_publish_qos0 rewrites the expiry and keeps to the limit" {
     assert same(wire, wanted)
     assert encode_publish_qos0("t", [0x68u8], false, Version.V5, properties.view_of(), .None, 11u64)?.is_none()
 }
+
+test "mqtt 5.0: codec: every property is sized as it is written" {
+    let properties: Vec<Property> = [
+        Property.PayloadFormat { value: 1u8 }, Property.MessageExpiry { seconds: 1u32 },
+        Property.ContentType { value: "c" }, Property.ResponseTopic { value: "r" },
+        Property.CorrelationData { value: [1u8, 2u8] }, Property.SubscriptionIdentifier { value: 16384u64 },
+        Property.SessionExpiry { seconds: 1u32 }, Property.AssignedClientId { value: "id" },
+        Property.ServerKeepAlive { seconds: 1u16 }, Property.AuthenticationMethod { value: "m" },
+        Property.AuthenticationData { value: [3u8] }, Property.RequestProblemInfo { value: 1u8 },
+        Property.WillDelay { seconds: 1u32 }, Property.RequestResponseInfo { value: 1u8 },
+        Property.ResponseInformation { value: "info" }, Property.ServerReference { value: "s" },
+        Property.ReasonString { value: "why" }, Property.ReceiveMaximum { value: 1u16 },
+        Property.TopicAliasMaximum { value: 1u16 }, Property.TopicAlias { value: 1u16 },
+        Property.MaximumQos { value: 1u8 }, Property.RetainAvailable { value: 1u8 },
+        Property.UserProperty { name: "k", value: "value" }, Property.MaximumPacketSize { value: 1u32 },
+        Property.WildcardAvailable { value: 1u8 }, Property.SubscriptionIdAvailable { value: 1u8 },
+        Property.SharedAvailable { value: 1u8 },
+    ]
+    assert properties.len() == 27u64
+    for i in 0u64..properties.len() {
+        let one: Vec<Property> = [properties[i].clone()]
+        let out = std.bytes.Bytes.new()
+        write_properties(mut out, one.view_of(), .None)?
+        assert out.len() == property_size(properties[i])?
+    }
+}
+
+test "mqtt 5.0: codec: a property that cannot be written leaves the output untouched" {
+    let properties: Vec<Property> = [
+        Property.PayloadFormat { value: 1u8 },
+        Property.ContentType { value: "a\0b" },
+    ]
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x7Fu8)
+    let refused = try {
+        let _fits = push_publish_qos0(mut out, "t", [1u8], false, Version.V5, properties.view_of(), 4096u64)?
+        false
+    } catch {
+        CodecError { fault } => true,
+    }
+    assert refused
+    assert out.len() == 1u64
+}

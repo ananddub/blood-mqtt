@@ -130,55 +130,114 @@ fn check_properties(properties: [Property], place: u8) fails { CodecError } {
     }
 }
 
-/// The length of the list, then each property.
-fn push_properties(mut out: std.bytes.Bytes, properties: [Property], place: u8) fails { CodecError } {
-    push_properties_expiring(mut out, properties, place, Option.None)?
+/// The bytes a string or binary value takes, its 2-byte length included.
+fn text_size(text: str) -> u64 fails { CodecError } {
+    check_string(text)?
+    2u64 + text.len()
 }
 
-/// `push_properties`, writing `expiry` (if given) as the message expiry.
-fn push_properties_expiring(mut out: std.bytes.Bytes, properties: [Property], place: u8, expiry: Option<u32>) fails { CodecError } {
+fn binary_size(data: [u8]) -> u64 fails { CodecError } {
+    if data.len() > 65535u64 { fail CodecError { fault: Fault.TooLarge } }
+    2u64 + data.len()
+}
+
+/// The bytes one property takes, its id included. Fails for a value that
+/// cannot be written.
+fn property_size(property: Property) -> u64 fails { CodecError } {
+    let value_size: u64 = match property {
+        Property.PayloadFormat { value } => 1u64,
+        Property.RequestProblemInfo { value } => 1u64,
+        Property.RequestResponseInfo { value } => 1u64,
+        Property.MaximumQos { value } => 1u64,
+        Property.RetainAvailable { value } => 1u64,
+        Property.WildcardAvailable { value } => 1u64,
+        Property.SubscriptionIdAvailable { value } => 1u64,
+        Property.SharedAvailable { value } => 1u64,
+        Property.ServerKeepAlive { seconds } => 2u64,
+        Property.ReceiveMaximum { value } => 2u64,
+        Property.TopicAliasMaximum { value } => 2u64,
+        Property.TopicAlias { value } => 2u64,
+        Property.MessageExpiry { seconds } => 4u64,
+        Property.SessionExpiry { seconds } => 4u64,
+        Property.WillDelay { seconds } => 4u64,
+        Property.MaximumPacketSize { value } => 4u64,
+        Property.SubscriptionIdentifier { value } => {
+            if value > MAX_REMAINING_LENGTH { fail CodecError { fault: Fault.TooLarge } }
+            varint_size(value)
+        }
+        Property.ContentType { value } => text_size(value)?,
+        Property.ResponseTopic { value } => text_size(value)?,
+        Property.AssignedClientId { value } => text_size(value)?,
+        Property.AuthenticationMethod { value } => text_size(value)?,
+        Property.ResponseInformation { value } => text_size(value)?,
+        Property.ServerReference { value } => text_size(value)?,
+        Property.ReasonString { value } => text_size(value)?,
+        Property.CorrelationData { value } => binary_size(value)?,
+        Property.AuthenticationData { value } => binary_size(value)?,
+        Property.UserProperty { name, value } => text_size(name)? + text_size(value)?,
+    }
+    1u64 + value_size
+}
+
+/// Checks the list and adds up its bytes, without the length in front. After
+/// this, writing the list cannot fail, so it can go straight into the output.
+fn properties_length(properties: [Property], place: u8) -> u64 fails { CodecError } {
     check_properties(properties, place)?
-    let list = std.bytes.Bytes.new()
+    let length = 0u64
     for i in 0u64..properties.len() {
-        list.push_byte(property_id(properties[i]))
+        length = length + property_size(properties[i])?
+    }
+    length
+}
+
+/// Each property, for a list `properties_length` has passed. `expiry`, if
+/// given, is written as the seconds of a message expiry.
+fn write_properties(mut out: std.bytes.Bytes, properties: [Property], expiry: Option<u32>) fails { CodecError } {
+    for i in 0u64..properties.len() {
+        out.push_byte(property_id(properties[i]))
         match properties[i] {
-            Property.PayloadFormat { value } => list.push_byte(value),
-            Property.RequestProblemInfo { value } => list.push_byte(value),
-            Property.RequestResponseInfo { value } => list.push_byte(value),
-            Property.MaximumQos { value } => list.push_byte(value),
-            Property.RetainAvailable { value } => list.push_byte(value),
-            Property.WildcardAvailable { value } => list.push_byte(value),
-            Property.SubscriptionIdAvailable { value } => list.push_byte(value),
-            Property.SharedAvailable { value } => list.push_byte(value),
-            Property.ServerKeepAlive { seconds } => list.push_u16_be(seconds),
-            Property.ReceiveMaximum { value } => list.push_u16_be(value),
-            Property.TopicAliasMaximum { value } => list.push_u16_be(value),
-            Property.TopicAlias { value } => list.push_u16_be(value),
+            Property.PayloadFormat { value } => out.push_byte(value),
+            Property.RequestProblemInfo { value } => out.push_byte(value),
+            Property.RequestResponseInfo { value } => out.push_byte(value),
+            Property.MaximumQos { value } => out.push_byte(value),
+            Property.RetainAvailable { value } => out.push_byte(value),
+            Property.WildcardAvailable { value } => out.push_byte(value),
+            Property.SubscriptionIdAvailable { value } => out.push_byte(value),
+            Property.SharedAvailable { value } => out.push_byte(value),
+            Property.ServerKeepAlive { seconds } => out.push_u16_be(seconds),
+            Property.ReceiveMaximum { value } => out.push_u16_be(value),
+            Property.TopicAliasMaximum { value } => out.push_u16_be(value),
+            Property.TopicAlias { value } => out.push_u16_be(value),
             Property.MessageExpiry { seconds } => {
                 let written: u32 = if expiry is .Some(left) { left } else { seconds }
-                list.push_u32_be(written)
+                out.push_u32_be(written)
             }
-            Property.SessionExpiry { seconds } => list.push_u32_be(seconds),
-            Property.WillDelay { seconds } => list.push_u32_be(seconds),
-            Property.MaximumPacketSize { value } => list.push_u32_be(value),
-            Property.SubscriptionIdentifier { value } => push_varint(mut list, value)?,
-            Property.ContentType { value } => push_string(mut list, value)?,
-            Property.ResponseTopic { value } => push_string(mut list, value)?,
-            Property.AssignedClientId { value } => push_string(mut list, value)?,
-            Property.AuthenticationMethod { value } => push_string(mut list, value)?,
-            Property.ResponseInformation { value } => push_string(mut list, value)?,
-            Property.ServerReference { value } => push_string(mut list, value)?,
-            Property.ReasonString { value } => push_string(mut list, value)?,
-            Property.CorrelationData { value } => push_binary(mut list, value)?,
-            Property.AuthenticationData { value } => push_binary(mut list, value)?,
+            Property.SessionExpiry { seconds } => out.push_u32_be(seconds),
+            Property.WillDelay { seconds } => out.push_u32_be(seconds),
+            Property.MaximumPacketSize { value } => out.push_u32_be(value),
+            Property.SubscriptionIdentifier { value } => push_varint(mut out, value)?,
+            Property.ContentType { value } => push_string(mut out, value)?,
+            Property.ResponseTopic { value } => push_string(mut out, value)?,
+            Property.AssignedClientId { value } => push_string(mut out, value)?,
+            Property.AuthenticationMethod { value } => push_string(mut out, value)?,
+            Property.ResponseInformation { value } => push_string(mut out, value)?,
+            Property.ServerReference { value } => push_string(mut out, value)?,
+            Property.ReasonString { value } => push_string(mut out, value)?,
+            Property.CorrelationData { value } => push_binary(mut out, value)?,
+            Property.AuthenticationData { value } => push_binary(mut out, value)?,
             Property.UserProperty { name, value } => {
-                push_string(mut list, name)?
-                push_string(mut list, value)?
+                push_string(mut out, name)?
+                push_string(mut out, value)?
             }
         }
     }
-    push_varint(mut out, list.len())?
-    out.push_bytes(list.view_of())
+}
+
+/// The length of the list, then each property.
+fn push_properties(mut out: std.bytes.Bytes, properties: [Property], place: u8) fails { CodecError } {
+    let length = properties_length(properties, place)?
+    push_varint(mut out, length)?
+    write_properties(mut out, properties, Option.None)?
 }
 
 fn read_property(mut r: Reader, body: [u8]) -> Property fails { CodecError } {
