@@ -174,13 +174,13 @@ test "mqtt 5.0: broker: subscription options, refusals and UNSUBACK codes" {
 
     let wanted: Vec<blood_mqtt.codec.Subscription> = [
         blood_mqtt.codec.Subscription { filter: "own/#", qos: 1u8 },
-        blood_mqtt.codec.Subscription { filter: "$$share/g/t", qos: 1u8 },
+        blood_mqtt.codec.Subscription { filter: "$$share/+/t", qos: 1u8 },
     ]
     let extras = blood_mqtt.codec.Extras {
         options: [blood_mqtt.codec.NO_LOCAL | blood_mqtt.codec.RETAIN_NEVER, 0u8],
     }
     let codes = broker.subscribe_as(conn, 1u16, wanted, extras) ?? Vec.new()
-    assert codes.len() == 2u64 && codes[0u64] == 1u8 && codes[1u64] == blood_mqtt.codec.REASON_SHARED_NOT_SUPPORTED
+    assert codes.len() == 2u64 && codes[0u64] == 1u8 && codes[1u64] == blood_mqtt.codec.REASON_TOPIC_FILTER_INVALID
     let _suback = take5(inbox)
     // Retain Handling 2: nothing retained is replayed.
     assert nothing(inbox)

@@ -71,7 +71,7 @@ fn decode_publish(mut r: Reader, body: [u8], flags: u8, version: Version) -> Pub
     if qos > 0u8 { packet_id = read_packet_id(mut r, body)? }
     let properties: Vec<Property> = Vec.new()
     if version.is_v5() { properties = read_properties(mut r, body, IN_PUBLISH)? }
-    let aliased = topic.is_empty() && has_topic_alias(properties)
+    let aliased = topic.is_empty() && topic_alias(properties).is_some()
     malformed_unless(aliased || is_valid_topic_name(topic))?
     let payload = read_exact(mut r, body, left(r, body))?
 
@@ -85,12 +85,12 @@ fn decode_subscriptions(mut r: Reader, body: [u8], version: Version) -> (Vec<Sub
     let options: Vec<u8> = Vec.new()
     loop {
         let filter = read_string(mut r, body)?
-        // Shared subscriptions are well-formed; a server may refuse them.
-        malformed_unless(is_valid_topic_filter(filter))?
         let byte = read_u8(mut r, body)?
         let qos: u8 = if version.is_v5() { byte & 0x03u8 } else { byte }
         let extra = byte - qos
         malformed_unless(qos <= 2u8 && is_valid_options(extra))?
+        // Shared subscriptions are well-formed; a server may refuse them.
+        check_filter(filter, version, extra)?
         subscriptions.push(Subscription { filter, qos })
         options.push(extra)
         if left(r, body) == 0u64 { break }
@@ -98,11 +98,11 @@ fn decode_subscriptions(mut r: Reader, body: [u8], version: Version) -> (Vec<Sub
     (subscriptions, options)
 }
 
-fn decode_filters(mut r: Reader, body: [u8]) -> Vec<str> fails { CodecError } {
+fn decode_filters(mut r: Reader, body: [u8], version: Version) -> Vec<str> fails { CodecError } {
     let filters: Vec<str> = Vec.new()
     loop {
         let filter = read_string(mut r, body)?
-        malformed_unless(is_valid_topic_filter(filter))?
+        check_filter(filter, version, 0u8)?
         filters.push(filter)
         if left(r, body) == 0u64 { break }
     }
@@ -192,7 +192,7 @@ fn decode_body(first: u8, body: [u8], wanted_version: Version, any_level: bool) 
         10u8 => {
             let packet_id = read_packet_id(mut r, body)?
             if v5 { extras.properties = read_properties(mut r, body, IN_UNSUBSCRIBE)? }
-            Packet.Unsubscribe { packet_id, filters: decode_filters(mut r, body)? }
+            Packet.Unsubscribe { packet_id, filters: decode_filters(mut r, body, version)? }
         }
         11u8 => {
             let packet_id = read_packet_id(mut r, body)?

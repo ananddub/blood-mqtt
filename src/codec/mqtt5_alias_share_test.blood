@@ -1,0 +1,107 @@
+// Topic aliases and shared subscription filters. Run: blood test -k "mqtt 5.0: codec"
+namespace blood_mqtt.codec
+
+fn aliased(topic: str, alias: u16) -> Publish {
+    Publish {
+        topic: topic.clone(), payload: [0x68u8], qos: 0u8, retain: false, dup: false, packet_id: 0u16,
+        properties: [Property.TopicAlias { value: alias }],
+    }
+}
+
+fn parts(text: str) -> str {
+    try {
+        let .Some(shared) = parse_shared_filter(text)? else { return "plain" }
+        shared.group.concat("|").concat(shared.filter)
+    } catch {
+        CodecError { fault } => "bad",
+    }
+}
+
+fn subscribing(filter: str) -> Packet {
+    Packet.Subscribe { packet_id: 1u16, subscriptions: [Subscription { filter: filter.clone(), qos: 0u8 }] }
+}
+
+/// Whether encoding `packet` for `version` fails.
+fn unencodable(packet: Packet, version: Version, move extras: Extras) -> bool {
+    try {
+        let _wire = encode_as(packet, version, extras)?
+        false
+    } catch {
+        CodecError { fault } => true,
+    }
+}
+
+test "mqtt 5.0: codec: topic alias stands in for an empty topic" {
+    let wire: Vec<u8> = [0x30u8, 7u8, 0u8, 0u8, 3u8, 0x23u8, 0u8, 5u8, 0x68u8]
+    assert encodes_to(Packet.Publish { publish: aliased("", 5u16) }, Extras {}, wire)
+    assert round_trips(Packet.Publish { publish: aliased("", 5u16) }, Extras {})
+    assert round_trips(Packet.Publish { publish: aliased("a/b", 5u16) }, Extras {})
+
+    let properties: Vec<Property> = [Property.TopicAlias { value: 5u16 }]
+    let borrowed = encode_publish_qos0("", [0x68u8], false, Version.V5, properties.view_of(), .None, 64u64)?
+    let .Some(bytes) = borrowed else {
+        assert false
+        return
+    }
+    assert same(bytes, wire)
+    let out = std.bytes.Bytes.new()
+    assert push_publish_qos0(mut out, "", [0x68u8], false, Version.V5, properties.view_of(), 64u64)?
+    assert same(out.view_of(), wire)
+}
+
+test "mqtt 5.0: codec: topic alias is refused where it may not be" {
+    // Alias 0, no alias beside an empty topic, and two aliases.
+    assert refused5([0x30u8, 7u8, 0u8, 0u8, 3u8, 0x23u8, 0u8, 0u8, 0x68u8])
+    assert refused5([0x30u8, 4u8, 0u8, 0u8, 0u8, 0x68u8])
+    assert refused5([0x30u8, 9u8, 0u8, 0u8, 6u8, 0x23u8, 0u8, 1u8, 0x23u8, 0u8, 2u8])
+    assert unencodable(Packet.Publish { publish: aliased("", 5u16) }, Version.V311, Extras {})
+    assert unencodable(Packet.Publish { publish: aliased("", 0u16) }, Version.V5, Extras {})
+}
+
+test "mqtt 5.0: codec: topic alias maximum travels in CONNACK" {
+    let extras = Extras { properties: [Property.TopicAliasMaximum { value: 10u16 }] }
+    let wire = encode_as(Packet.Connack { session_present: false, return_code: 0u8 }, Version.V5, extras)?
+    assert same(wire, [0x20u8, 6u8, 0u8, 0u8, 3u8, 0x22u8, 0u8, 10u8])
+    match decode_as(wire, LIMIT, Version.V5)? {
+        Framed.NeedMore => assert false,
+        Framed.Complete { packet, extras: found, version, used } => {
+            assert topic_alias_maximum(found.properties.view_of()) == 10u16
+            assert topic_alias(found.properties.view_of()).is_none()
+        }
+    }
+    assert topic_alias_maximum([]) == 0u16
+}
+
+test "mqtt 5.0: codec: shared filters are split into group and filter" {
+    assert parts("$$share/g/a/b") == "g|a/b"
+    assert parts("$$share/workers/+/temp/#") == "workers|+/temp/#"
+    assert parts("$$share/g//") == "g|/"
+    assert parts("a/b") == "plain"
+    assert parts("$$share") == "plain"
+    assert parts("$$SYS/x") == "plain"
+    assert parts("$$share/") == "bad"
+    assert parts("$$share/g") == "bad"
+    assert parts("$$share/g/") == "bad"
+    assert parts("$$share//a") == "bad"
+    assert parts("$$share/+/a") == "bad"
+    assert parts("$$share/g#/a") == "bad"
+    assert parts("$$share/g/a/#/b") == "bad"
+}
+
+test "mqtt 5.0: codec: SUBSCRIBE and UNSUBSCRIBE check shared filters" {
+    assert round_trips(subscribing("$$share/g/t"), Extras {})
+    assert unencodable(subscribing("$$share//t"), Version.V5, Extras {})
+    assert unencodable(subscribing("$$share/g/t"), Version.V5, Extras { options: [NO_LOCAL] })
+    let filters: Vec<str> = ["$$share/g"]
+    assert unencodable(Packet.Unsubscribe { packet_id: 1u16, filters }, Version.V5, Extras {})
+    // SUBSCRIBE "$$share//t", then "$$share/g/t" with NO_LOCAL.
+    assert refused5([0x82u8, 15u8, 0u8, 1u8, 0u8, 0u8, 9u8,
+        0x24u8, 0x73u8, 0x68u8, 0x61u8, 0x72u8, 0x65u8, 0x2Fu8, 0x2Fu8, 0x74u8, 0u8])
+    assert refused5([0x82u8, 16u8, 0u8, 1u8, 0u8, 0u8, 10u8,
+        0x24u8, 0x73u8, 0x68u8, 0x61u8, 0x72u8, 0x65u8, 0x2Fu8, 0x67u8, 0x2Fu8, 0x74u8, 0x04u8])
+    // Without NO_LOCAL the same bytes are accepted.
+    assert !refused5([0x82u8, 16u8, 0u8, 1u8, 0u8, 0u8, 10u8,
+        0x24u8, 0x73u8, 0x68u8, 0x61u8, 0x72u8, 0x65u8, 0x2Fu8, 0x67u8, 0x2Fu8, 0x74u8, 0u8])
+    // 3.1.1 has no shared subscriptions: the same text is an ordinary filter.
+    assert !unencodable(subscribing("$$share//t"), Version.V311, Extras {})
+}

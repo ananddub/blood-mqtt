@@ -57,11 +57,13 @@ pub fn Broker.subscribe_as(
         let filter = subscriptions[n].filter
         let refusal: Option<u8> = if v5 && with_identifier {
             .Some(blood_mqtt.codec.REASON_SUBSCRIPTION_IDS_NOT_SUPPORTED)
-        } else if v5 && filter.starts_with("$$share/") {
-            .Some(blood_mqtt.codec.REASON_SHARED_NOT_SUPPORTED)
-        } else if !blood_mqtt.codec.is_valid_topic_filter(filter) {
+        } else if !blood_mqtt.codec.is_valid_topic_filter(filter)
+            // A shared subscription must name its group, and cannot ask for No Local.
+            || (filter.starts_with("$$share/") && (share_name(filter).is_none()
+                || (v5 && !extras.options.is_empty() && (extras.options[n] & blood_mqtt.codec.NO_LOCAL) != 0u8)))
+        {
             .Some(if v5 { blood_mqtt.codec.REASON_TOPIC_FILTER_INVALID } else { blood_mqtt.codec.SUBACK_FAILURE })
-        } else if !may_subscribe(b, i, filter) {
+        } else if !may_subscribe(b, i, if share_name(filter) is .Some(share) { share.filter.clone() } else { filter.clone() }) {
             .Some(if v5 { blood_mqtt.codec.REASON_NOT_AUTHORIZED } else { blood_mqtt.codec.SUBACK_FAILURE })
         } else {
             .None
@@ -76,7 +78,9 @@ pub fn Broker.subscribe_as(
         let existed = b.router.subscribe_with(key, filter, qos, options)
         b.targets.clear()
         codes.push(qos)
-        let wanted = (options & blood_mqtt.codec.RETAIN_NEVER) == 0u8
+        b.changed = true
+        // Retained messages are not sent to shared subscriptions.
+        let wanted = share_name(filter).is_none() && (options & blood_mqtt.codec.RETAIN_NEVER) == 0u8
             && !(existed && (options & blood_mqtt.codec.RETAIN_IF_NEW) != 0u8)
         replay.push(wanted)
     }
@@ -105,6 +109,7 @@ pub fn Broker.unsubscribe(mut b: Broker, conn: u64, packet_id: u16, filters: [st
     let reason_codes: Vec<u8> = Vec.new()
     for n in 0u64..filters.len() {
         let existed = b.router.unsubscribe(key, filters[n])
+        b.changed = true
         b.targets.clear()
         reason_codes.push(if existed { blood_mqtt.codec.REASON_SUCCESS } else { blood_mqtt.codec.REASON_NO_SUBSCRIPTION_EXISTED })
     }
@@ -130,51 +135,62 @@ fn answer_publish(mut b: Broker, conn: u64, qos: u8, packet_id: u16, reason: u8)
     }
 }
 
+/// A PUBLISH from session `i`, its topic alias resolved.
+fn accept_publish(mut b: Broker, conn: u64, i: u64, publish: blood_mqtt.codec.Publish) -> Next {
+    let v5 = b.sessions[i].version.is_v5()
+    if publish.qos > 2u8 { return b.reject(conn, blood_mqtt.codec.REASON_QOS_NOT_SUPPORTED) }
+    b.tally.messages_in = b.tally.messages_in + 1u64
+    // A QoS 2 publish sent again before its PUBREL was routed already.
+    if publish.qos == 2u8 && b.sessions[i].awaiting_rel.contains(publish.packet_id) {
+        return answer_publish(mut b, conn, 2u8, publish.packet_id, 0u8)
+    }
+    if b.config.publish_rate > 0u64 && !b.sessions[i].bucket.take(1u64, std.perf.now_ns()) {
+        return b.reject(conn, REASON_MESSAGE_RATE_TOO_HIGH)
+    }
+    if publish.qos == 2u8 && b.sessions[i].awaiting_rel.len() >= b.config.max_awaiting_rel {
+        // 3.1.1 has no way to refuse one message.
+        if !v5 { return Next.Violation }
+        return answer_publish(mut b, conn, 2u8, publish.packet_id, blood_mqtt.codec.REASON_QUOTA_EXCEEDED)
+    }
+    if !may(b, i, AclAccess.Write, publish.topic) && blood_mqtt.codec.is_valid_topic_name(publish.topic) {
+        // 3.1.1 acknowledges and drops; 5.0 is told why.
+        if publish.qos == 0u8 { return Next.Continue }
+        let reason: u8 = if v5 { blood_mqtt.codec.REASON_NOT_AUTHORIZED } else { 0u8 }
+        return answer_publish(mut b, conn, publish.qos, publish.packet_id, reason)
+    }
+    let publisher = b.sessions[i].key
+    let reached: Option<u64> = try {
+        let fanout = publish_from(mut b, publisher, publish)?
+        Option.Some(fanout.queued + fanout.dropped)
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => Option.None,
+    }
+    let .Some(subscribers) = reached else { return b.reject(conn, blood_mqtt.codec.REASON_PROTOCOL_ERROR) }
+    if publish.qos == 0u8 { return Next.Continue }
+    // Publishing may have moved the sessions.
+    if publish.qos == 2u8 {
+        let .Some(at) = session_keyed(b, publisher) else { return Next.Violation }
+        b.sessions[at].awaiting_rel.insert(publish.packet_id)
+        b.changed = true
+    }
+    let reason: u8 = if subscribers == 0u64 { blood_mqtt.codec.REASON_NO_MATCHING_SUBSCRIBERS } else { 0u8 }
+    answer_publish(mut b, conn, publish.qos, publish.packet_id, reason)
+}
+
 /// Acts on one packet received after CONNECT.
 pub fn Broker.handle_as(mut b: Broker, conn: u64, packet: blood_mqtt.codec.Packet, extras: blood_mqtt.codec.Extras) -> Next {
     let .Some(i) = session_on(b, conn) else { return Next.Violation }
     let v5 = b.sessions[i].version.is_v5()
     match packet {
-        blood_mqtt.codec.Packet.Publish { publish } => {
-            // No alias was offered (Topic Alias Maximum is 0).
-            if publish.topic.is_empty() { return b.reject(conn, blood_mqtt.codec.REASON_TOPIC_ALIAS_INVALID) }
-            if publish.qos > 2u8 { return b.reject(conn, blood_mqtt.codec.REASON_QOS_NOT_SUPPORTED) }
-            b.tally.messages_in = b.tally.messages_in + 1u64
-            // A QoS 2 publish sent again before its PUBREL was routed already.
-            if publish.qos == 2u8 && b.sessions[i].awaiting_rel.contains(publish.packet_id) {
-                return answer_publish(mut b, conn, 2u8, publish.packet_id, 0u8)
+        blood_mqtt.codec.Packet.Publish { publish } => match resolve_alias(mut b, i, publish) {
+            Aliased.AsSent => accept_publish(mut b, conn, i, publish),
+            Aliased.Named(topic) => {
+                let named = publish.clone()
+                named.topic = topic.clone()
+                accept_publish(mut b, conn, i, named)
             }
-            if b.config.publish_rate > 0u64 && !b.sessions[i].bucket.take(1u64, std.perf.now_ns()) {
-                return b.reject(conn, REASON_MESSAGE_RATE_TOO_HIGH)
-            }
-            if publish.qos == 2u8 && b.sessions[i].awaiting_rel.len() >= b.config.max_awaiting_rel {
-                // 3.1.1 has no way to refuse one message.
-                if !v5 { return Next.Violation }
-                return answer_publish(mut b, conn, 2u8, publish.packet_id, blood_mqtt.codec.REASON_QUOTA_EXCEEDED)
-            }
-            if !may(b, i, AclAccess.Write, publish.topic) && blood_mqtt.codec.is_valid_topic_name(publish.topic) {
-                // 3.1.1 acknowledges and drops; 5.0 is told why.
-                if publish.qos == 0u8 { return Next.Continue }
-                let reason: u8 = if v5 { blood_mqtt.codec.REASON_NOT_AUTHORIZED } else { 0u8 }
-                return answer_publish(mut b, conn, publish.qos, publish.packet_id, reason)
-            }
-            let publisher = b.sessions[i].key
-            let reached: Option<u64> = try {
-                let fanout = publish_from(mut b, publisher, publish)?
-                Option.Some(fanout.queued + fanout.dropped)
-            } catch {
-                blood_mqtt.codec.CodecError { fault } => Option.None,
-            }
-            let .Some(subscribers) = reached else { return b.reject(conn, blood_mqtt.codec.REASON_PROTOCOL_ERROR) }
-            if publish.qos == 0u8 { return Next.Continue }
-            // Publishing may have moved the sessions.
-            if publish.qos == 2u8 {
-                let .Some(at) = session_keyed(b, publisher) else { return Next.Violation }
-                b.sessions[at].awaiting_rel.insert(publish.packet_id)
-            }
-            let reason: u8 = if subscribers == 0u64 { blood_mqtt.codec.REASON_NO_MATCHING_SUBSCRIBERS } else { 0u8 }
-            answer_publish(mut b, conn, publish.qos, publish.packet_id, reason)
-        }
+            Aliased.Refused(reason) => b.reject(conn, reason),
+        },
         blood_mqtt.codec.Packet.Puback { packet_id } => {
             acknowledge(mut b, i, packet_id)
             Next.Continue
@@ -185,6 +201,7 @@ pub fn Broker.handle_as(mut b: Broker, conn: u64, packet: blood_mqtt.codec.Packe
         }
         blood_mqtt.codec.Packet.Pubrel { packet_id } => {
             let known = b.sessions[i].awaiting_rel.remove(packet_id)
+            b.changed = true
             let reason: u8 = if known { 0u8 } else { REASON_PACKET_ID_NOT_FOUND }
             let done = blood_mqtt.codec.Packet.Pubcomp { packet_id }
             if enqueue_with(mut b, conn, done, blood_mqtt.codec.Extras { reason_code: reason }) {

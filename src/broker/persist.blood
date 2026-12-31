@@ -1,0 +1,400 @@
+// Retained messages and lasting sessions on disk, as one snapshot.
+//
+//     load_snapshot(mut broker, path)?     before serving
+//     ...
+//     save_snapshot(mut broker, path)?     after `serve` returns, or
+//     save_if_changed(mut broker, path)?   now and then while it runs
+//
+// Saved: retained messages, and every session that outlives its connection, with
+// its subscriptions, unfinished QoS 1 and 2 exchanges, queued messages and a
+// delayed will. A connected session is saved as one whose client has just left.
+// Times are kept by the wall clock, so what expires while the broker is down is
+// gone when it returns. The file is replaced atomically.
+//
+// Numbers are big-endian. A message is a 5.0 PUBLISH behind its length.
+namespace blood_mqtt.broker
+
+/// "BMQS" and the format's version.
+const SNAPSHOT_MAGIC: u64 = 0x424D_5153_0000_0001u64
+const NANOS: u64 = 1_000_000_000u64
+
+/// The two clocks: deadlines are monotonic in memory and wall-clock on disk.
+@derive(Copy)
+struct Clocks {
+    now_ns: u64,
+    wall_ns: u64,
+}
+
+/// A monotonic deadline (0 for never) as a wall-clock one.
+fn to_wall(deadline: u64, at: Clocks) -> u64 {
+    if deadline == 0u64 { return 0u64 }
+    at.wall_ns + (if deadline > at.now_ns { deadline - at.now_ns } else { 0u64 })
+}
+
+fn from_wall(deadline: u64, at: Clocks) -> u64 {
+    if deadline == 0u64 { return 0u64 }
+    // One that has passed stays in the past rather than becoming "never".
+    if deadline <= at.wall_ns { return 1u64 }
+    at.now_ns + (deadline - at.wall_ns)
+}
+
+// ---- writing ----
+
+fn push_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_u32_be(text.len().to_u32())
+    out.push_str(text)
+}
+
+fn push_message(mut out: std.bytes.Bytes, message: blood_mqtt.codec.Publish) {
+    let copy = message.clone()
+    copy.dup = false
+    copy.packet_id = if copy.qos == 0u8 { 0u16 } else { 1u16 }
+    let packet = blood_mqtt.codec.Packet.Publish { publish: move copy }
+    let wire: Vec<u8> = try {
+        blood_mqtt.codec.encode_as(packet, blood_mqtt.codec.Version.V5, blood_mqtt.codec.Extras {})?
+    } catch {
+        // It was accepted as a PUBLISH, so it encodes as one.
+        blood_mqtt.codec.CodecError { fault } => assert false,
+    }
+    out.push_u32_be(wire.len().to_u32())
+    out.push_bytes(wire.view_of())
+}
+
+/// Whether session `i` is worth keeping.
+fn lasting(b: Broker, i: u64) -> bool {
+    b.sessions[i].expiry_s > 0u32 && !b.sessions[i].client_id.is_empty()
+}
+
+fn push_session(mut out: std.bytes.Bytes, b: Broker, i: u64, at: Clocks) {
+    out.push_byte(if b.sessions[i].version.is_v5() { 5u8 } else { 4u8 })
+    push_text(mut out, b.sessions[i].client_id)
+    if b.sessions[i].owner is .Some(owner) {
+        out.push_byte(1u8)
+        push_text(mut out, owner)
+    } else {
+        out.push_byte(0u8)
+    }
+    let expiry_s = b.sessions[i].expiry_s
+    let since: u64 = if b.sessions[i].conn == 0u64 { b.sessions[i].gone_at_ns } else { at.now_ns }
+    let ends: u64 = if expiry_s == FOREVER { 0u64 } else { since + expiry_s.to_u64() * NANOS }
+    out.push_u64_be(to_wall(ends, at))
+    out.push_u64_be(b.sessions[i].receive_max)
+    out.push_u64_be(b.sessions[i].max_packet)
+    out.push_u16_be(b.sessions[i].last_packet_id)
+
+    let wanted = b.router.subscriptions_of(b.sessions[i].key)
+    out.push_u32_be(wanted.len().to_u32())
+    for n in 0u64..wanted.len() {
+        push_text(mut out, wanted[n].filter)
+        out.push_byte(wanted[n].qos)
+        out.push_byte(wanted[n].options)
+    }
+
+    let awaiting: Vec<u16> = Vec.new()
+    for id in 1u64..65536u64 {
+        if awaiting.len() >= b.sessions[i].awaiting_rel.len() { break }
+        if b.sessions[i].awaiting_rel.contains(id.to_u16()) { awaiting.push(id.to_u16()) }
+    }
+    out.push_u32_be(awaiting.len().to_u32())
+    for n in 0u64..awaiting.len() { out.push_u16_be(awaiting[n]) }
+
+    out.push_u32_be(b.sessions[i].inflight.len().to_u32())
+    for j in 0u64..b.sessions[i].inflight.len() {
+        out.push_u16_be(b.sessions[i].inflight[j].packet_id)
+        out.push_byte(if b.sessions[i].inflight[j].sent { 1u8 } else { 0u8 })
+        out.push_u64_be(to_wall(b.sessions[i].inflight[j].expires_ns, at))
+        match b.sessions[i].inflight[j].packet {
+            blood_mqtt.codec.Packet.Publish { publish } => {
+                out.push_byte(1u8)
+                push_message(mut out, publish)
+            }
+            // A PUBREL: the id is all there is to it.
+            _ => out.push_byte(0u8),
+        }
+    }
+
+    out.push_u32_be(b.sessions[i].queued.len().to_u32())
+    for j in 0u64..b.sessions[i].queued.len() {
+        let .Some(kept) = b.sessions[i].queued.get(j) else { assert false }
+        out.push_u64_be(to_wall(kept.expires_ns, at))
+        push_message(mut out, kept.message)
+    }
+
+    if b.sessions[i].pending_will is .Some(will) {
+        out.push_byte(1u8)
+        out.push_u64_be(to_wall(b.sessions[i].will_due_ns, at))
+        let message = blood_mqtt.codec.Publish {
+            topic: will.topic.clone(),
+            payload: will.message.clone(),
+            qos: will.qos,
+            retain: will.retain,
+            dup: false,
+            packet_id: 0u16,
+            properties: forwarded(will.properties),
+        }
+        push_message(mut out, message)
+    } else {
+        out.push_byte(0u8)
+    }
+}
+
+/// The broker's lasting state at `now_ns` (`std.perf.now_ns`), which is
+/// `wall_ns` since 1970.
+pub fn Broker.snapshot(b: Broker, now_ns: u64, wall_ns: u64) -> Vec<u8> {
+    let at = Clocks { now_ns, wall_ns }
+    let out = std.bytes.Bytes.new()
+    out.push_u64_be(SNAPSHOT_MAGIC)
+    out.push_u64_be(b.last_number)
+    out.push_u32_be(b.retained.len().to_u32())
+    for i in 0u64..b.retained.len() {
+        out.push_u64_be(to_wall(b.retained[i].expires_ns, at))
+        push_message(mut out, b.retained[i].message)
+    }
+    let count = 0u64
+    for i in 0u64..b.sessions.len() {
+        if lasting(b, i) { count = count + 1u64 }
+    }
+    out.push_u32_be(count.to_u32())
+    for i in 0u64..b.sessions.len() {
+        if lasting(b, i) { push_session(mut out, b, i, at) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- reading ----
+
+@derive(Copy)
+struct Cursor {
+    at: u64,
+}
+
+fn take_number(mut c: Cursor, data: [u8], size: u64) -> u64 fails { std.Malformed } {
+    if data.len() - c.at < size { fail std.Malformed { at: c.at } }
+    let value = 0u64
+    for i in 0u64..size { value = (value << 8u64) | data[c.at + i].to_u64() }
+    c.at = c.at + size
+    value
+}
+
+fn take_bytes(mut c: Cursor, data: [u8]) -> Vec<u8> fails { std.Malformed } {
+    let size = take_number(mut c, data, 4u64)?
+    if data.len() - c.at < size { fail std.Malformed { at: c.at } }
+    let end = c.at + size
+    let bytes = data[c.at..end].to_vec()
+    c.at = end
+    bytes
+}
+
+fn take_text(mut c: Cursor, data: [u8]) -> str fails { std.Malformed } {
+    let bytes = take_bytes(mut c, data)?
+    std.text.from_utf8_slice(bytes.view_of())?
+}
+
+fn take_message(mut c: Cursor, data: [u8]) -> blood_mqtt.codec.Publish fails { std.Malformed } {
+    let wire = take_bytes(mut c, data)?
+    let found: Option<blood_mqtt.codec.Publish> = try {
+        match blood_mqtt.codec.decode_as(wire.view_of(), std.u64.MAX, blood_mqtt.codec.Version.V5)? {
+            blood_mqtt.codec.Framed.NeedMore => Option.None,
+            blood_mqtt.codec.Framed.Complete { packet, extras, version, used } => match packet {
+                blood_mqtt.codec.Packet.Publish { publish } => Option.Some(publish.clone()),
+                _ => Option.None,
+            },
+        }
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => Option.None,
+    }
+    let .Some(message) = move found else { fail std.Malformed { at: c.at } }
+    message.packet_id = 0u16
+    message
+}
+
+/// One saved session, read but not yet in the broker.
+struct Saved {
+    version: blood_mqtt.codec.Version,
+    client_id: str,
+    owner: Option<str>,
+    /// Wall clock; 0 for never.
+    ends: u64,
+    receive_max: u64,
+    max_packet: u64,
+    last_packet_id: u16,
+    wanted: Vec<Wanted>,
+    awaiting: Vec<u16>,
+    inflight: Vec<Inflight>,
+    queued: Vec<Kept>,
+    will: Option<blood_mqtt.codec.Will>,
+    will_due: u64,
+}
+
+fn take_session(mut c: Cursor, data: [u8], at: Clocks) -> Saved fails { std.Malformed } {
+    let level = take_number(mut c, data, 1u64)?
+    let version: blood_mqtt.codec.Version = if level == 5u64 { blood_mqtt.codec.Version.V5 } else { blood_mqtt.codec.Version.V311 }
+    let client_id = take_text(mut c, data)?
+    let owner: Option<str> = .None
+    if take_number(mut c, data, 1u64)? == 1u64 { owner = .Some(take_text(mut c, data)?) }
+    let ends = take_number(mut c, data, 8u64)?
+    let receive_max = take_number(mut c, data, 8u64)?
+    let max_packet = take_number(mut c, data, 8u64)?
+    let last_packet_id = take_number(mut c, data, 2u64)?.to_u16()
+
+    let wanted: Vec<Wanted> = Vec.new()
+    for _ in 0u64..take_number(mut c, data, 4u64)? {
+        let filter = take_text(mut c, data)?
+        let qos = take_number(mut c, data, 1u64)?.to_u8()
+        let options = take_number(mut c, data, 1u64)?.to_u8()
+        wanted.push(Wanted { filter, qos, options })
+    }
+    let awaiting: Vec<u16> = Vec.new()
+    for _ in 0u64..take_number(mut c, data, 4u64)? { awaiting.push(take_number(mut c, data, 2u64)?.to_u16()) }
+
+    let inflight: Vec<Inflight> = Vec.new()
+    for _ in 0u64..take_number(mut c, data, 4u64)? {
+        let packet_id = take_number(mut c, data, 2u64)?.to_u16()
+        let sent = take_number(mut c, data, 1u64)? == 1u64
+        let expires_ns = from_wall(take_number(mut c, data, 8u64)?, at)
+        let packet = blood_mqtt.codec.Packet.Pubrel { packet_id }
+        if take_number(mut c, data, 1u64)? == 1u64 {
+            let message = take_message(mut c, data)?
+            message.packet_id = packet_id
+            packet = blood_mqtt.codec.Packet.Publish { publish: move message }
+        }
+        inflight.push(Inflight { packet_id, packet: move packet, expires_ns, sent_at_ns: 0u64, due: true, sent })
+    }
+    let queued: Vec<Kept> = Vec.new()
+    for _ in 0u64..take_number(mut c, data, 4u64)? {
+        let expires_ns = from_wall(take_number(mut c, data, 8u64)?, at)
+        queued.push(Kept { message: take_message(mut c, data)?, expires_ns })
+    }
+    let will: Option<blood_mqtt.codec.Will> = .None
+    let will_due = 0u64
+    if take_number(mut c, data, 1u64)? == 1u64 {
+        will_due = take_number(mut c, data, 8u64)?
+        let message = take_message(mut c, data)?
+        will = .Some(blood_mqtt.codec.Will {
+            topic: message.topic.clone(),
+            message: message.payload.clone(),
+            qos: message.qos,
+            retain: message.retain,
+            properties: message.properties.clone(),
+        })
+    }
+    Saved {
+        version, client_id, owner, ends, receive_max, max_packet, last_packet_id,
+        wanted, awaiting, inflight, queued, will, will_due,
+    }
+}
+
+/// Adds one saved session, unless it has expired or there is no room.
+fn adopt(mut b: Broker, saved: Saved, at: Clocks) {
+    if saved.ends != 0u64 && saved.ends <= at.wall_ns { return }
+    if b.sessions.len() >= b.config.max_sessions || session_named(b, saved.client_id).is_some() { return }
+    let key = next_number(mut b)
+    open_session(mut b, key, saved.client_id.clone(), saved.owner.clone(), saved.version)
+    let i = b.sessions.len() - 1u64
+    b.sessions[i].expiry_s = if saved.ends == 0u64 {
+        FOREVER
+    } else {
+        // Whole seconds left, rounded up.
+        ((saved.ends - at.wall_ns + NANOS - 1u64) / NANOS).to_u32()
+    }
+    b.sessions[i].gone_at_ns = at.now_ns
+    b.sessions[i].receive_max = saved.receive_max
+    b.sessions[i].max_packet = saved.max_packet
+    b.sessions[i].last_packet_id = saved.last_packet_id
+    for n in 0u64..saved.wanted.len() {
+        let _existed = b.router.subscribe_with(key, saved.wanted[n].filter, saved.wanted[n].qos, saved.wanted[n].options)
+    }
+    for n in 0u64..saved.awaiting.len() { b.sessions[i].awaiting_rel.insert(saved.awaiting[n]) }
+    let held = 0u64
+    for j in 0u64..saved.inflight.len() {
+        let packet = match saved.inflight[j].packet {
+            blood_mqtt.codec.Packet.Publish { publish } => {
+                held = held + weight(publish)
+                blood_mqtt.codec.Packet.Publish { publish: publish.clone() }
+            }
+            _ => blood_mqtt.codec.Packet.Pubrel { packet_id: saved.inflight[j].packet_id },
+        }
+        b.sessions[i].inflight.push(Inflight {
+            packet_id: saved.inflight[j].packet_id,
+            packet: move packet,
+            expires_ns: saved.inflight[j].expires_ns,
+            sent_at_ns: 0u64,
+            due: true,
+            sent: saved.inflight[j].sent,
+        })
+    }
+    for j in 0u64..saved.queued.len() {
+        held = held + weight(saved.queued[j].message)
+        b.sessions[i].queued.push_back(Kept {
+            message: saved.queued[j].message.clone(), expires_ns: saved.queued[j].expires_ns,
+        })
+    }
+    b.sessions[i].bytes = held
+    b.qos1_bytes = b.qos1_bytes + held
+    if saved.will is .Some(will) {
+        b.sessions[i].pending_will = .Some(will.clone())
+        b.sessions[i].will_due_ns = from_wall(saved.will_due, at)
+    }
+    arm_away(mut b, i)
+}
+
+/// Takes in a `snapshot`. Call it on a new broker, before anyone connects.
+/// Nothing changes if `data` is not a whole, sound snapshot.
+pub fn Broker.restore(mut b: Broker, data: [u8], now_ns: u64, wall_ns: u64) fails { std.Malformed } {
+    let at = Clocks { now_ns, wall_ns }
+    let c = Cursor { at: 0u64 }
+    if take_number(mut c, data, 8u64)? != SNAPSHOT_MAGIC { fail std.Malformed { at: 0u64 } }
+    let last_number = take_number(mut c, data, 8u64)?
+    let retained: Vec<Kept> = Vec.new()
+    for _ in 0u64..take_number(mut c, data, 4u64)? {
+        let expires_ns = from_wall(take_number(mut c, data, 8u64)?, at)
+        retained.push(Kept { message: take_message(mut c, data)?, expires_ns })
+    }
+    let sessions: Vec<Saved> = Vec.new()
+    for _ in 0u64..take_number(mut c, data, 4u64)? { sessions.push(take_session(mut c, data, at)?) }
+    if c.at != data.len() { fail std.Malformed { at: c.at } }
+
+    b.last_number = std.num.max(b.last_number, last_number)
+    for i in 0u64..retained.len() {
+        if retained[i].expires_ns != 0u64 && retained[i].expires_ns <= now_ns { continue }
+        retain_message(mut b, retained[i].message, retained[i].expires_ns)
+    }
+    for i in 0u64..sessions.len() { adopt(mut b, sessions[i], at) }
+    b.targets.clear()
+    b.changed = false
+}
+
+/// Whether what a snapshot holds may differ from the last one saved.
+pub fn Broker.has_changes(b: Broker) -> bool {
+    b.changed
+}
+
+fn wall_now() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0i64 { 0u64 } else { ns.to_u64() }
+}
+
+/// Writes a snapshot to `path`. A caller sharing the broker behind a mutex
+/// holds it for the write; take `snapshot` and write it outside to avoid that.
+pub fn save_snapshot(mut b: Broker, path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, b.snapshot(std.perf.now_ns(), wall_now()))?
+    b.changed = false
+}
+
+/// `save_snapshot` if anything has changed since. True if it wrote.
+pub fn save_if_changed(mut b: Broker, path: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if !b.changed { return false }
+    save_snapshot(mut b, path)?
+    true
+}
+
+/// Restores the snapshot at `path`. False if there is no such file.
+pub fn load_snapshot(mut b: Broker, path: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed }
+{
+    if !std.sys.Fs.exists(path)? { return false }
+    let data = std.sys.Fs.read(path)?
+    b.restore(data.view_of(), std.perf.now_ns(), wall_now())?
+    true
+}

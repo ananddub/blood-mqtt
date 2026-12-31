@@ -83,11 +83,8 @@ fn push_publish(
 }
 
 fn encode_publish(p: Publish, version: Version) -> Vec<u8> fails { CodecError } {
-    // In 5.0 a topic alias may stand in for the name.
-    let aliased = version.is_v5() && p.topic.is_empty() && has_topic_alias(p.properties)
     malformed_unless(p.qos <= 2u8)?
-    // An aliased topic is empty, so there is nothing in it to check.
-    if !aliased { check_topic_name(p.topic)? }
+    check_publish_topic(p.topic, version, p.properties.view_of())?
     // QoS 0 is never redelivered and has no packet id; QoS 1 and 2 need one.
     malformed_unless(if p.qos == 0u8 { !p.dup && p.packet_id == 0u16 } else { p.packet_id != 0u16 })?
 
@@ -117,7 +114,7 @@ pub fn push_publish_qos0(
     properties: [Property],
     max_size: u64,
 ) -> bool fails { CodecError } {
-    check_topic_name(topic)?
+    check_publish_topic(topic, version, properties)?
     let first: u8 = if retain { 0x31u8 } else { 0x30u8 }
     push_publish(mut out, first, topic, 0u16, payload, version, properties, Option.None, max_size)?
 }
@@ -134,7 +131,7 @@ pub fn encode_publish_qos0(
     expiry: Option<u32>,
     max_size: u64,
 ) -> Option<Vec<u8>> fails { CodecError } {
-    check_topic_name(topic)?
+    check_publish_topic(topic, version, properties)?
     let first: u8 = if retain { 0x31u8 } else { 0x30u8 }
     let out = std.bytes.Bytes.with_capacity(topic.len() + payload.len() + 16u64)
     let fits = push_publish(mut out, first, topic, 0u16, payload, version, properties, expiry, max_size)?
@@ -151,11 +148,12 @@ fn encode_subscribe(packet_id: u16, subscriptions: [Subscription], version: Vers
         malformed_unless(extras.options.is_empty() || extras.options.len() == subscriptions.len())?
     }
     for i in 0u64..subscriptions.len() {
-        malformed_unless(subscriptions[i].qos <= 2u8 && is_valid_topic_filter(subscriptions[i].filter))?
-        push_string(mut body, subscriptions[i].filter)?
+        malformed_unless(subscriptions[i].qos <= 2u8)?
         let options = 0u8
         if version.is_v5() && !extras.options.is_empty() { options = extras.options[i] }
         malformed_unless(is_valid_options(options))?
+        check_filter(subscriptions[i].filter, version, options)?
+        push_string(mut body, subscriptions[i].filter)?
         body.push_byte(subscriptions[i].qos | options)
     }
     frame(0x82u8, body)?
@@ -172,7 +170,7 @@ fn encode_unsubscribe(packet_id: u16, filters: [str], version: Version, extras: 
     push_packet_id(mut body, packet_id)?
     if version.is_v5() { push_properties(mut body, extras.properties, IN_UNSUBSCRIBE)? }
     for i in 0u64..filters.len() {
-        malformed_unless(is_valid_topic_filter(filters[i]))?
+        check_filter(filters[i], version, 0u8)?
         push_string(mut body, filters[i])?
     }
     frame(0xA2u8, body)?

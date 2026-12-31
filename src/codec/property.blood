@@ -230,9 +230,19 @@ fn read_properties(mut r: Reader, body: [u8], place: u8) -> Vec<Property> fails 
     properties
 }
 
-fn has_topic_alias(properties: [Property]) -> bool {
+/// The alias a PUBLISH sets or uses; `.None` without one.
+pub fn topic_alias(properties: [Property]) -> Option<u16> {
     for i in 0u64..properties.len() {
-        if properties[i] is .TopicAlias { return true }
+        if properties[i] is .TopicAlias(alias) { return .Some(alias) }
     }
-    false
+    .None
+}
+
+/// The highest alias the sender of a CONNECT or CONNACK accepts. 0, also when
+/// the property is absent, means it accepts none.
+pub fn topic_alias_maximum(properties: [Property]) -> u16 {
+    for i in 0u64..properties.len() {
+        if properties[i] is .TopicAliasMaximum(maximum) { return maximum }
+    }
+    0u16
 }

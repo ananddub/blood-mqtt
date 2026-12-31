@@ -6,18 +6,20 @@
 
 <p align="center">
   <strong>A small, fast MQTT 3.1.1 and 5.0 broker and client library written in Blood.</strong><br/>
-  1.1 MB binary · ~1 MiB idle in Docker · 3.1–3.8M msg/s fan-out on one core
+  1.2 MB binary · ~1.2 MiB idle in Docker · 3.1–3.8M msg/s fan-out on one core
 </p>
 
 ---
 
 ## Features
 
-- **Protocol:** MQTT 3.1.1 and 5.0 with QoS 0, 1 and 2, retained messages, wills
-  and session expiry.
+- **Protocol:** MQTT 3.1.1 and 5.0 with QoS 0, 1 and 2, retained messages, wills,
+  session expiry, shared subscriptions and 5.0 topic aliases.
+- **Persistence:** optional disk snapshot of retained messages and sessions
+  (`--data-dir`).
 - **Transports:** TCP, TLS, mutual TLS and WebSocket.
-- **Control:** topic ACL, per-connection publish rate limiting and connection
-  limits.
+- **Control:** username and password login, topic ACL, per-connection publish
+  rate limiting and connection limits.
 - **Operations:** Prometheus `GET /metrics`, one event loop by default or one per
   CPU (`--shards 0`), and a container image with no shell or package manager.
 
@@ -26,11 +28,11 @@
 | Metric | Result |
 |---|---|
 | QoS 0 fan-out, 1 CPU core | 3.11M – 3.83M msg/s |
-| Idle memory in Docker (`docker stats`) | ~1 MiB |
-| Idle resident set, native or in Docker (`VmRSS`) | 4.33 MiB |
+| Idle memory in Docker (`docker stats`) | ~1.2 MiB |
+| Idle resident set (`VmRSS`) | ~4.7 MiB |
 | Peak memory under the benchmark load (`VmHWM`) | 135 – 141 MiB |
-| Binary (`--release --lto full`) | 1.1 MB |
-| Container image | 15.4 MB |
+| Binary (`--release --lto full`) | 1.2 MB |
+| Container image | 15.5 MB |
 
 Idle figures are for one event loop with no clients. `docker stats` counts the
 memory charged to the container; the resident set also includes shared library
@@ -41,8 +43,9 @@ pages.
 [`emqtt-bench`](https://github.com/emqx/emqtt-bench) over host networking, with
 the broker limited to 1 CPU core and 1 GB RAM: 200 subscribers, 20 publishers
 and 50,000 published QoS 0 messages (10 million deliveries). The throughput
-figure is the peak rate. Results depend on hardware, payload and subscriber
-count.
+figure is the peak rate. Throughput and peak memory were measured before shared
+subscriptions, topic aliases and persistence were added. Results depend on
+hardware, payload and subscriber count.
 
 ## Requirements
 
@@ -54,18 +57,20 @@ Building from source needs Blood 0.0.28 or later and OpenSSL 3.0 or later
     git clone https://github.com/ananddub/blood-mqtt.git
     cd blood-mqtt
     docker build -t dubeyanand/blood-mqtt:latest .
-    docker run --rm --init -p 1883:1883 dubeyanand/blood-mqtt:latest
+    docker run --rm -p 1883:1883 dubeyanand/blood-mqtt:latest
     docker run --rm dubeyanand/blood-mqtt:latest demo
 
-The broker has no users, so `-p 1883:1883` lets anyone who can reach the host
+Without `--users`, `-p 1883:1883` lets anyone who can reach the host
 connect; use `-p 127.0.0.1:1883:1883` to keep it local. The image starts with
 `--bind 0.0.0.0`. Arguments of your own replace that, so repeat it:
 
-    docker run --rm --init -p 1883:1883 -v "$PWD/acl:/acl:ro" \
-        dubeyanand/blood-mqtt:latest --bind 0.0.0.0 --acl /acl --rate-limit 100
+    docker run --rm -p 1883:1883 -v "$PWD/users:/users:ro" -v blood-data:/data \
+        dubeyanand/blood-mqtt:latest \
+        --bind 0.0.0.0 --users /users --data-dir /data
 
-`--init` makes Ctrl+C work. The image runs as user 65534, which must be able to
-read any mounted files.
+The image runs as user 65534, which must be able to read any mounted files. A
+new named volume on `/data` is writable by it; a host directory mounted there
+must be made so. `docker stop` shuts the broker down cleanly.
 
 ## Run
 
@@ -76,7 +81,8 @@ read any mounted files.
     ./blood_mqtt pub sensors/temp 21.5        # publish once at QoS 1
     ./blood_mqtt demo                         # broker, sub and pub in one process
 
-`blood run -- <args>` does the same without a separate build.
+`blood run -- <args>` does the same without a separate build. `sub` and `pub`
+send no username, so they cannot connect to a broker started with `--users`.
 
 ## Broker options
 
@@ -85,27 +91,80 @@ read any mounted files.
 | Flag | Default | Effect |
 |---|---|---|
 | `--bind <ip>` | 127.0.0.1 | IPv4 or IPv6 address every listener is on |
+| `--users <file>` | off | Require a username and password, see below |
 | `--acl <file>` | off | Topic access rules, see below |
 | `--rate-limit <n>` | off | `PUBLISH` packets a second per connection |
 | `--max-connections <n>` | 1,024,000 | Connections and sessions allowed |
 | `--shards <n>` | 1 | Event loops; `0` is one per CPU |
+| `--data-dir <dir>` | off | Keep retained messages and sessions across restarts |
+| `--no-plain` | off | No plain TCP listener; needs `--ws-port` or TLS |
 | `--metrics-port <port>` | off | Prometheus `GET /metrics` |
 | `--ws-port <port>` | off | MQTT over WebSocket |
 | `--tls-cert <file>`, `--tls-key <file>` | off | TLS listener; give both |
 | `--tls-ca <file>` | off | Require client certificates (mutual TLS) |
 | `--tls-port <port>` | 8883 | Port of the TLS listener |
 
-The plain TCP listener stays open whatever else is asked for. Every listener,
-metrics included, is on the `--bind` address. The broker has no users, so bind
-beyond loopback only on a network you trust.
+The plain TCP listener stays open unless `--no-plain` is given. Every listener,
+metrics included, is on the `--bind` address. Without `--users` anyone who can
+reach a listener may connect. Passwords cross a plain TCP or WebSocket
+connection unencrypted, so use TLS beyond a network you trust.
+
+### Users
+
+    # username:password
+    sensor:correct horse
+    hub:s3cret
+
+    ./blood_mqtt --users users.txt
+
+With `--users`, a client must give a listed name and its password. The name ends
+at the first `:`; the rest of the line is the password. Passwords are stored in
+plain text, so restrict who can read the file. A bad line, or a file naming
+nobody, stops the broker from starting. The file is read at start.
+
+### Persistence
+
+    ./blood_mqtt --data-dir ./data
+
+On start the broker loads `blood-mqtt.snapshot` from the directory, and on
+Ctrl+C or SIGTERM it saves it. Saved are retained messages and the sessions that
+outlive their connection, with their subscriptions, queued and unacknowledged
+messages and delayed wills. Message and session expiry keep running while the
+broker is down.
+
+It is a snapshot, not a journal: after a crash, `SIGKILL` or power loss, what
+changed since the last clean shutdown is lost. A damaged snapshot stops the
+broker from starting rather than being overwritten. Run one broker per
+directory.
+
+### Shared subscriptions
+
+    ./blood_mqtt sub '$share/workers/jobs/#'
+
+Subscribers to `$share/<group>/<filter>` form a group, and each matching message
+goes to one member in turn, preferring those connected. Every group, and every
+ordinary subscriber, still gets its own copy. Retained messages are not sent to a
+shared subscription, and messages already queued for a member are not moved to
+another. ACL rules apply to `<filter>`.
+
+### Topic aliases
+
+An MQTT 5.0 publisher may set up to 16 topic aliases per connection
+(`Config.max_topic_alias`) and then send the number in place of the topic.
+Subscribers are always sent the full topic. The broker does not use aliases for
+what it sends.
+
+### Shutdown
+
+Ctrl+C or SIGTERM closes every connection, which publishes their wills, then
+saves the snapshot.
 
 ### QoS 2
 
 Both directions run the full `PUBLISH`, `PUBREC`, `PUBREL`, `PUBCOMP` exchange,
 and a subscription may be granted QoS 2. A publish sent again before its
 `PUBREL` is routed once. A session may have `max_awaiting_rel` (1024) publishes
-waiting. Sessions are in memory, so "exactly once" holds only while the broker
-runs. The bundled `sub` and `pub` commands use QoS 0 and 1.
+waiting. Without `--data-dir`, "exactly once" holds only while the broker runs. The bundled `sub` and `pub` commands use QoS 0 and 1.
 
 ### TLS and mutual TLS
 
@@ -114,7 +173,7 @@ runs. The bundled `sub` and `pub` commands use QoS 0 and 1.
 
 Files are PEM and keys must not be encrypted. TLS 1.2 is the oldest accepted.
 With `--tls-ca`, a client without a certificate signed by that CA is refused.
-A certificate does not name the MQTT user: authentication is still `Config`'s.
+A certificate does not name the MQTT user: authentication is still `--users`.
 
 ### WebSocket
 
@@ -126,6 +185,12 @@ in a browser that can reach the listener can connect. There is no `wss://` liste
 
 TLS and WebSocket clients are relayed to the plain listener over loopback, so
 each takes two more descriptors and the broker does not see their address.
+
+With `--no-plain` that listener is still needed for the relay: it moves to
+`127.0.0.1` (`::1`) on a port the system picks, unreachable from other machines.
+A process on the same host can find and connect to it without TLS or a client
+certificate, so on a shared host use `--users` as well. The port argument is
+ignored.
 
 ### Metrics
 
@@ -196,7 +261,8 @@ only by tests here) and keeps the decoder's `Reader` move-only.
 ## Layout
 
     src/main.blood, demo.blood   the command line
-    src/broker/                  state, routing, delivery, event loops, front ends
+    src/broker/                  state, routing, delivery, event loops, front ends,
+                                 snapshots and the users and ACL files
     src/client/                  one session (reader, writer, keep-alive) and reconnect
     src/session/                 the client's QoS bookkeeping
     src/codec/                   packets to bytes and back
@@ -209,11 +275,11 @@ version. `*_helpers_test.blood` holds shared test code.
 
 ## Limits
 
-- No topic aliases, shared subscriptions, subscription identifiers or enhanced
-  authentication.
-- Sessions and retained messages are in memory; a restart forgets them.
-- The command-line broker has no users, so anyone who can reach its address
-  (127.0.0.1 unless `--bind` says otherwise) can connect.
+- No subscription identifiers or enhanced authentication.
+- Sessions and retained messages are held in memory; without `--data-dir` a
+  restart forgets them.
+- Without `--users`, anyone who can reach the broker (127.0.0.1 unless `--bind`
+  says otherwise) can connect.
 - Defaults: 1,024,000 connections and sessions, 1 MiB per packet, 128 queued writes
   per connection, 32 unacknowledged and 1,000 queued QoS 1 and 2 messages per
   session (8 MiB per session, 256 MiB in all), 1,000 retained messages (64 MiB).

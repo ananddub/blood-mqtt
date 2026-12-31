@@ -9,7 +9,8 @@
 // Broker flags (`blood run -- help` lists them) add event loops, a Prometheus
 // endpoint, WebSocket and TLS listeners. `broker` may be left out before them.
 //
-// The broker has no users configured, so anyone who can reach it may connect.
+// Without `--users` anyone who can reach the broker may connect. Ctrl-C or
+// SIGTERM closes every connection and, with `--data-dir`, saves a snapshot.
 // Every listener is on 127.0.0.1 unless `--bind` names another address. External
 // clients may speak MQTT 3.1.1 or 5.0, with QoS 0, 1 or 2.
 namespace blood_mqtt
@@ -18,6 +19,10 @@ namespace blood_mqtt
 const DEFAULT_PORT: u16 = 1883u16
 /// The port registered for MQTT over TLS.
 const DEFAULT_TLS_PORT: u16 = 8883u16
+/// The snapshot's name inside `--data-dir`.
+const SNAPSHOT_NAME: str = "blood-mqtt.snapshot"
+/// How often the signal watcher looks whether it is still wanted.
+const SIGNAL_WAIT_NS: u64 = 100_000_000u64
 
 const USAGE: str = """
 usage: blood_mqtt [broker] [port] [flags]
@@ -27,6 +32,9 @@ broker flags:
   --bind <ip>            address every listener is on (default 127.0.0.1)
   --acl <file>           topic access rules, one to a line
   --rate-limit <n>       PUBLISH packets a second per connection
+  --users <file>         require a login; one username:password to a line
+  --data-dir <dir>       keep retained messages and sessions across restarts
+  --no-plain             no plain TCP listener; needs --ws-port or --tls-cert
   --max-connections <n>  connections and sessions allowed (default 1024000)
   --shards <n>           event loops; 0 is one per CPU (default 1)
   --metrics-port <port>  Prometheus GET /metrics
@@ -52,6 +60,9 @@ struct BrokerArgs {
     acl_file: Option<str>,
     /// 0 is no limit.
     publish_rate: u64,
+    users_file: Option<str>,
+    data_dir: Option<str>,
+    no_plain: bool,
 }
 /// Runs an open broker (`blood_mqtt.broker`, default `Config`) on `listener`
 /// until `stop` is cancelled. Its sessions and retained messages end with it.
@@ -109,6 +120,9 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
         bind: "127.0.0.1",
         acl_file: .None,
         publish_rate: 0u64,
+        users_file: .None,
+        data_dir: .None,
+        no_plain: false,
     }
     let i = first
     if i < args.len() && !args[i].starts_with("--") {
@@ -118,6 +132,12 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
     while i < args.len() {
         let flag = args[i].clone()
         let value = i + 1u64
+        // The one flag without a value.
+        if flag == "--no-plain" {
+            found.no_plain = true
+            i = value
+            continue
+        }
         if flag == "--max-connections" {
             found.max_connections = number_at(args, value, std.u32.MAX.to_u64())?
             // None at all would be a broker that serves nobody.
@@ -128,6 +148,10 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
             if !parsed.is_ok() { fail std.Malformed { at: value } }
         } else if flag == "--acl" {
             found.acl_file = .Some(text_at(args, value)?)
+        } else if flag == "--users" {
+            found.users_file = .Some(text_at(args, value)?)
+        } else if flag == "--data-dir" {
+            found.data_dir = .Some(text_at(args, value)?)
         } else if flag == "--rate-limit" {
             found.publish_rate = number_at(args, value, 1_000_000_000u64)?
             if found.publish_rate == 0u64 { fail std.Malformed { at: value } }
@@ -158,6 +182,8 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
     if found.key.is_some() != tls || (!tls && (found.ca.is_some() || found.tls_port.is_some())) {
         fail std.Malformed { at: args.len() }
     }
+    // With neither front end, nobody could connect at all.
+    if found.no_plain && !tls && found.ws_port.is_none() { fail std.Malformed { at: args.len() } }
     found
 }
 
@@ -235,16 +261,93 @@ fn access_rules(path: Option<str>) -> Option<blood_mqtt.broker.Acl>
     parsed
 }
 
-/// Serves all that `asked` names until the process is ended.
-fn run_broker(asked: BrokerArgs)
-    needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, blood_mqtt.transport.OpenSsl }
-    fails { std.sys.IoError, std.Malformed, blood_mqtt.transport.TlsError, AclFileError }
+/// Why the `--users` file was refused.
+@derive(Copy)
+enum UsersFileError {
+    /// The line at fault, counted from 1; 0 when it names nobody.
+    Line(u64),
+}
+
+/// The users of the file at `path`, or none without one.
+fn users_of(path: Option<str>) -> Vec<blood_mqtt.broker.User>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, UsersFileError }
 {
+    let .Some(file) = path else { return Vec.new() }
+    let line = 0u64
+    let loaded: Option<Vec<blood_mqtt.broker.User>> = try {
+        Option.Some(blood_mqtt.broker.load_users(file)?)
+    } catch {
+        std.Malformed { at } => {
+            line = at
+            Option.None
+        }
+        _ => ?,
+    }
+    let .Some(users) = move loaded else { fail UsersFileError.Line(line) }
+    users
+}
+
+/// Why `--data-dir` could not be used. The broker does not start over a snapshot
+/// it cannot read, and so never overwrites one.
+@derive(Copy)
+enum DataError {
+    Unreadable,
+    Damaged,
+    Unwritable,
+}
+
+/// Loads the snapshot at `path`, then writes it back, so that a directory that
+/// cannot be written is found out now and not at shutdown.
+fn open_data(mut broker: blood_mqtt.broker.Broker, dir: str, path: str)
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { DataError }
+{
+    let made = try std.sys.Fs.make_dir_all(dir)
+    if !made.is_ok() { fail DataError.Unwritable }
+    let loaded: u64 = try { let _found = blood_mqtt.broker.load_snapshot(mut broker, path)?; 0u64 } catch {
+        std.sys.IoError { path: at, kind } => 1u64,
+        std.Malformed { at } => 2u64,
+    }
+    if loaded == 1u64 { fail DataError.Unreadable }
+    if loaded == 2u64 { fail DataError.Damaged }
+    save_data(mut broker, path)?
+}
+
+fn save_data(mut broker: blood_mqtt.broker.Broker, path: str) needs { std.sys.Fs, std.sys.Clock } fails { DataError } {
+    let saved = try blood_mqtt.broker.save_snapshot(mut broker, path)
+    if !saved.is_ok() { fail DataError.Unwritable }
+}
+
+/// Cancels `stop` at the first signal `watcher` sees.
+fn await_signal(watcher: std.sys.SignalWatcher, stop: std.tasks.CancelSource)
+    needs { std.sys.Signals, std.tasks.Tasks }
+{
+    while !std.tasks.CancelToken.is_cancelled(std.tasks.CancelSource.token(stop)) && !std.tasks.scope_cancelled() {
+        let ended: bool = try { std.sys.Signals.wait(watcher, .Some(SIGNAL_WAIT_NS))?.is_some() } catch {
+            std.sys.IoError { path, kind } => true,
+        }
+        if ended { std.tasks.CancelSource.cancel(stop) }
+    }
+}
+
+/// Serves all that `asked` names until SIGINT or SIGTERM.
+fn run_broker(asked: BrokerArgs)
+    needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, blood_mqtt.transport.OpenSsl }
+    fails { std.sys.IoError, std.Malformed, blood_mqtt.transport.TlsError, AclFileError, UsersFileError, DataError }
+{
+    // Opened before any thread is forked, so that all of them leave the signals
+    // to the watcher.
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer { let _closed = try std.sys.SignalWatcher.close(move watcher) }
     let options = blood_mqtt.broker.ServerOptions { max_connections: asked.max_connections }
     let shard_config = blood_mqtt.broker.ShardConfig { shards: asked.shards, options }
     let shards = blood_mqtt.broker.shard_count(shard_config)
-    let address = address_of(asked.bind, asked.port)?
-    let upstream = upstream_of(asked.bind, asked.port)?
+    // Without a plain listener, the front ends still need one to relay to: it
+    // is kept to loopback, on a port the system picks.
+    let bind: str = if !asked.no_plain { asked.bind.clone() } else if asked.bind.contains(":") { "::1" } else { "127.0.0.1" }
+    let port: u16 = if asked.no_plain { 0u16 } else { asked.port }
+    let address = address_of(bind, port)?
     let host: str = if asked.bind.contains(":") { "[${asked.bind}]" } else { asked.bind.clone() }
     let tls_port = asked.tls_port ?? DEFAULT_TLS_PORT
 
@@ -252,11 +355,17 @@ fn run_broker(asked: BrokerArgs)
     let contexts = tls_contexts(asked)?
     defer free_contexts(move contexts)
     let listeners: Vec<std.os.Fd> = if shards == 1u64 {
-        optional_listener(asked.bind, .Some(asked.port))?
+        optional_listener(bind, .Some(port))?
     } else {
         blood_mqtt.broker.listen_shards(address, shards)?
     }
     defer blood_mqtt.broker.close_listeners(move listeners)
+    let relay_port: u16 = if asked.no_plain {
+        std.sys.Net.local_port(Vec.view_linear(listeners)[0u64])?
+    } else {
+        asked.port
+    }
+    let upstream = upstream_of(bind, relay_port)?
     let scraped = optional_listener(asked.bind, asked.metrics_port)?
     defer blood_mqtt.broker.close_listeners(move scraped)
     let websocket = optional_listener(asked.bind, asked.ws_port)?
@@ -264,13 +373,29 @@ fn run_broker(asked: BrokerArgs)
     let secured = optional_listener(asked.bind, if asked.cert.is_some() { .Some(tls_port) } else { .None })?
     defer blood_mqtt.broker.close_listeners(move secured)
 
-    let broker = std.sync.Mutex.new(blood_mqtt.broker.Broker.new(blood_mqtt.broker.Config {
+    // Read before the broker exists, so that a bad file leaves nothing to close.
+    let acl = access_rules(asked.acl_file)?
+    let users = users_of(asked.users_file)?
+    let dir: str = asked.data_dir.clone() ?? ""
+    let snapshot: str = "$dir/$SNAPSHOT_NAME"
+    let state = blood_mqtt.broker.Broker.new(blood_mqtt.broker.Config {
         max_sessions: asked.max_connections,
-        acl: access_rules(asked.acl_file)?,
+        acl: move acl,
+        users: move users,
         publish_rate: asked.publish_rate,
-    }))
+    })
+    if asked.data_dir.is_some() {
+        let opened = try open_data(mut state, dir, snapshot)
+        if opened is .Err(error) {
+            state.close()
+            fail error
+        }
+    }
+    let broker = std.sync.Mutex.new(move state)
     let metrics = broker.with { b => b.metrics() }
-    say("broker on $host:${asked.port} (MQTT 3.1.1 and 5.0), $shards event loop(s), Ctrl+C to stop")
+    let plain: str = if asked.no_plain { "no plain TCP listener" } else { "broker on $host:${asked.port}" }
+    say("$plain (MQTT 3.1.1 and 5.0), $shards event loop(s), Ctrl+C to stop")
+    if asked.data_dir.is_some() { say("data in $snapshot") }
     if asked.metrics_port is .Some(port) { say("metrics on http://$host:$port/metrics") }
     if asked.ws_port is .Some(port) { say("WebSocket on ws://$host:$port") }
     if asked.cert.is_some() {
@@ -278,7 +403,7 @@ fn run_broker(asked: BrokerArgs)
         say("TLS on $host:$tls_port$clients")
     }
 
-    // Never cancelled while serving: Ctrl-C ends the process.
+    // Cancelled by the signal watcher, which ends every loop below.
     let stop = std.tasks.CancelSource.new()
     let none: Vec<blood_mqtt.transport.TlsContext> = Vec.new_linear()
     scope {
@@ -304,23 +429,31 @@ fn run_broker(asked: BrokerArgs)
                 )
             })
         }
-        if shards == 1u64 {
-            blood_mqtt.broker.serve(Vec.view_linear(listeners)[0u64], broker, options, stop)
-        } else {
-            blood_mqtt.broker.serve_sharded(Vec.view_linear(listeners), broker, shard_config, stop)
-        }
-        std.tasks.CancelSource.cancel(stop)
+        Vec.push_linear(mut beside, fork {
+            if shards == 1u64 {
+                blood_mqtt.broker.serve(Vec.view_linear(listeners)[0u64], broker, options, stop)
+            } else {
+                blood_mqtt.broker.serve_sharded(Vec.view_linear(listeners), broker, shard_config, stop)
+            }
+        })
+        // The watcher stays on this thread: it cannot be shared with another.
+        await_signal(watcher, stop)
         Vec.drain_with(move beside) { move task => std.tasks.Task.join_ok(move task) }
     }
     free_contexts(move none)
     std.tasks.CancelSource.close(move stop)
     std.sync.Shared.release(move metrics)
-    std.sync.Mutex.into_inner(move broker).close()
+    let state = std.sync.Mutex.into_inner(move broker)
+    // Every connection has been dropped by now, so wills are published.
+    let saved: bool = asked.data_dir.is_none()
+        || (try blood_mqtt.broker.save_snapshot(mut state, snapshot)).is_ok()
+    state.close()
+    if !saved { fail DataError.Unwritable }
 }
 
 fn run_command(args: [str])
-    needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, blood_mqtt.transport.OpenSsl }
-    fails { std.sys.IoError, std.Malformed, blood_mqtt.transport.TlsError, AclFileError }
+    needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, blood_mqtt.transport.OpenSsl }
+    fails { std.sys.IoError, std.Malformed, blood_mqtt.transport.TlsError, AclFileError, UsersFileError, DataError }
 {
     // Flags alone ask for a broker.
     let bare = args.is_empty() || (args[0].starts_with("--") && args[0] != "--help")
@@ -339,7 +472,7 @@ fn run_command(args: [str])
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals } {
     let args = std.os.args()
     provide { std.sys.Net.Live, std.tasks.PoolTasks, blood_mqtt.transport.OpenSsl } {
         try {
@@ -347,7 +480,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
             0u8
         } catch {
             std.sys.IoError { path, kind } => {
-                std.sys.Stdio.eprintln("network error: $path $kind")
+                std.sys.Stdio.eprintln("I/O error: $path $kind")
                 1u8
             }
             std.Malformed { at } => {
@@ -355,13 +488,30 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
                     let bad = args[at].clone()
                     std.sys.Stdio.eprintln("bad argument: $bad")
                 } else {
-                    std.sys.Stdio.eprintln("a flag is missing: check the values and the --tls-* flags")
+                    std.sys.Stdio.eprintln("a flag is missing: check the values, the --tls-* flags and --no-plain")
                 }
                 std.sys.Stdio.eprintln(USAGE)
                 1u8
             }
             AclFileError.Line(line) => {
                 std.sys.Stdio.eprintln("--acl: line $line is not a rule")
+                1u8
+            }
+            UsersFileError.Line(line) => {
+                let what: str = if line == 0u64 { "names nobody" } else { "line $line is not a new username:password" }
+                std.sys.Stdio.eprintln("--users: $what")
+                1u8
+            }
+            DataError.Unreadable => {
+                std.sys.Stdio.eprintln("--data-dir: cannot read the snapshot")
+                1u8
+            }
+            DataError.Damaged => {
+                std.sys.Stdio.eprintln("--data-dir: the snapshot is damaged; move it away to start empty")
+                1u8
+            }
+            DataError.Unwritable => {
+                std.sys.Stdio.eprintln("--data-dir: cannot write the snapshot")
                 1u8
             }
             blood_mqtt.transport.TlsError.Load { file, .. } => {
@@ -409,4 +559,13 @@ test "broker flags: --bind, --acl and --rate-limit" {
         let refused = try { let _found = broker_args(args.view_of(), 0u64)?; false } catch { std.Malformed { at } => at == 1u64 }
         assert refused
     }
+}
+
+test "broker flags: --users, --data-dir and --no-plain" {
+    let asked: Vec<str> = ["--no-plain", "--ws-port", "8083", "--users", "u", "--data-dir", "d"]
+    let found = broker_args(asked.view_of(), 0u64)?
+    assert found.no_plain && found.users_file.is_some() && found.data_dir.is_some()
+    let alone: Vec<str> = ["--no-plain"]
+    let refused = try { let _found = broker_args(alone.view_of(), 0u64)?; false } catch { std.Malformed { at } => at == 1u64 }
+    assert refused
 }

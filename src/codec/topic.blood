@@ -46,3 +46,35 @@ pub fn is_valid_topic_filter(filter: str) -> bool {
     }
     size > 0u64
 }
+
+/// The two parts of `$$share/<group>/<filter>` (MQTT 5.0 section 4.8.2).
+pub struct SharedFilter {
+    group: str,
+    filter: str,
+}
+
+/// `.None` for a filter that is not shared. A shared one needs a group without
+/// `/`, `+` or `#`, then `/` and a valid topic filter, or it fails `Malformed`.
+pub fn parse_shared_filter(text: str) -> Option<SharedFilter> fails { CodecError } {
+    if !text.starts_with("$$share/") { return .None }
+    let start = "$$share/".len()
+    let end = start
+    while end < text.len() && text.byte(end) != SLASH {
+        end = end + 1u64
+    }
+    malformed_unless(end > start && end < text.len())?
+    let group: str = text[start..end].clone()
+    let filter: str = text[end + 1u64..text.len()].clone()
+    let marks = marks_of(group)
+    malformed_unless(!marks.wildcard && !marks.nul)?
+    malformed_unless(is_valid_topic_filter(filter) && !marks_of(filter).nul)?
+    .Some(SharedFilter { group, filter })
+}
+
+/// A SUBSCRIBE or UNSUBSCRIBE filter as `version` reads it. `$$share/` means
+/// something only in 5.0, where a shared subscription may not set `NO_LOCAL`.
+fn check_filter(filter: str, version: Version, options: u8) fails { CodecError } {
+    malformed_unless(is_valid_topic_filter(filter))?
+    if !version.is_v5() { return }
+    if parse_shared_filter(filter)?.is_some() { malformed_unless((options & NO_LOCAL) == 0u8)? }
+}

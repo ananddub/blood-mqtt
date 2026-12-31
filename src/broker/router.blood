@@ -3,6 +3,9 @@
 // `+` matches exactly one level (it may be empty), `#` matches every remaining
 // level, including none: "a/#" matches "a". A filter that starts with a
 // wildcard does not match names that start with `$` (MQTT 3.1.1, 4.7.2).
+//
+// `$share/<group>/<filter>` is a shared subscription: each matching message goes
+// to one member of the group, in turn (MQTT 5.0, 4.8.2).
 namespace blood_mqtt.broker
 
 /// False for an invalid filter or an invalid topic name.
@@ -64,10 +67,59 @@ pub struct Router {
     priv filters: std.Map<u64, Vec<str>>,
     /// Clients that have asked for `NO_LOCAL` on some filter.
     priv no_local: std.Set<u64>,
+    /// The shared groups by their inner filter; a "client" here is a place in
+    /// `groups`.
+    priv shared: TopicTree,
+    priv groups: Vec<SharedGroup>,
+    /// The whole `$share/..` filter to its place in `groups`.
+    priv group_at: std.Map<str, u64>,
+    /// Places in `groups` that can be used again.
+    priv group_free: Vec<u64>,
+}
+
+@derive(Copy)
+struct Member {
+    client: u64,
+    qos: u8,
+    options: u8,
+}
+
+struct SharedGroup {
+    members: Vec<Member>,
+    /// Whose turn it is.
+    next: u64,
+}
+
+/// The parts of a `$share/<group>/<filter>` subscription.
+struct ShareName {
+    group: str,
+    filter: str,
+}
+
+/// `.None` if `filter` is not a well-formed shared subscription.
+fn share_name(filter: str) -> Option<ShareName> {
+    let parts = filter.split("/")
+    if parts.len() < 3u64 || parts[0u64] != "$$share" { return .None }
+    let group = parts[1u64].clone()
+    if group.is_empty() || group.contains("+") || group.contains("#") { return .None }
+    let inner = parts[2u64].clone()
+    for i in 3u64..parts.len() { inner = "$inner/${parts[i]}" }
+    if !blood_mqtt.codec.is_valid_topic_filter(inner) { return .None }
+    .Some(ShareName { group, filter: move inner })
+}
+
+/// One subscription of a client, as it asked for it.
+struct Wanted {
+    filter: str,
+    qos: u8,
+    options: u8,
 }
 
 pub fn Router.new() -> Router {
-    Router { tree: TopicTree.new(), filters: std.Map.new(), no_local: std.Set.new() }
+    Router {
+        tree: TopicTree.new(), filters: std.Map.new(), no_local: std.Set.new(),
+        shared: TopicTree.new(), groups: Vec.new(), group_at: std.Map.new(), group_free: Vec.new(),
+    }
 }
 
 /// Adds a subscription, or replaces the QoS of the same client and filter.
@@ -86,10 +138,14 @@ fn position_of(filters: [str], filter: str) -> Option<u64> {
 
 /// `subscribe` with 5.0 option bits. True if it replaced a subscription.
 pub fn Router.subscribe_with(mut r: Router, client: u64, filter: str, qos: u8, options: u8) -> bool {
-    if blood_mqtt.codec.is_valid_topic_filter(filter) {
-        r.tree.insert(filter, client, Subscribed { qos, options })
+    if share_name(filter) is .Some(share) {
+        join_group(mut r, filter, share.filter, Member { client, qos, options })
+    } else {
+        if blood_mqtt.codec.is_valid_topic_filter(filter) {
+            r.tree.insert(filter, client, Subscribed { qos, options })
+        }
+        if (options & blood_mqtt.codec.NO_LOCAL) != 0u8 { let _new = r.no_local.insert(client) }
     }
-    if (options & blood_mqtt.codec.NO_LOCAL) != 0u8 { let _new = r.no_local.insert(client) }
     let filters = r.filters.remove(client) ?? Vec.new()
     let existed = position_of(filters.view_of(), filter).is_some()
     if !existed { filters.push(filter.clone()) }
@@ -102,7 +158,7 @@ pub fn Router.unsubscribe(mut r: Router, client: u64, filter: str) -> bool {
     let .Some(filters) = r.filters.remove(client) else { return false }
     let at = position_of(filters.view_of(), filter)
     if at is .Some(i) {
-        r.tree.remove(filter, client)
+        drop_filter(mut r, filter, client)
         let _gone = Vec.try_remove(mut filters, i)
     }
     if filters.is_empty() {
@@ -117,7 +173,93 @@ pub fn Router.unsubscribe(mut r: Router, client: u64, filter: str) -> bool {
 pub fn Router.remove_client(mut r: Router, client: u64) {
     let _was = r.no_local.remove(client)
     let .Some(filters) = r.filters.remove(client) else { return }
-    for i in 0u64..filters.len() { r.tree.remove(filters[i], client) }
+    for i in 0u64..filters.len() { drop_filter(mut r, filters[i], client) }
+}
+
+fn member_at(members: [Member], client: u64) -> Option<u64> {
+    for i in 0u64..members.len() {
+        if members[i].client == client { return .Some(i) }
+    }
+    .None
+}
+
+fn join_group(mut r: Router, name: str, inner: str, member: Member) {
+    let at = 0u64
+    if r.group_at.lookup(name) is .Some(known) {
+        at = known
+    } else {
+        if r.group_free.is_empty() {
+            at = r.groups.len()
+            r.groups.push(SharedGroup { members: Vec.new(), next: 0u64 })
+        } else {
+            at = r.group_free[r.group_free.len() - 1u64]
+            r.group_free.truncate(r.group_free.len() - 1u64)
+        }
+        r.group_at.insert(name.clone(), at)
+        r.shared.insert(inner, at, Subscribed { qos: 0u8, options: 0u8 })
+    }
+    if member_at(r.groups[at].members.view_of(), member.client) is .Some(i) {
+        r.groups[at].members[i] = member
+    } else {
+        r.groups[at].members.push(member)
+    }
+}
+
+/// Takes `client` off one of its filters.
+fn drop_filter(mut r: Router, filter: str, client: u64) {
+    let .Some(share) = share_name(filter) else {
+        r.tree.remove(filter, client)
+        return
+    }
+    let .Some(at) = r.group_at.lookup(filter) else { return }
+    let .Some(i) = member_at(r.groups[at].members.view_of(), client) else { return }
+    let _gone = Vec.try_remove(mut r.groups[at].members, i)
+    // The turn stays with whoever had it.
+    if i < r.groups[at].next { r.groups[at].next = r.groups[at].next - 1u64 }
+    if r.groups[at].members.is_empty() {
+        r.groups[at].next = 0u64
+        r.shared.remove(share.filter, at)
+        let _name = r.group_at.remove(filter)
+        r.group_free.push(at)
+    }
+}
+
+/// The shared groups a message on `name`, a valid topic name, goes to.
+fn Router.shared_for(r: Router, name: str) -> Vec<u64> {
+    let found: Vec<u64> = Vec.new()
+    if r.group_at.len() == 0u64 { return found }
+    let nodes = r.shared.matching(name)
+    for n in 0u64..nodes.len() {
+        let groups = r.shared.nodes[nodes[n]].subscribers.keys_view()
+        for g in 0u64..groups.len() { found.push(groups[g]) }
+    }
+    found
+}
+
+/// What `client` has asked for.
+fn Router.subscriptions_of(r: Router, client: u64) -> Vec<Wanted> {
+    let found: Vec<Wanted> = Vec.new()
+    let .Some(filters) = r.filters.get_view(client) else { return found }
+    for i in 0u64..filters.len() {
+        if share_name(filters[i]) is .Some(_) {
+            let .Some(at) = r.group_at.lookup(filters[i]) else { continue }
+            let .Some(m) = member_at(r.groups[at].members.view_of(), client) else { continue }
+            let member = r.groups[at].members[m]
+            found.push(Wanted { filter: filters[i].clone(), qos: member.qos, options: member.options })
+            continue
+        }
+        let levels = filters[i].split("/")
+        let node = ROOT
+        let known = true
+        for n in 0u64..levels.len() {
+            if r.tree.nodes[node].children.lookup(levels[n]) is .Some(child) { node = child } else { known = false }
+        }
+        if !known { continue }
+        if r.tree.nodes[node].subscribers.lookup(client) is .Some(subscribed) {
+            found.push(Wanted { filter: filters[i].clone(), qos: subscribed.qos, options: subscribed.options })
+        }
+    }
+    found
 }
 
 /// Whether `matches_from` for this publisher may differ from `matches`.

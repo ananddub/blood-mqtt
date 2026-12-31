@@ -30,6 +30,12 @@ fn check_topic_name(name: str) fails { CodecError } {
     check_length(name)?
 }
 
+/// The topic of a PUBLISH: a topic name, or in 5.0 empty beside a topic alias.
+fn check_publish_topic(topic: str, version: Version, properties: [Property]) fails { CodecError } {
+    if topic.is_empty() && version.is_v5() && topic_alias(properties).is_some() { return }
+    check_topic_name(topic)?
+}
+
 fn push_string(mut out: std.bytes.Bytes, text: str) fails { CodecError } {
     check_string(text)?
     out.push_u16_be(text.len().to_u16())

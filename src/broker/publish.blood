@@ -31,6 +31,7 @@ fn expiry_of(properties: [blood_mqtt.codec.Property]) -> u64 {
 /// Stores, replaces or (for an empty payload) deletes a retained message. One
 /// that is over `max_retained_bytes` deletes too, so that nothing stale stays.
 fn retain_message(mut b: Broker, message: blood_mqtt.codec.Publish, expires_ns: u64) {
+    b.changed = true
     let found = b.retained_at.lookup(message.topic)
     let old: u64 = if found is .Some(i) { weight(b.retained[i].message) } else { 0u64 }
     let size = weight(message)
@@ -62,6 +63,68 @@ fn remove_retained(mut b: Broker, i: u64) {
     }
 }
 
+/// Adds to `out` one member of each shared group `topic` reaches: the next in
+/// turn who is connected, or failing that the next who may read it.
+fn pick_shared(mut b: Broker, topic: str, mut out: Vec<Target>) {
+    let groups = b.router.shared_for(topic)
+    for g in 0u64..groups.len() {
+        let at = groups[g]
+        let size = b.router.groups[at].members.len()
+        let turn = b.router.groups[at].next
+        let chosen: Option<Target> = .None
+        let after = turn
+        for step in 0u64..size {
+            let m = (turn + step) % size
+            let member = b.router.groups[at].members[m]
+            let .Some(session) = session_keyed(b, member.client) else { continue }
+            if !may(b, session, AclAccess.Read, topic) { continue }
+            let online = b.sessions[session].conn != 0u64
+            if !online && chosen.is_some() { continue }
+            let keeps = (member.options & blood_mqtt.codec.RETAIN_AS_PUBLISHED) != 0u8
+            chosen = .Some(Target { session, qos: member.qos, retain_as_published: keeps })
+            after = m + 1u64
+            if online { break }
+        }
+        if chosen is .Some(target) {
+            out.push(target)
+            b.router.groups[at].next = after % size
+        }
+    }
+}
+
+/// What a publisher's topic alias makes of a PUBLISH.
+enum Aliased {
+    AsSent,
+    /// The topic the alias stands for.
+    Named(str),
+    /// The reason to disconnect with.
+    Refused(u8),
+}
+
+fn topic_alias(properties: [blood_mqtt.codec.Property]) -> Option<u16> {
+    for i in 0u64..properties.len() {
+        if properties[i] is .TopicAlias(value) { return .Some(value) }
+    }
+    .None
+}
+
+/// Records or looks up the alias session `i`'s connection used (MQTT 5.0, 3.3.2.3.4).
+fn resolve_alias(mut b: Broker, i: u64, publish: blood_mqtt.codec.Publish) -> Aliased {
+    let asked: Option<u16> = if b.sessions[i].version.is_v5() { topic_alias(publish.properties) } else { .None }
+    let .Some(alias) = asked else {
+        return if publish.topic.is_empty() { .Refused(blood_mqtt.codec.REASON_TOPIC_ALIAS_INVALID) } else { .AsSent }
+    }
+    if alias == 0u16 || alias > b.config.max_topic_alias { return .Refused(blood_mqtt.codec.REASON_TOPIC_ALIAS_INVALID) }
+    if !publish.topic.is_empty() {
+        if blood_mqtt.codec.is_valid_topic_name(publish.topic) {
+            b.sessions[i].aliases.insert(alias, publish.topic.clone())
+        }
+        return .AsSent
+    }
+    if b.sessions[i].aliases.get_view(alias) is .Some(topic) { return .Named(topic.to_owned()) }
+    .Refused(blood_mqtt.codec.REASON_PROTOCOL_ERROR)
+}
+
 /// `message` has a valid topic and a QoS of 0 or 1. `publisher` is the session
 /// it came from, or 0.
 fn route(mut b: Broker, publisher: u64, message: blood_mqtt.codec.Publish) -> Fanout {
@@ -82,6 +145,9 @@ fn fan_out(mut b: Broker, publisher: u64, copy: blood_mqtt.codec.Publish, expire
     let dropped = 0u64
     let shared = SharedQos0.new()
     let resolved = take_targets(mut b, publisher, copy.topic)
+    // Shared picks change with every message, so they ride along uncached.
+    let cached = resolved.targets.len()
+    pick_shared(mut b, copy.topic, mut resolved.targets)
     shared.sole = resolved.targets.len() == 1u64
     for n in 0u64..resolved.targets.len() {
         let found = resolved.targets[n]
@@ -92,6 +158,7 @@ fn fan_out(mut b: Broker, publisher: u64, copy: blood_mqtt.codec.Publish, expire
             if accepted { queued = queued + 1u64 } else { dropped = dropped + 1u64 }
         }
     }
+    resolved.targets.truncate(cached)
     keep_targets(mut b, move resolved)
     Fanout { queued, dropped }
 }

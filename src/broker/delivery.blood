@@ -511,6 +511,7 @@ fn discard(mut b: Broker, i: u64, j: u64) {
         _ => 0u64,
     }
     let _gone = Vec.try_remove(mut b.sessions[i].inflight, j)
+    b.changed = true
     forget(mut b, i, size)
 }
 
@@ -544,6 +545,7 @@ fn deliver(
         properties: message.properties.clone(),
     }
     b.sessions[i].queued.push_back(Kept { message: move copy, expires_ns })
+    b.changed = true
     pump(mut b, i)
     .Some(true)
 }
@@ -589,6 +591,7 @@ fn pubrec_received(mut b: Broker, i: u64, packet_id: u16, reason: u8) {
             b.sessions[i].inflight[j].packet = blood_mqtt.codec.Packet.Pubrel { packet_id }
             b.sessions[i].inflight[j].expires_ns = 0u64
             b.sessions[i].inflight[j].due = true
+            b.changed = true
             forget(mut b, i, size)
         } else if qos == 0u8 {
             // A repeated PUBREC is answered again.

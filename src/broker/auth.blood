@@ -49,6 +49,8 @@ pub struct Config {
     max_connects: u64 = 0u64,
     connect_window_ns: u64 = 10_000_000_000u64,
     connect_ban_ns: u64 = 60_000_000_000u64,
+    /// Topic aliases a 5.0 client may set on its connection; 0 offers none.
+    max_topic_alias: u16 = 16u16,
 }
 
 const ACCEPTED: u8 = 0u8

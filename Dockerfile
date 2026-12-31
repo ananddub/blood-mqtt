@@ -26,15 +26,17 @@ RUN BLOOD_CPU=generic blood build --release --lto full -o /out/blood_mqtt \
 RUN mkdir -p /rootfs \
  && cp /out/blood_mqtt /rootfs/ \
  && for lib in $(ldd /out/blood_mqtt | grep -o '/[^ ]*' ); do cp --parents -L "$lib" /rootfs/; done \
- && find /rootfs -name '*.so*' -exec strip --strip-unneeded {} +
+ && find /rootfs -name '*.so*' -exec strip --strip-unneeded {} + \
+ && mkdir /rootfs-data
 
 FROM scratch
 COPY --from=build /rootfs/ /
-# An unprivileged user: the broker writes nothing and needs no ports below 1024.
+# For --data-dir: a new volume mounted here takes this ownership.
+COPY --from=build --chown=65534:65534 /rootfs-data /data
+# An unprivileged user: the broker writes only under --data-dir and needs no
+# ports below 1024.
 USER 65534:65534
 EXPOSE 1883 8883 8083 9090
-# Nothing is kept on disk, and as process 1 the broker would ignore SIGTERM.
-STOPSIGNAL SIGKILL
 ENTRYPOINT ["/blood_mqtt"]
 # Every address, so that `-p` reaches the broker. Arguments given to `docker run`
 # replace these: repeat `--bind 0.0.0.0` before adding flags.

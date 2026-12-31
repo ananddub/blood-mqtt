@@ -95,7 +95,9 @@ pub fn Broker.connect_as(
     let properties: Vec<blood_mqtt.codec.Property> = Vec.new()
     if version.is_v5() {
         properties.push(blood_mqtt.codec.Property.SubscriptionIdAvailable { value: 0u8 })
-        properties.push(blood_mqtt.codec.Property.SharedAvailable { value: 0u8 })
+        if b.config.max_topic_alias > 0u16 {
+            properties.push(blood_mqtt.codec.Property.TopicAliasMaximum { value: b.config.max_topic_alias })
+        }
         if client_id.is_empty() {
             // Not a name a client has chosen for itself.
             loop {
@@ -116,6 +118,8 @@ pub fn Broker.connect_as(
     if !present { open_session(mut b, key, move client_id, connect.username.clone(), version) }
     let .Some(i) = session_keyed(b, key) else { return .Some(conn) }
     b.sessions[i].conn = conn
+    // Aliases last as long as the connection that set them.
+    b.sessions[i].aliases.clear()
     b.key_on.insert(conn, key)
     b.sessions[i].version = version
     b.sessions[i].expiry_s = terms.expiry_s
@@ -180,6 +184,7 @@ fn terms_of(connect: blood_mqtt.codec.Connect, version: blood_mqtt.codec.Version
 
 /// Adds an empty session; `connect_as` then fills in what CONNECT asked for.
 fn open_session(mut b: Broker, key: u64, move client_id: str, move owner: Option<str>, version: blood_mqtt.codec.Version) {
+    b.changed = true
     b.session_at.insert(key, b.sessions.len())
     if !client_id.is_empty() { b.name_at.insert(client_id.clone(), key) }
     b.sessions.push(Session {
@@ -202,6 +207,7 @@ fn open_session(mut b: Broker, key: u64, move client_id: str, move owner: Option
         awaiting_rel: std.Set.new(),
         bucket: TokenBucket.new(0u64, 0u64, 0u64),
         armed: 0u64,
+        aliases: std.Map.new(),
     })
 }
 
@@ -251,6 +257,8 @@ fn end_connection(mut b: Broker, conn: u64) {
     drop_link(mut b, conn)
     if session_on(b, conn) is .Some(i) {
         b.sessions[i].conn = 0u64
+        b.sessions[i].aliases.clear()
+        b.changed = true
         let _on = b.key_on.remove(conn)
         b.sessions[i].gone_at_ns = std.perf.now_ns()
         b.sessions[i].will = .None

@@ -1,0 +1,23 @@
+// The users file. Run: blood test -k "users file"
+namespace blood_mqtt.broker
+
+test "users file: names, passwords with colons and spaces, comments" {
+    let users = parse_users("# who\r\n\nann:s3cret\r\nbob:a:b c \n")?
+    assert users.len() == 2u64
+    let line: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let broker = Broker.new(Config { users })
+    assert broker.connect(with_user("1", "ann", [115u8, 51u8, 99u8, 114u8, 101u8, 116u8]), line.sink()).is_some()
+    assert broker.connect(with_user("2", "bob", [97u8, 58u8, 98u8, 32u8, 99u8, 32u8]), line.sink()).is_some()
+    assert broker.connect(with_user("3", "ann", [120u8]), line.sink()).is_none()
+    assert broker.connect(connecting("4", true), line.sink()).is_none()
+    broker.close()
+    std.sync.Channel.release(move line)
+}
+
+test "users file: a bad line is named, and an empty file is refused" {
+    for case in [("ann\n", 1u64), ("\n:x\n", 2u64), ("ann:\n", 1u64), ("a:1\na:2\n", 2u64), ("# none\n", 0u64)] {
+        let (text, wanted) = case
+        let line: u64 = try { let _users = parse_users(text)?; 99u64 } catch { std.Malformed { at } => at }
+        assert line == wanted
+    }
+}

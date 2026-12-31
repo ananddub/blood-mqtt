@@ -1,0 +1,51 @@
+// Topic aliases. Run: blood test -k "topic alias"
+namespace blood_mqtt.broker
+
+fn under_alias(topic: str, alias: u16) -> blood_mqtt.codec.Packet {
+    let publish = publication(topic, [1u8], 0u8, false)
+    publish.properties = [blood_mqtt.codec.Property.TopicAlias { value: alias }]
+    blood_mqtt.codec.Packet.Publish { publish: move publish }
+}
+
+test "topic alias: stands for the topic set on the same connection" {
+    let broker = Broker.new(Config {})
+    let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let conn = join(mut broker, connecting("p", true), inbox)
+    assert broker.subscribe(conn, 1u16, wanting("a/b", 0u8)).is_some()
+    let _suback = take5(inbox)
+    for topic in ["a/b", ""] {
+        assert broker.handle_as(conn, under_alias(topic, 3u16), blood_mqtt.codec.Extras {}) is .Continue
+        let .Some(got) = publish_on(inbox) else { assert false }
+        // The subscriber is told the name, not the alias.
+        assert got.topic == "a/b" && got.properties.is_empty()
+    }
+    Broker.close(move broker)
+    std.sync.Channel.release(move inbox)
+}
+
+test "topic alias: unknown, zero-capacity or out of range ends the connection" {
+    for bad in [(9u16, blood_mqtt.codec.REASON_PROTOCOL_ERROR), (17u16, blood_mqtt.codec.REASON_TOPIC_ALIAS_INVALID)] {
+        let broker = Broker.new(Config {})
+        let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+        let conn = join(mut broker, connecting("p", true), inbox)
+        let (alias, reason) = bad
+        assert broker.handle_as(conn, under_alias("", alias), blood_mqtt.codec.Extras {}) is .Violation
+        assert reason_of(inbox) == .Some(reason)
+        Broker.close(move broker)
+        std.sync.Channel.release(move inbox)
+    }
+}
+
+test "topic alias: a new connection starts with none" {
+    let broker = Broker.new(Config {})
+    let first: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let conn = join(mut broker, connecting("p", false), first)
+    assert broker.handle_as(conn, under_alias("t", 1u16), blood_mqtt.codec.Extras {}) is .Continue
+    broker.drop_connection(conn)
+    let second: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let back = join(mut broker, connecting("p", false), second)
+    assert broker.handle_as(back, under_alias("", 1u16), blood_mqtt.codec.Extras {}) is .Violation
+    Broker.close(move broker)
+    std.sync.Channel.release(move first)
+    std.sync.Channel.release(move second)
+}
