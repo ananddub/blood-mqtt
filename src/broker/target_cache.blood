@@ -1,0 +1,78 @@
+// Where the last messages on a topic went, so that the next one need not be
+// routed again. Any change to sessions or subscriptions empties it.
+//
+// Its size is bounded: topic names come from publishers, who may use a new one
+// every time.
+namespace blood_mqtt.broker
+
+/// Most topics remembered.
+const CACHED_TOPICS: u64 = 1024u64
+/// Most targets remembered, over all topics.
+const CACHED_TARGETS: u64 = 65_536u64
+/// Longer topic names are routed every time.
+const CACHED_TOPIC_BYTES: u64 = 256u64
+
+/// One session a message on a topic goes to.
+@derive(Copy)
+struct Target {
+    /// Its place in `Broker.sessions`.
+    session: u64,
+    qos: u8,
+    retain_as_published: bool,
+}
+
+struct TargetCache {
+    /// Topic name to its place in `lists`.
+    at: std.Map<str, u64>,
+    lists: Vec<Vec<Target>>,
+    /// Targets in all lists together.
+    held: u64,
+}
+
+/// The targets of one message. A cached list is on loan from `slot` until
+/// `keep_targets` puts it back.
+struct Resolved {
+    targets: Vec<Target>,
+    slot: Option<u64>,
+}
+
+fn TargetCache.new() -> TargetCache {
+    TargetCache { at: std.Map.new(), lists: Vec.new(), held: 0u64 }
+}
+
+fn TargetCache.clear(mut c: TargetCache) {
+    c.at.clear()
+    c.lists.clear()
+    c.held = 0u64
+}
+
+/// The sessions subscribed to `topic`, as a message from `publisher` reaches them.
+fn take_targets(mut b: Broker, publisher: u64, topic: str) -> Resolved {
+    // A publisher's `NO_LOCAL` filters make its targets its own.
+    let shared = topic.len() <= CACHED_TOPIC_BYTES && !b.router.has_no_local(publisher)
+    if shared {
+        if b.targets.at.lookup(topic) is .Some(at) {
+            return Resolved { targets: std.mem.replace(mut b.targets.lists[at], Vec.new()), slot: .Some(at) }
+        }
+    }
+    let targets: Vec<Target> = Vec.new()
+    for found in b.router.matches_from(topic, publisher) {
+        let .Some(session) = session_keyed(b, found.client) else { continue }
+        targets.push(Target { session, qos: found.qos, retain_as_published: found.retain_as_published })
+    }
+    if !shared || targets.len() > CACHED_TARGETS { return Resolved { targets, slot: .None } }
+    if b.targets.lists.len() >= CACHED_TOPICS || b.targets.held + targets.len() > CACHED_TARGETS {
+        b.targets.clear()
+    }
+    let at = b.targets.lists.len()
+    b.targets.at.insert(topic.clone(), at)
+    b.targets.held = b.targets.held + targets.len()
+    b.targets.lists.push(Vec.new())
+    Resolved { targets, slot: .Some(at) }
+}
+
+/// Puts a list from `take_targets` back. Nothing may have emptied the cache since.
+fn keep_targets(mut b: Broker, move resolved: Resolved) {
+    let Resolved { targets, slot } = move resolved
+    if slot is .Some(at) { b.targets.lists[at] = move targets }
+}

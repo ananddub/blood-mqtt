@@ -68,6 +68,7 @@ pub fn Broker.connect_as(
         return .None
     }
     let resumed = take_over(mut b, connect)
+    b.targets.clear()
 
     let conn = next_number(mut b)
     b.link_at.insert(conn, Vec.len_linear(b.links))
@@ -205,9 +206,10 @@ fn end_session(mut b: Broker, i: u64) {
 
 /// Frees the connection; a session that does not outlive it goes too.
 fn end_connection(mut b: Broker, conn: u64) {
+    b.targets.clear()
     flush(mut b, conn)
     // Its channel is about to close.
-    mark_ready(mut b, conn)
+    mark_ready(mut b, conn, 0u64)
     drop_link(mut b, conn)
     if session_on(b, conn) is .Some(i) {
         b.sessions[i].conn = 0u64

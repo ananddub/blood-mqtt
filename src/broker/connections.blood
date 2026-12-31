@@ -16,6 +16,8 @@ struct Client {
     /// Bytes on their way out; `sent` of them the socket has taken.
     out: std.bytes.Bytes,
     sent: u64,
+    /// When `out` was last filled.
+    filled_ns: u64,
     /// The broker's number for the connection, or 0 before CONNACK.
     conn: u64,
     version: blood_mqtt.codec.Version,
@@ -104,6 +106,7 @@ fn accept_clients(mut l: Loop, listener: std.os.Fd, options: ServerOptions) need
             inbox: blood_mqtt.transport.Inbox.new(),
             out: std.bytes.Bytes.new(),
             sent: 0u64,
+            filled_ns: 0u64,
             conn: 0u64,
             version: blood_mqtt.codec.Version.V311,
             last_packet_ns: std.perf.now_ns(),

@@ -8,6 +8,10 @@ const BATCH_PACKETS: u64 = 256u64
 const WRITE_BYTES: u64 = 65_536u64
 /// Most bytes one read takes from a socket.
 const READ_BYTES: u64 = 65_536u64
+/// A connection with nothing to write for this long gives up its buffer.
+const IDLE_BUFFER_NS: u64 = 1_000_000_000u64
+/// A buffer this small is kept however long it is idle.
+const SMALL_BUFFER: u64 = 4096u64
 
 fn reason_for(fault: blood_mqtt.codec.Fault) -> u8 {
     match fault {
@@ -211,16 +215,29 @@ fn read_client(
     }
 }
 
-/// Moves what is waiting in the channel to `out`, up to `WRITE_BYTES`.
-fn refill(mut l: Loop, i: u64) {
+/// Moves what is waiting in the channel to `out`, up to `WRITE_BYTES`. The
+/// buffer is kept for the next time, unless one large packet has stretched it.
+fn refill(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) {
     l.clients[i].sent = 0u64
-    // Idle connections keep no large buffer.
-    if l.clients[i].out.cap() > 4096u64 { l.clients[i].out = std.bytes.Bytes.new() } else { l.clients[i].out.clear() }
+    if l.clients[i].out.cap() > 4u64 * WRITE_BYTES { l.clients[i].out = std.bytes.Bytes.new() } else { l.clients[i].out.clear() }
     let outboxes = Vec.view_linear(l.outboxes)
     while l.clients[i].out.len() < WRITE_BYTES {
         let .Ok(wire) = outboxes[i].try_recv() else { break }
         l.clients[i].out.push_bytes(wire.view_of())
     }
+    let taken = l.clients[i].out.len()
+    if taken == 0u64 { return }
+    l.clients[i].filled_ns = std.perf.now_ns()
+    let conn = l.clients[i].conn
+    broker.with { mut b => b.drained(conn, taken) }
+}
+
+/// Frees the buffer of a connection that has written all of it and stayed quiet.
+fn release_idle_buffer(mut l: Loop, i: u64, now_ns: u64) {
+    if l.clients[i].out.cap() <= SMALL_BUFFER || l.clients[i].sent != l.clients[i].out.len() { return }
+    if now_ns < l.clients[i].filled_ns || now_ns - l.clients[i].filled_ns < IDLE_BUFFER_NS { return }
+    l.clients[i].out = std.bytes.Bytes.new()
+    l.clients[i].sent = 0u64
 }
 
 /// Writes what is queued until the socket is full. A connection that is
@@ -230,7 +247,7 @@ fn write_client(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) needs { std
     l.clients[i].blocked = false
     loop {
         if l.clients[i].sent == l.clients[i].out.len() {
-            refill(mut l, i)
+            refill(mut l, broker, i)
             if l.clients[i].out.is_empty() { break }
         }
         let sockets = Vec.view_linear(l.sockets)
@@ -268,13 +285,15 @@ fn write_client(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) needs { std
     }
 }
 
-/// `deliver_ready`, but only once some connection has a quarter of its queue
-/// waiting. Until then more is left to gather, for fewer writes.
+/// `deliver_ready`, but only once some connection has been given a quarter of
+/// its queue or of its byte budget. Until then more is left to gather, for fewer writes.
 fn deliver_backlog(mut l: Loop, broker: std.sync.Mutex<Broker>, options: ServerOptions)
     needs { std.sys.Net, std.sys.Poll }
 {
-    let waiting = broker.with { mut b => b.backlog() }
-    if waiting >= std.num.max(options.queue / 4u64, 1u64) { deliver_ready(mut l, broker) }
+    let filling = broker.with { mut b =>
+        b.backlog() >= std.num.max(options.queue / 4u64, 1u64) || b.backlog_bytes() >= b.config.max_held_bytes / 4u64
+    }
+    if filling { deliver_ready(mut l, broker) }
 }
 
 /// Writes to every connection the broker has queued something for.

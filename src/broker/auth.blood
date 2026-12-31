@@ -17,6 +17,11 @@ pub struct Config {
     max_inflight: u64 = 32u64,
     /// QoS 1 messages queued behind the window, per client. More are dropped.
     max_queued: u64 = 1000u64,
+    /// Bytes of messages that may wait for one connection's writer. Past it, QoS
+    /// 0 is dropped and QoS 1 waits; one larger message still goes when nothing
+    /// else is waiting. Applies to a watched broker (`Broker.watch`), whose
+    /// writer reports what it has taken (`Broker.drained`).
+    max_held_bytes: u64 = 1_048_576u64,
     /// Stored and connected sessions together.
     max_sessions: u64 = 1000u64,
     max_retained: u64 = 1000u64,

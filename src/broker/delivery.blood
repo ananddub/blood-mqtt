@@ -11,6 +11,13 @@ struct Pending {
     bytes: std.bytes.Bytes,
 }
 
+/// What a connection has been given since `take_ready`.
+@derive(Copy)
+struct Added {
+    writes: u64,
+    bytes: u64,
+}
+
 /// Queues bytes on a connection, after anything held back for it. False if it
 /// is gone or its queue is full.
 fn enqueue(mut b: Broker, conn: u64, move wire: Vec<u8>) -> bool {
@@ -18,18 +25,42 @@ fn enqueue(mut b: Broker, conn: u64, move wire: Vec<u8>) -> bool {
     queue_wire(mut b, conn, move wire)
 }
 
+/// `enqueue` for a PUBLISH, which the connection's byte budget applies to.
+fn enqueue_publish(mut b: Broker, conn: u64, move wire: Vec<u8>) -> bool {
+    flush(mut b, conn)
+    has_room(b, conn, wire.len()) && queue_wire(mut b, conn, move wire)
+}
+
+/// Whether `size` more bytes of messages may wait for `conn`.
+fn has_room(b: Broker, conn: u64, size: u64) -> bool {
+    if !b.watched { return true }
+    let held = b.held.lookup(conn) ?? 0u64
+    held == 0u64 || held + size <= b.config.max_held_bytes
+}
+
 fn queue_wire(mut b: Broker, conn: u64, move wire: Vec<u8>) -> bool {
+    let size = wire.len()
     let .Some(i) = link_of(b, conn) else { return false }
     let queued = std.sync.Sink.try_send(Vec.view_linear(b.links)[i].sink, move wire).is_ok()
-    if queued { mark_ready(mut b, conn) }
+    if queued { mark_ready(mut b, conn, size) }
     queued
 }
 
-fn mark_ready(mut b: Broker, conn: u64) {
+fn mark_ready(mut b: Broker, conn: u64, size: u64) {
     if !b.watched { return }
-    let writes = (b.ready.lookup(conn) ?? 0u64) + 1u64
-    b.ready.insert(conn, writes)
-    if writes > b.backlog { b.backlog = writes }
+    let added = b.ready.lookup(conn) ?? Added { writes: 0u64, bytes: 0u64 }
+    added.writes = added.writes + 1u64
+    added.bytes = added.bytes + size
+    b.ready.insert(conn, added)
+    if added.writes > b.backlog { b.backlog = added.writes }
+    if added.bytes > b.backlog_bytes { b.backlog_bytes = added.bytes }
+    b.held.insert(conn, (b.held.lookup(conn) ?? 0u64) + size)
+}
+
+/// The writer has taken `size` bytes off `conn`'s channel.
+pub fn Broker.drained(mut b: Broker, conn: u64, size: u64) {
+    let .Some(held) = b.held.lookup(conn) else { return }
+    b.held.insert(conn, held - std.num.min(held, size))
 }
 
 /// For a server that writes the channels itself: while watched, the broker
@@ -38,6 +69,8 @@ pub fn Broker.watch(mut b: Broker, on: bool) {
     b.watched = on
     b.ready.clear()
     b.backlog = 0u64
+    b.backlog_bytes = 0u64
+    b.held.clear()
 }
 
 /// Moves those connection numbers to `out`.
@@ -48,6 +81,12 @@ pub fn Broker.take_ready(mut b: Broker, mut out: Vec<u64>) {
     }
     b.ready.clear()
     b.backlog = 0u64
+    b.backlog_bytes = 0u64
+}
+
+/// The most bytes any connection has been given since `take_ready`.
+pub fn Broker.backlog_bytes(b: Broker) -> u64 {
+    b.backlog_bytes
 }
 
 /// The most writes any connection has had since `take_ready`: how full the
@@ -67,7 +106,15 @@ fn flush_at(mut b: Broker, i: u64) {
     if b.pending[i].bytes.is_empty() { return }
     let conn = b.pending[i].conn
     let bytes = std.mem.replace(mut b.pending[i].bytes, std.bytes.Bytes.new())
-    let _queued = queue_wire(mut b, conn, std.bytes.Bytes.into_vec(move bytes))
+    b.chunk_hint = std.num.min(bytes.len(), BATCH_BYTES)
+    if !has_room(b, conn, bytes.len()) { return }
+    // A buffer mostly unused is copied, so that a queue holds what it counts.
+    let wire: Vec<u8> = if bytes.cap() > 2u64 * bytes.len() {
+        bytes.view_of().to_vec()
+    } else {
+        std.bytes.Bytes.into_vec(move bytes)
+    }
+    let _queued = queue_wire(mut b, conn, move wire)
 }
 
 /// Until `end_batch`, QoS 0 messages are gathered into one write per connection,
@@ -92,7 +139,7 @@ pub fn Broker.end_batch(mut b: Broker) {
 fn pending_of(mut b: Broker, conn: u64) -> u64 {
     if b.pending_index.lookup(conn) is .Some(i) { return i }
     b.pending_index.insert(conn, b.pending.len())
-    b.pending.push(Pending { conn, bytes: std.bytes.Bytes.new() })
+    b.pending.push(Pending { conn, bytes: std.bytes.Bytes.with_capacity(b.chunk_hint) })
     b.pending.len() - 1u64
 }
 
@@ -147,7 +194,7 @@ fn deliver_qos0(
         copy.packet_id = 0u16
         let packet = blood_mqtt.codec.Packet.Publish { publish: move copy }
         let .Some(wire) = publish_wire(b, i, packet, expires_ns) else { return .Some(false) }
-        return .Some(enqueue(mut b, conn, move wire))
+        return .Some(enqueue_publish(mut b, conn, move wire))
     }
     let version = b.sessions[i].version
     let form: Option<u64> = try { Option.Some(form_of(mut shared, message, version, retain)?) } catch {
@@ -155,7 +202,7 @@ fn deliver_qos0(
     }
     let .Some(at) = form else { return .Some(false) }
     if shared.forms[at].len() > b.sessions[i].max_packet { return .Some(false) }
-    if !b.batching { return .Some(enqueue(mut b, conn, shared.forms[at].view_of().to_vec())) }
+    if !b.batching { return .Some(enqueue_publish(mut b, conn, shared.forms[at].view_of().to_vec())) }
     let held = pending_of(mut b, conn)
     b.pending[held].bytes.push_bytes(shared.forms[at].view_of())
     if b.pending[held].bytes.len() >= BATCH_BYTES { flush(mut b, conn) }
@@ -292,7 +339,7 @@ fn send_due(mut b: Broker, i: u64, now_ns: u64) -> bool {
         }
         // DUP is bit 3 of the first header byte.
         if b.sessions[i].inflight[j].sent { wire[0u64] = wire[0u64] | 0x08u8 }
-        if !enqueue(mut b, conn, move wire) { break }
+        if !enqueue_publish(mut b, conn, move wire) { break }
         b.sessions[i].inflight[j].due = false
         b.sessions[i].inflight[j].sent = true
         b.sessions[i].inflight[j].sent_at_ns = now_ns

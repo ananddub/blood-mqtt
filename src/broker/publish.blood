@@ -64,15 +64,17 @@ fn fan_out(mut b: Broker, publisher: u64, copy: blood_mqtt.codec.Publish, expire
     let queued = 0u64
     let dropped = 0u64
     let shared = SharedQos0.new()
-    for found in b.router.matches_from(copy.topic, publisher) {
-        let .Some(i) = session_keyed(b, found.client) else { continue }
+    let resolved = take_targets(mut b, publisher, copy.topic)
+    for n in 0u64..resolved.targets.len() {
+        let found = resolved.targets[n]
         let qos: u8 = if found.qos < copy.qos { found.qos } else { copy.qos }
         // Otherwise only a new subscription gets a message marked as retained.
         let retain = found.retain_as_published && copy.retain
-        if deliver(mut b, i, copy, qos, retain, expires_ns, mut shared) is .Some(accepted) {
+        if deliver(mut b, found.session, copy, qos, retain, expires_ns, mut shared) is .Some(accepted) {
             if accepted { queued = queued + 1u64 } else { dropped = dropped + 1u64 }
         }
     }
+    keep_targets(mut b, move resolved)
     Fanout { queued, dropped }
 }
 

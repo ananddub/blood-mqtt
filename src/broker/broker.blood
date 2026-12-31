@@ -3,6 +3,7 @@
 //
 //   broker.blood     the state itself, and finding and dropping its entries
 //   router.blood     subscriptions; topic_tree.blood finds who wants a name
+//   target_cache.blood  where the latest topics went
 //   connect.blood    CONNECT, takeover, disconnect, wills and expiry
 //   publish.blood    routing a message to its subscribers, and retaining it
 //   delivery.blood   queueing bytes for a connection, batching and QoS 1
@@ -91,6 +92,7 @@ pub linear struct Broker {
     priv session_at: std.Map<u64, u64>,
     priv key_on: std.Map<u64, u64>,
     priv router: Router,
+    priv targets: TargetCache,
     priv retained: Vec<Kept>,
     /// Source of session keys and connection numbers.
     priv last_number: u64,
@@ -99,11 +101,16 @@ pub linear struct Broker {
     /// Connection number to its place in `pending`.
     priv pending_index: std.Map<u64, u64>,
     priv watched: bool,
-    /// While `watched`, the connections something has been queued for, and how
-    /// many writes each has had since they were last taken.
-    priv ready: std.Map<u64, u64>,
-    /// The most writes any one of them has had.
+    /// While `watched`, the connections something has been queued for, and what
+    /// each has had since they were last taken.
+    priv ready: std.Map<u64, Added>,
+    /// The most writes, and the most bytes, any one of them has had.
     priv backlog: u64,
+    priv backlog_bytes: u64,
+    /// While `watched`, the bytes waiting for each connection's writer.
+    priv held: std.Map<u64, u64>,
+    /// The size of the last batched chunk, to size the next one.
+    priv chunk_hint: u64,
 }
 
 /// What happened to one published message.
@@ -133,6 +140,7 @@ pub fn Broker.new(move config: Config) -> Broker {
         session_at: std.Map.new(),
         key_on: std.Map.new(),
         router: Router.new(),
+        targets: TargetCache.new(),
         retained: Vec.new(),
         last_number: 0u64,
         batching: false,
@@ -141,12 +149,15 @@ pub fn Broker.new(move config: Config) -> Broker {
         watched: false,
         ready: std.Map.new(),
         backlog: 0u64,
+        backlog_bytes: 0u64,
+        held: std.Map.new(),
+        chunk_hint: 0u64,
     }
 }
 
 /// Releases every connection's sink.
 pub fn Broker.close(move b: Broker) {
-    let Broker { config, sessions, links, link_at, session_at, key_on, router, retained, last_number, batching, pending, pending_index, watched, ready, backlog } = move b
+    let Broker { config, sessions, links, link_at, session_at, key_on, router, targets, retained, last_number, batching, pending, pending_index, watched, ready, backlog, backlog_bytes, held, chunk_hint } = move b
     Vec.drain_with(move links) { move link => release_link(move link) }
 }
 
@@ -194,6 +205,7 @@ fn link_of(b: Broker, conn: u64) -> Option<u64> {
 /// Releases the connection's sink, if it still has one.
 fn drop_link(mut b: Broker, conn: u64) {
     let .Some(i) = b.link_at.remove(conn) else { return }
+    let _held = b.held.remove(conn)
     try { release_link(Vec.swap_remove(mut b.links, i)?) } catch {
         // `link_at` names a place in `links`.
         std.NotFound => assert false,
@@ -208,6 +220,8 @@ fn remove_session(mut b: Broker, i: u64) {
     let key = b.sessions[i].key
     let conn = b.sessions[i].conn
     b.router.remove_client(key)
+    // Cached targets name sessions by their place.
+    b.targets.clear()
     let _on = b.key_on.remove(conn)
     let _at = b.session_at.remove(key)
     let _gone = try Vec.swap_remove(mut b.sessions, i)

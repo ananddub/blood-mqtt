@@ -50,6 +50,7 @@ fn check_deadlines(mut l: Loop, broker: std.sync.Mutex<Broker>) needs { std.sys.
     while i > 0u64 {
         i = i - 1u64
         if i >= l.clients.len() { continue }
+        release_idle_buffer(mut l, i, now)
         let closing = l.clients[i].closing_ns
         if closing != 0u64 {
             if now > closing && now - closing >= FLUSH_NS { close_client(mut l, i) }

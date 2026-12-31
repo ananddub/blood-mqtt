@@ -87,3 +87,80 @@ test "broker qos 0: one message shared by subscribers of both versions" {
     new.release()
     small.release()
 }
+
+/// How many sessions a publish from `publisher` reached, queued or not.
+fn reached(mut b: Broker, publisher: u64, topic: str) -> u64 {
+    try {
+        let fanout = publish_from(mut b, publisher, publication(topic, [1u8], 0u8, false))?
+        fanout.queued + fanout.dropped
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => 99u64,
+    }
+}
+
+test "broker: a watched connection holds no more bytes than its budget" {
+    let slow = inbox()
+    // Each message below is 6 bytes on the wire.
+    let broker = Broker.new(Config { max_held_bytes: 20u64 })
+    let conn = broker.connect(connecting("s", true), slow.sink()) ?? 0u64
+    let _codes = broker.subscribe(conn, 1u16, wanting("t", 0u8))
+    skip(slow)
+    skip(slow)
+    broker.watch(true)
+
+    for n in 0u64..5u64 { assert reached(mut broker, 0u64, "t") == 1u64 }
+    assert slow.len() == 3u64
+    broker.drained(conn, 6u64)
+    assert reached(mut broker, 0u64, "t") == 1u64 && slow.len() == 4u64
+
+    // One message over the whole budget still goes when nothing waits.
+    broker.drained(conn, 1000u64)
+    let long = "t"
+    for n in 0u64..30u64 { long.push("x") }
+    let _more = broker.subscribe(conn, 2u16, wanting(long, 0u8))
+    broker.drained(conn, 1000u64)
+    assert reached(mut broker, 0u64, long) == 1u64 && slow.len() == 6u64
+    broker.close()
+    slow.release()
+}
+
+test "broker: cached targets follow subscribers as they come and go" {
+    let one = inbox()
+    let two = inbox()
+    let broker = Broker.new(Config {})
+    let first = broker.connect(connecting("one", true), one.sink()) ?? 0u64
+    let _a = broker.subscribe(first, 1u16, wanting("t", 0u8))
+    assert reached(mut broker, 0u64, "t") == 1u64 && reached(mut broker, 0u64, "t") == 1u64
+
+    let second = broker.connect(connecting("two", true), two.sink()) ?? 0u64
+    let _b = broker.subscribe(second, 1u16, wanting("t", 0u8))
+    assert reached(mut broker, 0u64, "t") == 2u64
+
+    let _gone = broker.unsubscribe(second, 2u16, ["t"])
+    assert reached(mut broker, 0u64, "t") == 1u64
+
+    let _again = broker.subscribe(second, 3u16, wanting("t", 0u8))
+    assert reached(mut broker, 0u64, "t") == 2u64
+    // The first session's removal moves the second into its place.
+    broker.disconnect(first)
+    assert reached(mut broker, 0u64, "t") == 1u64
+    broker.disconnect(second)
+    assert reached(mut broker, 0u64, "t") == 0u64
+    broker.close()
+    one.release()
+    two.release()
+}
+
+test "mqtt 5.0: broker: a NO_LOCAL publisher does not share cached targets" {
+    let own = inbox()
+    let broker = Broker.new(Config {})
+    let conn = join(mut broker, connecting("own", true), own)
+    let options: Vec<u8> = [blood_mqtt.codec.NO_LOCAL]
+    let _codes = broker.subscribe_as(conn, 1u16, wanting("t", 0u8), blood_mqtt.codec.Extras { options })
+    let publisher = broker.sessions[0u64].key
+    assert reached(mut broker, 0u64, "t") == 1u64
+    assert reached(mut broker, publisher, "t") == 0u64
+    assert reached(mut broker, 0u64, "t") == 1u64
+    broker.close()
+    own.release()
+}

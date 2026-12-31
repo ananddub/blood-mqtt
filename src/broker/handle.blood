@@ -45,6 +45,7 @@ pub fn Broker.subscribe_as(
         let qos: u8 = if subscriptions[n].qos > 1u8 { 1u8 } else { subscriptions[n].qos }
         let options: u8 = if v5 && !extras.options.is_empty() { extras.options[n] } else { 0u8 }
         let existed = b.router.subscribe_with(key, filter, qos, options)
+        b.targets.clear()
         codes.push(qos)
         let wanted = (options & blood_mqtt.codec.RETAIN_NEVER) == 0u8
             && !(existed && (options & blood_mqtt.codec.RETAIN_IF_NEW) != 0u8)
@@ -75,6 +76,7 @@ pub fn Broker.unsubscribe(mut b: Broker, conn: u64, packet_id: u16, filters: [st
     let reason_codes: Vec<u8> = Vec.new()
     for n in 0u64..filters.len() {
         let existed = b.router.unsubscribe(key, filters[n])
+        b.targets.clear()
         reason_codes.push(if existed { blood_mqtt.codec.REASON_SUCCESS } else { blood_mqtt.codec.REASON_NO_SUBSCRIPTION_EXISTED })
     }
     enqueue_with(mut b, conn, blood_mqtt.codec.Packet.Unsuback { packet_id }, blood_mqtt.codec.Extras { reason_codes })
