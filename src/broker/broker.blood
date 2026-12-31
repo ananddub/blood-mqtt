@@ -9,6 +9,7 @@
 //   persist.blood    snapshots and the log on disk; users_file.blood reads passwords
 //   delivery.blood   queueing bytes for a connection, batching and QoS 1
 //   handle.blood     acting on the packets of a connected client
+//   cluster.blood    links to the other nodes of a mesh
 //
 // Each connection has a `std.sync.Channel<Vec<u8>>` of encoded packets. The
 // broker holds only a `Sink` of it; the server's event loop writes what it
@@ -174,6 +175,15 @@ pub linear struct Broker {
     /// Of the last snapshot written or restored.
     priv generation: u64,
     priv journal: Journal,
+    /// In a mesh: what follows is kept only then (`cluster.blood`).
+    priv cluster: bool,
+    /// Filters local clients want, each with how many want it.
+    priv interest: std.Map<str, u64>,
+    priv interest_version: u64,
+    /// Sessions that are peers' links.
+    priv links_in: std.Map<u64, bool>,
+    /// The message being routed came from a peer.
+    priv from_peer: bool,
 }
 
 /// What happened to one published message.
@@ -267,13 +277,18 @@ pub fn Broker.new(move config: Config) -> Broker {
         changed: false,
         generation: 0u64,
         journal: Journal.off(),
+        cluster: false,
+        interest: std.Map.new(),
+        interest_version: 0u64,
+        links_in: std.Map.new(),
+        from_peer: false,
     }
 }
 
 /// Releases every connection's sink.
 pub fn Broker.close(move b: Broker) {
     b.publish_metrics()
-    let Broker { config, sessions, links, link_at, session_at, key_on, name_at, router, targets, retained, retained_at, retained_bytes, qos1_bytes, last_number, batching, pending, pending_index, watched, outbound, joining, held, flaps, tally, held_total, metrics, chunk_hint, timers, stalled, changed, generation, journal } = move b
+    let Broker { config, sessions, links, link_at, session_at, key_on, name_at, router, targets, retained, retained_at, retained_bytes, qos1_bytes, last_number, batching, pending, pending_index, watched, outbound, joining, held, flaps, tally, held_total, metrics, chunk_hint, timers, stalled, changed, generation, journal, cluster, interest, interest_version, links_in, from_peer } = move b
     Vec.drain_with(move links) { move link => release_link(move link) }
     std.sync.Shared.release(move metrics)
 }
@@ -336,6 +351,7 @@ fn drop_link(mut b: Broker, conn: u64) {
 fn remove_session(mut b: Broker, i: u64) {
     b.changed = true
     journal_gone(mut b, i)
+    if b.cluster { cluster_forget(mut b, i) }
     let key = b.sessions[i].key
     let conn = b.sessions[i].conn
     b.qos1_bytes = b.qos1_bytes - b.sessions[i].bytes

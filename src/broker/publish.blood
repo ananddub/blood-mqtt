@@ -153,6 +153,8 @@ fn fan_out(mut b: Broker, publisher: u64, copy: blood_mqtt.codec.Publish, expire
     shared.sole = resolved.targets.len() == 1u64
     for n in 0u64..resolved.targets.len() {
         let found = resolved.targets[n]
+        // What a peer forwarded goes to no other peer.
+        if b.from_peer && b.links_in.lookup(b.sessions[found.session].key) is .Some(_) { continue }
         let qos: u8 = if found.qos < copy.qos { found.qos } else { copy.qos }
         // Otherwise only a new subscription gets a message marked as retained.
         let retain = found.retain_as_published && copy.retain

@@ -9,6 +9,9 @@
 // Broker flags (`blood run -- help` lists them) add event loops, a Prometheus
 // endpoint, WebSocket and TLS listeners. `broker` may be left out before them.
 //
+// `--peers` joins brokers into a mesh (`broker/cluster.blood`): each forwards to
+// the others what their clients subscribe to.
+//
 // Without `--users` anyone who can reach the broker may connect. A password in
 // that file may be plain or a `sha256$<salt>$<hex>` record. `--ws-origin` lists
 // the web pages whose browsers `--ws-port` and `--wss-port` (WebSocket over TLS)
@@ -31,6 +34,8 @@ const DEFAULT_PORT: u16 = 1883u16
 const DEFAULT_TLS_PORT: u16 = 8883u16
 /// The snapshot's name inside `--data-dir`.
 const SNAPSHOT_NAME: str = "blood-mqtt.snapshot"
+/// How long an idle event loop sleeps in a mesh.
+const PEER_POLL_NS: u64 = 2_000_000u64
 /// How often the signal watcher looks whether it is still wanted.
 const SIGNAL_WAIT_NS: u64 = 100_000_000u64
 
@@ -45,6 +50,8 @@ broker flags:
   --users <file>         require a login; one username:password to a line
   --data-dir <dir>       keep retained messages and sessions across restarts
   --wal-sync <mode>      when the log is synced: batch (default) or always
+  --peers <list>         other nodes of a mesh, as ip:port, comma-separated
+  --peer-auth <file>     username:password the links to --peers log in with
   --no-plain             no plain TCP listener; needs --ws-port or --tls-cert
   --max-connections <n>  connections and sessions allowed (default 1024000)
   --shards <n>           event loops; 0 is one per CPU (default 1)
@@ -77,6 +84,9 @@ struct BrokerArgs {
     users_file: Option<str>,
     data_dir: Option<str>,
     no_plain: bool,
+    /// The other nodes of the mesh; empty for a broker on its own.
+    peers: Vec<std.sys.SocketAddr>,
+    peer_auth: Option<str>,
     /// `--wal-sync`: true for `batch`, false for `always`; only with `data_dir`.
     wal_batch: Option<bool>,
     /// The browser origins the WebSocket listener admits; empty admits any.
@@ -143,6 +153,8 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
         users_file: .None,
         data_dir: .None,
         no_plain: false,
+        peers: Vec.new(),
+        peer_auth: .None,
         wal_batch: .None,
         ws_origins: Vec.new(),
     }
@@ -174,6 +186,16 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
             found.users_file = .Some(text_at(args, value)?)
         } else if flag == "--data-dir" {
             found.data_dir = .Some(text_at(args, value)?)
+        } else if flag == "--peers" {
+            for entry in text_at(args, value)?.split(",") {
+                let peer: Option<std.sys.SocketAddr> = try { Option.Some(peer_of(entry.trim().clone())?) } catch {
+                    std.Malformed { at } => Option.None,
+                }
+                let .Some(addr) = move peer else { fail std.Malformed { at: value } }
+                found.peers.push(move addr)
+            }
+        } else if flag == "--peer-auth" {
+            found.peer_auth = .Some(text_at(args, value)?)
         } else if flag == "--wal-sync" {
             let mode = text_at(args, value)?
             if mode != "batch" && mode != "always" { fail std.Malformed { at: value } }
@@ -218,6 +240,10 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
     if found.key.is_some() != tls || (!tls && (found.ca.is_some() || found.tls_port.is_some() || found.wss_port.is_some())) {
         fail std.Malformed { at: args.len() }
     }
+    // Peers dial each other's plain listener, and there is no one else to log in to.
+    if (!found.peers.is_empty() && found.no_plain) || (found.peer_auth.is_some() && found.peers.is_empty()) {
+        fail std.Malformed { at: args.len() }
+    }
     // There is no log without a directory.
     if found.wal_batch.is_some() && found.data_dir.is_none() { fail std.Malformed { at: args.len() } }
     // There would be nothing to check.
@@ -252,6 +278,45 @@ fn free_contexts(move contexts: Vec<blood_mqtt.transport.TlsContext>) needs { bl
 fn address_of(ip: str, port: u16) -> std.sys.SocketAddr fails { std.Malformed } {
     if ip.contains(":") { return .V6 { ip: std.sys.Ipv6Addr.parse(ip)?, port } }
     .V4 { ip: std.sys.Ipv4Addr.parse(ip)?, port }
+}
+
+/// `ip:port`, an IPv6 address in brackets.
+fn peer_of(text: str) -> std.sys.SocketAddr fails { std.Malformed } {
+    let bracketed = text.starts_with("[")
+    let parts = if bracketed { text.split("]:") } else { text.split(":") }
+    if parts.len() != 2u64 { fail std.Malformed { at: 0u64 } }
+    let ip: str = if bracketed {
+        let size = parts[0u64].len()
+        parts[0u64][1u64..size].clone()
+    } else {
+        parts[0u64].clone()
+    }
+    let number = try { std.num.parse_u64(parts[1u64])? } catch {
+        std.Malformed { at } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    if number == 0u64 || number > 65535u64 { fail std.Malformed { at: 0u64 } }
+    address_of(ip, number.to_u16())?
+}
+
+/// The `username:password` on the first line of the `--peer-auth` file.
+fn peer_login(path: Option<str>) -> Option<(str, Vec<u8>)>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, UsersFileError }
+{
+    let .Some(file) = path else { return .None }
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(file)?) } catch {
+        std.Malformed { at } => Option.None,
+        _ => ?,
+    }
+    let .Some(content) = move text else { fail UsersFileError.PeerLogin }
+    let line: str = content.split("\n")[0u64].trim().clone()
+    let parts = line.split(":")
+    if parts.len() < 2u64 || parts[0u64].is_empty() { fail UsersFileError.PeerLogin }
+    let name = parts[0u64].clone()
+    let secret: str = parts[1u64].clone()
+    for i in 2u64..parts.len() { secret = "$secret:${parts[i]}" }
+    .Some((name, std.bytes.of_str(secret)))
 }
 
 /// The address the front ends reach the plain listener on: `bind` itself, or
@@ -306,6 +371,8 @@ fn access_rules(path: Option<str>) -> Option<blood_mqtt.broker.Acl>
 enum UsersFileError {
     /// The line at fault, counted from 1; 0 when it names nobody.
     Line(u64),
+    /// `--peer-auth` does not start with a username:password line.
+    PeerLogin,
 }
 
 /// The users of the file at `path`, or none without one.
@@ -380,7 +447,9 @@ fn run_broker(asked: BrokerArgs)
     // to the watcher.
     let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     defer { let _closed = try std.sys.SignalWatcher.close(move watcher) }
-    let options = blood_mqtt.broker.ServerOptions { max_connections: asked.max_connections }
+    // What a peer's link publishes is written when a loop next wakes.
+    let poll_ns: u64 = if asked.peers.is_empty() { 0u64 } else { PEER_POLL_NS }
+    let options = blood_mqtt.broker.ServerOptions { max_connections: asked.max_connections, poll_ns }
     let shard_config = blood_mqtt.broker.ShardConfig { shards: asked.shards, options }
     let shards = blood_mqtt.broker.shard_count(shard_config)
     // Without a plain listener, the front ends still need one to relay to: it
@@ -418,6 +487,7 @@ fn run_broker(asked: BrokerArgs)
     // Read before the broker exists, so that a bad file leaves nothing to close.
     let acl = access_rules(asked.acl_file)?
     let users = users_of(asked.users_file)?
+    let login = peer_login(asked.peer_auth)?
     let dir: str = asked.data_dir.clone() ?? ""
     let snapshot: str = "$dir/$SNAPSHOT_NAME"
     let state = blood_mqtt.broker.Broker.new(blood_mqtt.broker.Config {
@@ -433,6 +503,15 @@ fn run_broker(asked: BrokerArgs)
             fail error
         }
         state.sync_in_batches(asked.wal_batch ?? true)
+    }
+    let meshed = !asked.peers.is_empty()
+    if meshed { state.join_cluster() }
+    let mesh = blood_mqtt.broker.Mesh {
+        peers: asked.peers.clone(),
+        // Tells this node's links from those of every other.
+        node: "${std.sys.Clock.wall().ns}-${asked.port}",
+        username: if login is .Some((name, secret)) { .Some(name.clone()) } else { .None },
+        password: if login is .Some((name, secret)) { .Some(secret.clone()) } else { .None },
     }
     let broker = std.sync.Mutex.new(move state)
     let metrics = broker.with { b => b.metrics() }
@@ -486,6 +565,9 @@ fn run_broker(asked: BrokerArgs)
                 blood_mqtt.broker.serve_sharded(Vec.view_linear(listeners), broker, shard_config, stop)
             }
         })
+        if meshed {
+            Vec.push_linear(mut beside, fork { blood_mqtt.broker.serve_cluster(broker, mesh, stop) })
+        }
         // The watcher stays on this thread: it cannot be shared with another.
         await_signal(watcher, stop)
         Vec.drain_with(move beside) { move task => std.tasks.Task.join_ok(move task) }
@@ -538,7 +620,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
                     let bad = args[at].clone()
                     std.sys.Stdio.eprintln("bad argument: $bad")
                 } else {
-                    std.sys.Stdio.eprintln("a flag is missing: check the values, the --tls-* flags, --no-plain, --wal-sync and --ws-origin")
+                    std.sys.Stdio.eprintln("a flag is missing: check the values, the --tls-* flags, --no-plain, --wal-sync, --ws-origin and --peers")
                 }
                 std.sys.Stdio.eprintln(USAGE)
                 1u8
@@ -550,6 +632,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
             UsersFileError.Line(line) => {
                 let what: str = if line == 0u64 { "names nobody" } else { "line $line is not a new username:password" }
                 std.sys.Stdio.eprintln("--users: $what")
+                1u8
+            }
+            UsersFileError.PeerLogin => {
+                std.sys.Stdio.eprintln("--peer-auth: the first line is not a username:password")
                 1u8
             }
             DataError.Unreadable => {
@@ -650,6 +736,20 @@ test "broker flags: --ws-origin takes a list and needs --ws-port" {
         assert refused
     }
     let alone: Vec<str> = ["--ws-origin", "https://a.example"]
+    let refused = try { let _found = broker_args(alone.view_of(), 0u64)?; false } catch { std.Malformed { at } => at == 2u64 }
+    assert refused
+}
+
+test "broker flags: --peers takes addresses and --peer-auth needs it" {
+    let asked: Vec<str> = ["--peers", "10.0.0.2:1883, [::1]:1884", "--peer-auth", "f"]
+    let found = broker_args(asked.view_of(), 0u64)?
+    assert found.peers.len() == 2u64 && found.peer_auth.is_some()
+    for bad in ["10.0.0.2", "host:1883", "10.0.0.2:0"] {
+        let args: Vec<str> = ["--peers", bad.clone()]
+        let refused = try { let _found = broker_args(args.view_of(), 0u64)?; false } catch { std.Malformed { at } => at == 1u64 }
+        assert refused
+    }
+    let alone: Vec<str> = ["--peer-auth", "f"]
     let refused = try { let _found = broker_args(alone.view_of(), 0u64)?; false } catch { std.Malformed { at } => at == 2u64 }
     assert refused
 }

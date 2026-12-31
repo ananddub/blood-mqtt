@@ -43,6 +43,9 @@ pub struct ServerOptions {
     /// a power of two is rounded down by one for that (`outbox_capacity`).
     queue: u64 = 128u64,
     redeliver_every_ms: u64 = 500u64,
+    /// How long an idle event loop sleeps, which bounds how late it writes what
+    /// another thread published. 0 is 20 ms. `serve` only, not the shards.
+    poll_ns: u64 = 0u64,
 }
 
 /// Ends connection `i` if it has been silent too long or cannot be flushed, frees
@@ -115,7 +118,8 @@ fn event_loop(
     let redelivered_at = checked_at
     while !std.tasks.CancelToken.is_cancelled(std.tasks.CancelSource.token(stop)) && !std.tasks.scope_cancelled() {
         try {
-            let wait_ns: u64 = if l.more { 0u64 } else { SLICE_NS }
+            let slice: u64 = if options.poll_ns == 0u64 { SLICE_NS } else { options.poll_ns }
+            let wait_ns: u64 = if l.more { 0u64 } else { slice }
             let _count = std.sys.Poll.wait(mut l.poller, mut events, .Some(wait_ns))?
         } catch {
             std.sys.IoError { path, kind } => { break }

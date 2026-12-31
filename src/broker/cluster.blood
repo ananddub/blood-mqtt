@@ -1,0 +1,278 @@
+// A lightweight peer mesh. Each node dials every other as an ordinary MQTT
+// client and subscribes there to the filters its own clients hold, so that a
+// peer forwards what is published to it and matches.
+//
+//     broker.join_cluster()                  before serving
+//     serve_cluster(shared, mesh, stop)      beside `serve`, until `stop`
+//
+// Every node must list all the others. A message from a peer goes to local
+// subscribers only, never on to another node, and is not retained. A link is
+// told apart by its client id, which starts with `$peer/`.
+//
+// The links are clean sessions over plain TCP: what is published while one is
+// down does not cross it.
+namespace blood_mqtt.broker
+
+const PEER_PREFIX: str = "$$peer/"
+/// How long a link waits for a message before looking at the interest again.
+const LINK_SLICE_NS: u64 = 2_000_000u64
+/// Most messages from one peer taken into the broker per hold of the lock.
+const LINK_BATCH: u64 = 256u64
+/// Most filters in one SUBSCRIBE or UNSUBSCRIBE.
+const FILTERS_PER_PACKET: u64 = 100u64
+/// Waited before a link that ended for good is tried afresh.
+const LINK_RETRY_NS: u64 = 5_000_000_000u64
+
+/// The other nodes, and how to log in to them.
+pub struct Mesh {
+    peers: Vec<std.sys.SocketAddr>,
+    /// Unique among the nodes; a second link with the same id takes over the first.
+    node: str,
+    username: Option<str> = Option.None,
+    password: Option<Vec<u8>> = Option.None,
+}
+
+// ---- what the broker keeps ----
+
+/// Starts keeping track of what local clients want, for `serve_cluster`. Call it
+/// before serving, after any restore.
+pub fn Broker.join_cluster(mut b: Broker) {
+    b.cluster = true
+    for i in 0u64..b.sessions.len() {
+        if is_link(b, i) { continue }
+        let wanted = b.router.subscriptions_of(b.sessions[i].key)
+        for n in 0u64..wanted.len() { add_interest(mut b, wanted[n].filter) }
+    }
+}
+
+fn is_link(b: Broker, i: u64) -> bool {
+    b.sessions[i].client_id.starts_with(PEER_PREFIX)
+}
+
+/// The filter a peer is asked for: that of a shared subscription's group.
+fn plain_filter(filter: str) -> str {
+    if share_name(filter) is .Some(share) { share.filter.clone() } else { filter.clone() }
+}
+
+fn add_interest(mut b: Broker, filter: str) {
+    let plain = plain_filter(filter)
+    let held = b.interest.lookup(plain) ?? 0u64
+    b.interest.insert(plain.clone(), held + 1u64)
+    if held == 0u64 { b.interest_version = b.interest_version + 1u64 }
+}
+
+fn drop_interest(mut b: Broker, filter: str) {
+    let plain = plain_filter(filter)
+    let .Some(held) = b.interest.lookup(plain) else { return }
+    if held > 1u64 {
+        b.interest.insert(plain.clone(), held - 1u64)
+    } else {
+        let _last = b.interest.remove(plain)
+        b.interest_version = b.interest_version + 1u64
+    }
+}
+
+/// Session `i` has a subscription it did not have.
+fn cluster_subscribed(mut b: Broker, i: u64, filter: str) {
+    if is_link(b, i) {
+        b.links_in.insert(b.sessions[i].key, true)
+    } else {
+        add_interest(mut b, filter)
+    }
+}
+
+/// Session `i` has given up a subscription it had.
+fn cluster_unsubscribed(mut b: Broker, i: u64, filter: str) {
+    if !is_link(b, i) { drop_interest(mut b, filter) }
+}
+
+/// Session `i` is about to go, with all its subscriptions.
+fn cluster_forget(mut b: Broker, i: u64) {
+    let key = b.sessions[i].key
+    if b.links_in.remove(key) is .Some(_) || is_link(b, i) { return }
+    let wanted = b.router.subscriptions_of(key)
+    for n in 0u64..wanted.len() { drop_interest(mut b, wanted[n].filter) }
+}
+
+/// The filters local clients want, if they have changed since version `seen`.
+fn interest_since(b: Broker, seen: u64) -> Option<(u64, Vec<str>)> {
+    if b.interest_version == seen { return .None }
+    let filters: Vec<str> = Vec.new()
+    let keys = b.interest.keys_view()
+    for n in 0u64..keys.len() { filters.push(keys[n].clone()) }
+    .Some((b.interest_version, move filters))
+}
+
+/// Routes a message a peer forwarded: to local subscribers only, and not kept.
+fn publish_from_peer(mut b: Broker, message: blood_mqtt.codec.Publish) {
+    let copy = message.clone()
+    copy.retain = false
+    copy.dup = false
+    copy.packet_id = 0u16
+    if copy.qos > 1u8 { copy.qos = 1u8 }
+    b.from_peer = true
+    // A name the peer accepted and this node does not is dropped.
+    let _routed = try { publish_from(mut b, 0u64, copy)?; true } catch {
+        blood_mqtt.codec.CodecError { fault } => false,
+    }
+    b.from_peer = false
+}
+
+// ---- the links ----
+
+fn link_options(mesh: Mesh) -> blood_mqtt.client.Options {
+    blood_mqtt.client.Options {
+        connect: blood_mqtt.codec.Connect {
+            client_id: "$PEER_PREFIX${mesh.node}",
+            clean_session: true,
+            keep_alive: 10u16,
+            will: Option.None,
+            username: mesh.username.clone(),
+            password: mesh.password.clone(),
+        },
+    }
+}
+
+/// Subscribes to what is in `wanted` and not in `asked`, and unsubscribes the
+/// reverse, through `outbox`.
+fn ask_for(
+    outbox: std.sync.Channel<blood_mqtt.client.Command>,
+    mut asked: std.Map<str, bool>,
+    wanted: [str],
+    mut packet_id: u16,
+) {
+    let fresh: Vec<blood_mqtt.codec.Subscription> = Vec.new()
+    let now: std.Map<str, bool> = std.Map.new()
+    for n in 0u64..wanted.len() {
+        now.insert(wanted[n].clone(), true)
+        if asked.lookup(wanted[n]) is .None {
+            fresh.push(blood_mqtt.codec.Subscription { filter: wanted[n].clone(), qos: 1u8 })
+        }
+        if fresh.len() == FILTERS_PER_PACKET || (n + 1u64 == wanted.len() && !fresh.is_empty()) {
+            packet_id = next_id(packet_id)
+            send_packet(outbox, blood_mqtt.codec.Packet.Subscribe {
+                packet_id, subscriptions: std.mem.replace(mut fresh, Vec.new()),
+            })
+        }
+    }
+    let stale: Vec<str> = Vec.new()
+    let before = asked.keys_view()
+    for n in 0u64..before.len() {
+        if now.lookup(before[n]) is .None { stale.push(before[n].clone()) }
+    }
+    let gone: Vec<str> = Vec.new()
+    for n in 0u64..stale.len() {
+        gone.push(stale[n].clone())
+        if gone.len() == FILTERS_PER_PACKET || n + 1u64 == stale.len() {
+            packet_id = next_id(packet_id)
+            send_packet(outbox, blood_mqtt.codec.Packet.Unsubscribe {
+                packet_id, filters: std.mem.replace(mut gone, Vec.new()),
+            })
+        }
+    }
+    asked = move now
+}
+
+fn next_id(id: u16) -> u16 {
+    if id == 65535u16 { 1u16 } else { id + 1u16 }
+}
+
+/// The outbox has no bound, so this fails only once the link is over.
+fn send_packet(outbox: std.sync.Channel<blood_mqtt.client.Command>, move packet: blood_mqtt.codec.Packet) {
+    let _sent = outbox.try_send(blood_mqtt.client.Command.Send { packet: move packet })
+}
+
+/// One connection to a peer, kept up until `stop` or an end that retrying at
+/// once would not mend.
+fn run_link(
+    broker: std.sync.Mutex<Broker>,
+    addr: std.sys.SocketAddr,
+    mesh: Mesh,
+    stop: std.tasks.CancelSource,
+) needs { std.sys.Net, std.tasks.Tasks } {
+    let outbox: std.sync.Channel<blood_mqtt.client.Command> = std.sync.Channel.unbounded()
+    // Bounded, so that a flood from the peer waits in its queue, not in memory.
+    let inbox = std.sync.Channel.new<blood_mqtt.codec.Packet>(1024u64)
+    let ended = std.tasks.CancelSource.new()
+    let options = link_options(mesh)
+    let reconnect = blood_mqtt.client.Reconnect { max_delay_ms: 2_000u64 }
+    scope {
+        let client = fork {
+            blood_mqtt.client.run_reconnecting(addr, options, reconnect, outbox, inbox, ended)
+        }
+        let asked: std.Map<str, bool> = std.Map.new()
+        let seen = 0u64
+        let connected = false
+        let packet_id: u16 = 0u16
+        let batch: Vec<blood_mqtt.codec.Publish> = Vec.new()
+        let over = false
+        while !over && !stop.is_cancelled() && !std.tasks.scope_cancelled() {
+            batch.clear()
+            let next = inbox.recv_timeout(LINK_SLICE_NS)
+            loop {
+                match move next {
+                    .Ok(packet) => match packet {
+                        blood_mqtt.codec.Packet.Publish { publish } => batch.push(publish.clone()),
+                        // A new connection: the peer knows nothing yet.
+                        blood_mqtt.codec.Packet.Connack { session_present, return_code } => {
+                            connected = return_code == 0u8
+                            asked = std.Map.new()
+                            seen = 0u64
+                        }
+                        _ => {}
+                    },
+                    .Err(error) => {
+                        if error is .Closed { over = true }
+                        break
+                    }
+                }
+                if batch.len() >= LINK_BATCH { break }
+                next = inbox.recv_timeout(0u64)
+            }
+            let update = broker.with { mut b =>
+                for n in 0u64..batch.len() { publish_from_peer(mut b, batch[n]) }
+                if connected { interest_since(b, seen) } else { Option.None }
+            }
+            if move update is .Some((version, wanted)) {
+                seen = version
+                ask_for(outbox, mut asked, wanted.view_of(), mut packet_id)
+            }
+        }
+        std.tasks.CancelSource.cancel(ended)
+        let _report = std.tasks.Task.join_ok(move client)
+    }
+    std.tasks.CancelSource.close(move ended)
+    std.sync.Channel.release(move outbox)
+    std.sync.Channel.release(move inbox)
+}
+
+/// `run_link` to peer `n`, started afresh after an end such as a refused login.
+fn keep_link(
+    broker: std.sync.Mutex<Broker>,
+    mesh: Mesh,
+    n: u64,
+    stop: std.tasks.CancelSource,
+) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+    while !stop.is_cancelled() && !std.tasks.scope_cancelled() {
+        run_link(broker, mesh.peers[n], mesh, stop)
+        if stop.is_cancelled() { break }
+        std.sys.Stdio.eprintln("a peer refused the link or broke the protocol; trying again")
+        let _stopped = std.tasks.CancelToken.wait_timeout(std.tasks.CancelSource.token(stop), LINK_RETRY_NS)
+    }
+}
+
+/// Keeps a link to every peer of `mesh` until `stop` is cancelled. The broker
+/// must have joined with `Broker.join_cluster`.
+pub fn serve_cluster(
+    broker: std.sync.Mutex<Broker>,
+    mesh: Mesh,
+    stop: std.tasks.CancelSource,
+) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let links: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for n in 0u64..mesh.peers.len() {
+            Vec.push_linear(mut links, fork { keep_link(broker, mesh, n, stop) })
+        }
+        Vec.drain_with(move links) { move link => std.tasks.Task.join_ok(move link) }
+    }
+}

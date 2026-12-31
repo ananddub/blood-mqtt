@@ -99,6 +99,7 @@ pub fn Broker.subscribe_as(
         let options: u8 = if v5 && !extras.options.is_empty() { extras.options[n] } else { 0u8 }
         let existed = b.router.subscribe_with(key, filter, qos, options)
         subscription_changed(mut b, filter)
+        if b.cluster && !existed { cluster_subscribed(mut b, i, filter) }
         codes.push(qos)
         b.changed = true
         // Retained messages are not sent to shared subscriptions.
@@ -132,6 +133,7 @@ pub fn Broker.unsubscribe(mut b: Broker, conn: u64, packet_id: u16, filters: [st
     let reason_codes: Vec<u8> = Vec.new()
     for n in 0u64..filters.len() {
         let existed = b.router.unsubscribe(key, filters[n])
+        if b.cluster && existed { cluster_unsubscribed(mut b, i, filters[n]) }
         b.changed = true
         // Only a filter it had, which was checked when it subscribed.
         if existed && blood_mqtt.codec.is_valid_topic_filter(filters[n]) { subscription_changed(mut b, filters[n]) }
