@@ -1,0 +1,284 @@
+// Getting bytes to a connection: its queue, the QoS 0 messages a batch holds
+// back, and the QoS 1 window with its acknowledgements and resends.
+namespace blood_mqtt.broker
+
+/// Most bytes of a batch held back for one connection before they are queued.
+const BATCH_BYTES: u64 = 65_536u64
+
+/// QoS 0 messages of the current batch for one connection, not yet queued.
+struct Pending {
+    conn: u64,
+    bytes: std.bytes.Bytes,
+}
+
+/// Queues bytes on a connection, after anything held back for it. False if it
+/// is gone or its queue is full.
+fn enqueue(mut b: Broker, conn: u64, move wire: Vec<u8>) -> bool {
+    flush(mut b, conn)
+    queue_wire(mut b, conn, move wire)
+}
+
+fn queue_wire(mut b: Broker, conn: u64, move wire: Vec<u8>) -> bool {
+    let .Some(i) = link_of(b, conn) else { return false }
+    let queued = std.sync.Sink.try_send(Vec.view_linear(b.links)[i].sink, move wire).is_ok()
+    if queued { mark_ready(mut b, conn) }
+    queued
+}
+
+fn mark_ready(mut b: Broker, conn: u64) {
+    if b.watched { b.ready.push(conn) }
+}
+
+/// For a server that writes the channels itself: while watched, the broker
+/// notes which connections it has queued something for or let go of.
+pub fn Broker.watch(mut b: Broker, on: bool) {
+    b.watched = on
+    b.ready.clear()
+}
+
+/// Moves those connection numbers to `out`; one may appear more than once.
+pub fn Broker.take_ready(mut b: Broker, mut out: Vec<u64>) {
+    for i in 0u64..b.ready.len() {
+        out.push(b.ready[i])
+    }
+    b.ready.clear()
+}
+
+/// Queues what is held back for `conn`. A full queue loses it, as QoS 0 allows.
+fn flush(mut b: Broker, conn: u64) {
+    if b.pending.is_empty() { return }
+    let .Some(i) = b.pending_index.lookup(conn) else { return }
+    flush_at(mut b, i)
+}
+
+fn flush_at(mut b: Broker, i: u64) {
+    if b.pending[i].bytes.is_empty() { return }
+    let conn = b.pending[i].conn
+    let bytes = std.mem.replace(mut b.pending[i].bytes, std.bytes.Bytes.new())
+    let _queued = queue_wire(mut b, conn, std.bytes.Bytes.into_vec(move bytes))
+}
+
+/// Until `end_batch`, QoS 0 messages are gathered into one write per connection,
+/// so a burst takes few places in a queue. Both calls belong in one hold of the
+/// broker's lock. A message counts as queued in `Fanout` when it is gathered,
+/// even if the queue turns out to be full.
+pub fn Broker.begin_batch(mut b: Broker) {
+    b.batching = true
+}
+
+/// Queues what the batch gathered.
+pub fn Broker.end_batch(mut b: Broker) {
+    b.batching = false
+    for i in 0u64..b.pending.len() {
+        flush_at(mut b, i)
+    }
+    b.pending.clear()
+    b.pending_index.clear()
+}
+
+/// Where the batch gathers `conn`'s messages.
+fn pending_of(mut b: Broker, conn: u64) -> u64 {
+    if b.pending_index.lookup(conn) is .Some(i) { return i }
+    b.pending_index.insert(conn, b.pending.len())
+    b.pending.push(Pending { conn, bytes: std.bytes.Bytes.new() })
+    b.pending.len() - 1u64
+}
+
+/// The QoS 0 half of `deliver`. `.None` when the client is away.
+fn deliver_qos0(mut b: Broker, i: u64, message: blood_mqtt.codec.Publish, retain: bool, expires_ns: u64) -> Option<bool> {
+    let conn = b.sessions[i].conn
+    if conn == 0u64 { return .None }
+    // An expiry interval has to be rewritten, which needs a copy.
+    if expires_ns != 0u64 {
+        let copy = message.clone()
+        copy.qos = 0u8
+        copy.retain = retain
+        copy.dup = false
+        copy.packet_id = 0u16
+        let .Some(wire) = publish_wire(b, i, copy, expires_ns) else { return .Some(false) }
+        return .Some(enqueue(mut b, conn, move wire))
+    }
+    let version = b.sessions[i].version
+    let max_packet = b.sessions[i].max_packet
+    try {
+        if b.batching {
+            let at = pending_of(mut b, conn)
+            let fits = blood_mqtt.codec.push_publish_qos0(
+                mut b.pending[at].bytes, message.topic, message.payload.view_of(), retain, version,
+                message.properties.view_of(), max_packet,
+            )?
+            if b.pending[at].bytes.len() >= BATCH_BYTES { flush(mut b, conn) }
+            Option.Some(fits)
+        } else {
+            let out = std.bytes.Bytes.new()
+            let fits = blood_mqtt.codec.push_publish_qos0(
+                mut out, message.topic, message.payload.view_of(), retain, version,
+                message.properties.view_of(), max_packet,
+            )?
+            Option.Some(fits && enqueue(mut b, conn, std.bytes.Bytes.into_vec(move out)))
+        }
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => Option.Some(false),
+    }
+}
+
+/// The version a connection speaks.
+pub fn Broker.version_of(b: Broker, conn: u64) -> blood_mqtt.codec.Version {
+    let .Some(i) = link_of(b, conn) else { return blood_mqtt.codec.Version.V311 }
+    Vec.view_linear(b.links)[i].version
+}
+
+fn enqueue_with(mut b: Broker, conn: u64, packet: blood_mqtt.codec.Packet, extras: blood_mqtt.codec.Extras) -> bool {
+    try {
+        let wire = blood_mqtt.codec.encode_as(packet, b.version_of(conn), extras)?
+        enqueue(mut b, conn, move wire)
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => false,
+    }
+}
+
+fn enqueue_packet(mut b: Broker, conn: u64, packet: blood_mqtt.codec.Packet) -> bool {
+    enqueue_with(mut b, conn, packet, blood_mqtt.codec.Extras {})
+}
+
+/// Tells a 5.0 client why it is about to be disconnected. The caller then drops
+/// the connection.
+pub fn Broker.reject(mut b: Broker, conn: u64, reason: u8) -> Next {
+    if b.version_of(conn).is_v5() {
+        let _told = enqueue_with(mut b, conn, blood_mqtt.codec.Packet.Disconnect, blood_mqtt.codec.Extras { reason_code: reason })
+    }
+    Next.Violation
+}
+
+fn expired(expires_ns: u64) -> bool {
+    expires_ns != 0u64 && std.perf.now_ns() >= expires_ns
+}
+
+/// `message` with its expiry interval cut down to what is left of it.
+fn aged(message: blood_mqtt.codec.Publish, expires_ns: u64) -> blood_mqtt.codec.Publish {
+    let copy = message.clone()
+    if expires_ns == 0u64 { return copy }
+    let now = std.perf.now_ns()
+    let left: u64 = if expires_ns > now { (expires_ns - now + 999_999_999u64) / 1_000_000_000u64 } else { 0u64 }
+    for i in 0u64..copy.properties.len() {
+        if copy.properties[i] is .MessageExpiry(_) {
+            copy.properties[i] = blood_mqtt.codec.Property.MessageExpiry { seconds: left.to_u32() }
+        }
+    }
+    copy
+}
+
+/// Encodes a PUBLISH for the session's connection. `.None` when it is larger
+/// than the client accepts, so it can never be sent.
+fn publish_wire(b: Broker, i: u64, message: blood_mqtt.codec.Publish, expires_ns: u64) -> Option<Vec<u8>> {
+    try {
+        let wire = blood_mqtt.codec.encode_as(
+            blood_mqtt.codec.Packet.Publish { publish: aged(message, expires_ns) },
+            b.sessions[i].version, blood_mqtt.codec.Extras {},
+        )?
+        if wire.len() > b.sessions[i].max_packet { Option.None } else { Option.Some(wire) }
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => Option.None,
+    }
+}
+
+fn packet_id_in_flight(b: Broker, i: u64, id: u16) -> bool {
+    for j in 0u64..b.sessions[i].inflight.len() {
+        if b.sessions[i].inflight[j].message.packet_id == id { return true }
+    }
+    false
+}
+
+/// The next non-zero packet id not in flight. The window is far smaller than
+/// the id space, so there always is one.
+fn take_packet_id(mut b: Broker, i: u64) -> u16 {
+    let id = b.sessions[i].last_packet_id
+    loop {
+        id = if id == 65535u16 { 1u16 } else { id + 1u16 }
+        if !packet_id_in_flight(b, i, id) { break }
+    }
+    b.sessions[i].last_packet_id = id
+    id
+}
+
+/// How many QoS 1 messages this client may have unacknowledged.
+fn window_of(b: Broker, i: u64) -> u64 {
+    // Packet ids run out at 65535, whatever the configured window.
+    std.num.min(std.num.min(b.config.max_inflight, 65535u64), b.sessions[i].receive_max)
+}
+
+/// Moves queued messages into the window while the client is connected.
+fn pump(mut b: Broker, i: u64) {
+    loop {
+        let conn = b.sessions[i].conn
+        if conn == 0u64 || b.sessions[i].queued.is_empty() { return }
+        if b.sessions[i].inflight.len() >= window_of(b, i) { return }
+        let .Some(kept) = Vec.try_remove(mut b.sessions[i].queued, 0u64) else { return }
+        if expired(kept.expires_ns) { continue }
+        let expires_ns = kept.expires_ns
+        let message = kept.message.clone()
+        message.packet_id = take_packet_id(mut b, i)
+        let .Some(wire) = publish_wire(b, i, message, expires_ns) else { continue }
+        let sent = enqueue(mut b, conn, move wire)
+        b.sessions[i].inflight.push(Inflight { expires_ns, message, sent_at_ns: std.perf.now_ns(), sent })
+    }
+}
+
+/// Gives one message to one session. False if it was refused by a full queue.
+/// A QoS 0 message for an absent client is discarded, as the protocol allows.
+fn deliver(mut b: Broker, i: u64, message: blood_mqtt.codec.Publish, qos: u8, retain: bool, expires_ns: u64) -> Option<bool> {
+    if qos == 0u8 { return deliver_qos0(mut b, i, message, retain, expires_ns) }
+    let copy = blood_mqtt.codec.Publish {
+        topic: message.topic.clone(),
+        payload: message.payload.clone(),
+        qos,
+        retain,
+        dup: false,
+        packet_id: 0u16,
+        properties: message.properties.clone(),
+    }
+    if b.sessions[i].queued.len() >= b.config.max_queued { return .Some(false) }
+    b.sessions[i].queued.push(Kept { message: move copy, expires_ns })
+    pump(mut b, i)
+    .Some(true)
+}
+
+fn acknowledge(mut b: Broker, i: u64, packet_id: u16) {
+    for j in 0u64..b.sessions[i].inflight.len() {
+        if b.sessions[i].inflight[j].message.packet_id == packet_id {
+            let _done = Vec.try_remove(mut b.sessions[i].inflight, j)
+            break
+        }
+    }
+    pump(mut b, i)
+}
+
+fn resend(mut b: Broker, i: u64, j: u64, now_ns: u64) {
+    let conn = b.sessions[i].conn
+    let message = b.sessions[i].inflight[j].message.clone()
+    message.dup = b.sessions[i].inflight[j].sent
+    let expires_ns = b.sessions[i].inflight[j].expires_ns
+    if publish_wire(b, i, message, expires_ns) is .Some(wire) {
+        if enqueue(mut b, conn, wire.clone()) { b.sessions[i].inflight[j].sent = true }
+    }
+    b.sessions[i].inflight[j].sent_at_ns = now_ns
+}
+
+/// The broker's periodic work, at time `now_ns` (`std.perf.now_ns`). Ends expired
+/// sessions, publishes delayed wills, and resends every QoS 1 message that has
+/// waited `retry_ns` for its PUBACK on a 3.1.1 connection (5.0 forbids resending
+/// on the same connection). Returns how many were resent.
+pub fn Broker.redeliver(mut b: Broker, now_ns: u64) -> u64 {
+    sweep(mut b, now_ns)
+    let tried = 0u64
+    for i in 0u64..b.sessions.len() {
+        if b.sessions[i].conn == 0u64 || b.sessions[i].version.is_v5() { continue }
+        for j in 0u64..b.sessions[i].inflight.len() {
+            let sent_at = b.sessions[i].inflight[j].sent_at_ns
+            if now_ns < sent_at || now_ns - sent_at < b.config.retry_ns { continue }
+            resend(mut b, i, j, now_ns)
+            tried = tried + 1u64
+        }
+    }
+    tried
+}

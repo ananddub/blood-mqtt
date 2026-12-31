@@ -1,0 +1,170 @@
+// The connections the event loop owns: accepting them, watching their sockets
+// and closing them.
+namespace blood_mqtt.broker
+
+/// Most connections accepted in one turn, so that a flood cannot starve the rest.
+const ACCEPT_BURST: u64 = 256u64
+/// The listener's token. Connections are numbered from 1 and never reuse one.
+const LISTENER: u64 = 0u64
+
+/// One connection. Its socket and channel are at the same place in
+/// `Loop.sockets` and `Loop.outboxes`.
+struct Client {
+    /// Its token in the queue.
+    id: u64,
+    inbox: blood_mqtt.transport.Inbox,
+    /// Bytes on their way out; `sent` of them the socket has taken.
+    out: std.bytes.Bytes,
+    sent: u64,
+    /// The broker's number for the connection, or 0 before CONNACK.
+    conn: u64,
+    version: blood_mqtt.codec.Version,
+    last_packet_ns: u64,
+    /// Longest silence allowed; 0 means no limit.
+    allowed_ns: u64,
+    /// When it began to close, or 0. It reads nothing more and goes once what
+    /// is queued has been written.
+    closing_ns: u64,
+    /// The socket is full: the queue also reports when it is writable.
+    blocked: bool,
+    /// What the queue was last asked to watch for.
+    registered: std.sys.Interest,
+}
+
+/// Everything the event loop owns.
+linear struct Loop {
+    poller: std.sys.Poller,
+    clients: Vec<Client>,
+    /// `Client.id` to its place in `clients`.
+    at: std.Map<u64, u64>,
+    sockets: Vec<std.os.Fd>,
+    outboxes: Vec<std.sync.Channel<Vec<u8>>>,
+    /// The broker's connection number to `Client.id`.
+    by_conn: std.Map<u64, u64>,
+    /// The listener is in the queue.
+    listening: bool,
+    last_id: u64,
+    /// What one read brought, on its way to a connection's inbox.
+    scratch: std.bytes.Bytes,
+    /// Connections the broker has queued something for.
+    ready: Vec<u64>,
+}
+
+fn interest_of(client: Client) -> std.sys.Interest {
+    if client.closing_ns != 0u64 { return std.sys.Interest.of(.Writable) }
+    let reading = std.sys.Interest.of(.Readable)
+    if client.blocked { reading.with(.Writable) } else { reading }
+}
+
+/// False when the queue would not take the change.
+fn rearm(mut l: Loop, i: u64) -> bool needs { std.sys.Poll } {
+    let sockets = Vec.view_linear(l.sockets)
+    let interest = interest_of(l.clients[i])
+    try {
+        std.sys.Poll.modify_fd(
+            mut l.poller, sockets[i].borrow(), std.sys.Token { raw: l.clients[i].id }, interest,
+        )?
+        true
+    } catch {
+        std.sys.IoError { path, kind } => false,
+    }
+}
+
+/// Takes the waiting connections, as far as `max_connections` allows.
+fn accept_clients(mut l: Loop, listener: std.os.Fd, options: ServerOptions) needs { std.sys.Net, std.sys.Poll } {
+    let limit = std.num.max(options.max_connections, 1u64)
+    let taken = 0u64
+    while taken < ACCEPT_BURST && l.clients.len() < limit {
+        let accepted: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept_nonblocking(listener)?) } catch {
+            std.sys.IoError { path, kind } => {
+                // Out of descriptors, say: stop listening until the next tick, not spin.
+                if kind != std.sys.IoKind.WouldBlock { pause_listening(mut l, listener) }
+                Option.None
+            }
+        }
+        let .Some(socket) = move accepted else { return }
+        taken = taken + 1u64
+        l.last_id = l.last_id + 1u64
+        let registered = std.sys.Interest.of(.Readable)
+        let watched = try {
+            std.sys.Poll.register_fd(mut l.poller, socket.borrow(), std.sys.Token { raw: l.last_id }, registered)?
+            true
+        } catch {
+            std.sys.IoError { path, kind } => false,
+        }
+        if !watched {
+            std.sys.Net.close_quiet(move socket)
+            continue
+        }
+        Vec.push_linear(mut l.sockets, move socket)
+        Vec.push_linear(mut l.outboxes, std.sync.Channel.new<Vec<u8>>(options.queue))
+        l.at.insert(l.last_id, l.clients.len())
+        l.clients.push(Client {
+            id: l.last_id,
+            inbox: blood_mqtt.transport.Inbox.new(),
+            out: std.bytes.Bytes.new(),
+            sent: 0u64,
+            conn: 0u64,
+            version: blood_mqtt.codec.Version.V311,
+            last_packet_ns: std.perf.now_ns(),
+            allowed_ns: options.connect_timeout_ms * 1_000_000u64,
+            closing_ns: 0u64,
+            blocked: false,
+            registered,
+        })
+    }
+    // Full: the rest wait in the backlog.
+    if l.clients.len() >= limit { pause_listening(mut l, listener) }
+}
+
+fn pause_listening(mut l: Loop, listener: std.os.Fd) needs { std.sys.Poll } {
+    if !l.listening { return }
+    let removed = try std.sys.Poll.deregister_fd(mut l.poller, listener.borrow())
+    // If not, the next turn tries again.
+    l.listening = !removed.is_ok()
+}
+
+fn resume_listening(mut l: Loop, listener: std.os.Fd, options: ServerOptions) needs { std.sys.Poll } {
+    if l.listening || l.clients.len() >= std.num.max(options.max_connections, 1u64) { return }
+    let added = try std.sys.Poll.register_fd(
+        mut l.poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable),
+    )
+    l.listening = added.is_ok()
+}
+
+/// Stops reading; what is queued still goes out, for at most `FLUSH_NS`.
+fn begin_close(mut l: Loop, i: u64) {
+    if l.clients[i].closing_ns == 0u64 { l.clients[i].closing_ns = std.perf.now_ns() }
+}
+
+/// Tells the broker the connection is gone, with a DISCONNECT's `goodbye` or
+/// without, and closes once what is queued is written.
+fn leave(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64, goodbye: bool) {
+    let conn = l.clients[i].conn
+    if conn != 0u64 {
+        broker.with { mut b => if goodbye { b.disconnect(conn) } else { b.drop_connection(conn) } }
+    }
+    begin_close(mut l, i)
+}
+
+/// Forgets a connection. The broker has been told by now. The last one takes
+/// its place, so that nothing else moves.
+fn close_client(mut l: Loop, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let _by_conn = l.by_conn.remove(l.clients[i].conn)
+    let _at = l.at.remove(l.clients[i].id)
+    try {
+        let socket = Vec.swap_remove(mut l.sockets, i)?
+        // Closing would drop it from the queue anyway.
+        let _removed = try std.sys.Poll.deregister_fd(mut l.poller, socket.borrow())
+        std.sys.Net.close_quiet(move socket)
+        std.sync.Channel.release(Vec.swap_remove(mut l.outboxes, i)?)
+        let _client = Vec.swap_remove(mut l.clients, i)?
+    } catch {
+        // The three lists are as long as each other, and `i` is in them.
+        std.NotFound => assert false,
+    }
+    if i < l.clients.len() {
+        let moved = l.clients[i].id
+        l.at.insert(moved, i)
+    }
+}

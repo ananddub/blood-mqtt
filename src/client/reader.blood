@@ -1,0 +1,120 @@
+// The reader task: what the broker sends.
+namespace blood_mqtt.client
+
+fn lost(error: blood_mqtt.transport.TransportError) -> End {
+    match error {
+        blood_mqtt.transport.TransportError.Closed => End.Closed,
+        blood_mqtt.transport.TransportError.Truncated => End.Closed,
+        blood_mqtt.transport.TransportError.TimedOut => End.Io,
+        blood_mqtt.transport.TransportError.Failed { kind } => End.Io,
+    }
+}
+
+/// A notice that does not fit is dropped.
+fn notify(
+    link: Link,
+    notices: std.sync.Channel<Notice>,
+    packet: blood_mqtt.codec.Packet,
+    move extras: blood_mqtt.codec.Extras,
+) {
+    if !link.version.is_v5() { return }
+    let _dropped = notices.try_send(Notice { packet: packet.clone(), extras })
+}
+
+/// Takes up what a 5.0 CONNACK asks of this client.
+fn apply_connack(link: Link, properties: [blood_mqtt.codec.Property]) {
+    for i in 0u64..properties.len() {
+        match properties[i] {
+            blood_mqtt.codec.Property.ServerKeepAlive { seconds } =>
+                link.tick.store(tick_ns(seconds), std.sync.Ordering.SeqCst),
+            blood_mqtt.codec.Property.ReceiveMaximum { value } =>
+                link.receive_max.store(value.to_u64(), std.sync.Ordering.SeqCst),
+            _ => {}
+        }
+    }
+}
+
+/// Handles one packet from the broker. `Some` ends the session.
+fn dispatch(
+    move packet: blood_mqtt.codec.Packet,
+    move extras: blood_mqtt.codec.Extras,
+    link: Link,
+    inbox: std.sync.Channel<blood_mqtt.codec.Packet>,
+    notices: std.sync.Channel<Notice>,
+) -> Option<End> {
+    let ack: u16 = 0u16
+    if !link.connected.is_cancelled() {
+        // CONNACK must come first.
+        match packet {
+            blood_mqtt.codec.Packet.Connack { session_present, return_code } => {
+                apply_connack(link, extras.properties)
+                notify(link, notices, packet, move extras)
+                if return_code != 0u8 { return Option.Some(End.Refused { return_code }) }
+                let _delivered = inbox.send(blood_mqtt.codec.Packet.Connack { session_present, return_code })
+                std.tasks.CancelSource.cancel(link.connected)
+                return Option.None
+            }
+            _ => return Option.Some(End.Protocol { fault: blood_mqtt.codec.Fault.Malformed }),
+        }
+    }
+    match packet {
+        blood_mqtt.codec.Packet.Pingresp => {
+            let _previous = link.pongs.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            return Option.None
+        }
+        blood_mqtt.codec.Packet.Publish { publish } => { ack = publish.packet_id }
+        blood_mqtt.codec.Packet.Puback { packet_id } => {}
+        blood_mqtt.codec.Packet.Suback { packet_id, return_codes } => {}
+        blood_mqtt.codec.Packet.Unsuback { packet_id } => {}
+        blood_mqtt.codec.Packet.Disconnect => {
+            if !link.version.is_v5() { return Option.Some(End.Protocol { fault: blood_mqtt.codec.Fault.Malformed }) }
+            let reason = extras.reason_code
+            notify(link, notices, packet, move extras)
+            return Option.Some(End.ServerDisconnect { reason })
+        }
+        _ => return Option.Some(End.Protocol { fault: blood_mqtt.codec.Fault.Malformed }),
+    }
+    match packet {
+        blood_mqtt.codec.Packet.Publish { publish } => {}
+        _ => notify(link, notices, packet, move extras),
+    }
+    link.delivering.store(1u64, std.sync.Ordering.SeqCst)
+    // The writer settles the publish; the application hears about it too.
+    match packet {
+        blood_mqtt.codec.Packet.Puback { packet_id } => { let _queued = link.acks.send(Ack.Received { packet_id }) }
+        _ => {}
+    }
+    // A closed channel means the application or the session is finishing.
+    let _delivered = inbox.send(move packet)
+    // QoS 0 has no packet id and is not acknowledged.
+    if ack != 0u16 { let _queued = link.acks.send(Ack.Owed { packet_id: ack }) }
+    link.delivering.store(0u64, std.sync.Ordering.SeqCst)
+    Option.None
+}
+
+fn read_loop(
+    max_packet: u64,
+    link: Link,
+    inbox: std.sync.Channel<blood_mqtt.codec.Packet>,
+    notices: std.sync.Channel<Notice>,
+    stop: std.tasks.CancelSource,
+) needs { blood_mqtt.transport.Transport } {
+    let received = blood_mqtt.transport.Inbox.new()
+    loop {
+        let problem: Option<End> = try {
+            let got = blood_mqtt.transport.recv_as(mut received, max_packet, link.version)?
+            let blood_mqtt.transport.Received { packet, extras, version } = got
+            dispatch(move packet, move extras, link, inbox, notices)
+        } catch {
+            blood_mqtt.transport.TransportError.Closed => Option.Some(End.Closed),
+            blood_mqtt.transport.TransportError.Truncated => Option.Some(End.Closed),
+            blood_mqtt.transport.TransportError.TimedOut => Option.Some(End.Io),
+            blood_mqtt.transport.TransportError.Failed { kind } => Option.Some(End.Io),
+            blood_mqtt.codec.CodecError { fault } => Option.Some(End.Protocol { fault }),
+        }
+        if problem is .Some(why) {
+            if !link.goodbye.is_cancelled() { finish(why, link, stop) }
+            break
+        }
+    }
+}

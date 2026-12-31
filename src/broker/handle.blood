@@ -1,0 +1,142 @@
+// What a connected client asks for: PUBLISH, PUBACK, SUBSCRIBE and the rest.
+namespace blood_mqtt.broker
+
+/// `subscribe_as` without 5.0 options.
+pub fn Broker.subscribe(mut b: Broker, conn: u64, packet_id: u16, subscriptions: [blood_mqtt.codec.Subscription]) -> Option<Vec<u8>> {
+    b.subscribe_as(conn, packet_id, subscriptions, blood_mqtt.codec.Extras {})
+}
+
+/// Queues SUBACK, then the retained messages the new filters match. Returns the
+/// return codes (the granted QoS, at most 1, or why the filter was refused), or
+/// `.None` if the connection is gone or cannot take the SUBACK.
+pub fn Broker.subscribe_as(
+    mut b: Broker,
+    conn: u64,
+    packet_id: u16,
+    subscriptions: [blood_mqtt.codec.Subscription],
+    extras: blood_mqtt.codec.Extras,
+) -> Option<Vec<u8>> {
+    let .Some(i) = session_on(b, conn) else { return .None }
+    let key = b.sessions[i].key
+    let v5 = b.sessions[i].version.is_v5()
+    let with_identifier = false
+    for n in 0u64..extras.properties.len() {
+        if extras.properties[n] is .SubscriptionIdentifier(_) { with_identifier = true }
+    }
+    let codes: Vec<u8> = Vec.new()
+    // Whether retained messages go out for each filter.
+    let replay: Vec<bool> = Vec.new()
+    for n in 0u64..subscriptions.len() {
+        let filter = subscriptions[n].filter
+        let refusal: Option<u8> = if v5 && with_identifier {
+            .Some(blood_mqtt.codec.REASON_SUBSCRIPTION_IDS_NOT_SUPPORTED)
+        } else if v5 && filter.starts_with("$$share/") {
+            .Some(blood_mqtt.codec.REASON_SHARED_NOT_SUPPORTED)
+        } else if !blood_mqtt.codec.is_valid_topic_filter(filter) {
+            .Some(if v5 { blood_mqtt.codec.REASON_TOPIC_FILTER_INVALID } else { blood_mqtt.codec.SUBACK_FAILURE })
+        } else {
+            .None
+        }
+        if refusal is .Some(code) {
+            codes.push(code)
+            replay.push(false)
+            continue
+        }
+        let qos: u8 = if subscriptions[n].qos > 1u8 { 1u8 } else { subscriptions[n].qos }
+        let options: u8 = if v5 && !extras.options.is_empty() { extras.options[n] } else { 0u8 }
+        let existed = b.router.subscribe_with(key, filter, qos, options)
+        codes.push(qos)
+        let wanted = (options & blood_mqtt.codec.RETAIN_NEVER) == 0u8
+            && !(existed && (options & blood_mqtt.codec.RETAIN_IF_NEW) != 0u8)
+        replay.push(wanted)
+    }
+    let answer = blood_mqtt.codec.Packet.Suback { packet_id, return_codes: codes.clone() }
+    if !enqueue_packet(mut b, conn, answer) { return .None }
+
+    for n in 0u64..subscriptions.len() {
+        if !replay[n] { continue }
+        for j in 0u64..b.retained.len() {
+            if expired(b.retained[j].expires_ns) { continue }
+            if !topic_matches(subscriptions[n].filter, b.retained[j].message.topic) { continue }
+            let message = b.retained[j].message.clone()
+            let expires_ns = b.retained[j].expires_ns
+            let qos: u8 = if codes[n] < message.qos { codes[n] } else { message.qos }
+            let _accepted = deliver(mut b, i, message, qos, true, expires_ns)
+        }
+    }
+    .Some(codes)
+}
+
+/// Drops the subscriptions and queues UNSUBACK. False if it could not be queued.
+pub fn Broker.unsubscribe(mut b: Broker, conn: u64, packet_id: u16, filters: [str]) -> bool {
+    let .Some(i) = session_on(b, conn) else { return false }
+    let key = b.sessions[i].key
+    let reason_codes: Vec<u8> = Vec.new()
+    for n in 0u64..filters.len() {
+        let existed = b.router.unsubscribe(key, filters[n])
+        reason_codes.push(if existed { blood_mqtt.codec.REASON_SUCCESS } else { blood_mqtt.codec.REASON_NO_SUBSCRIPTION_EXISTED })
+    }
+    enqueue_with(mut b, conn, blood_mqtt.codec.Packet.Unsuback { packet_id }, blood_mqtt.codec.Extras { reason_codes })
+}
+
+/// `handle_as` for a packet without 5.0 extras.
+pub fn Broker.handle(mut b: Broker, conn: u64, packet: blood_mqtt.codec.Packet) -> Next {
+    b.handle_as(conn, packet, blood_mqtt.codec.Extras {})
+}
+
+/// Acts on one packet received after CONNECT.
+pub fn Broker.handle_as(mut b: Broker, conn: u64, packet: blood_mqtt.codec.Packet, extras: blood_mqtt.codec.Extras) -> Next {
+    let .Some(i) = session_on(b, conn) else { return Next.Violation }
+    let v5 = b.sessions[i].version.is_v5()
+    match packet {
+        blood_mqtt.codec.Packet.Publish { publish } => {
+            // No alias was offered (Topic Alias Maximum is 0).
+            if publish.topic.is_empty() { return b.reject(conn, blood_mqtt.codec.REASON_TOPIC_ALIAS_INVALID) }
+            if publish.qos > 1u8 { return b.reject(conn, blood_mqtt.codec.REASON_QOS_NOT_SUPPORTED) }
+            let publisher = b.sessions[i].key
+            let reached: Option<u64> = try {
+                let fanout = publish_from(mut b, publisher, publish)?
+                Option.Some(fanout.queued + fanout.dropped)
+            } catch {
+                blood_mqtt.codec.CodecError { fault } => Option.None,
+            }
+            let .Some(subscribers) = reached else { return b.reject(conn, blood_mqtt.codec.REASON_PROTOCOL_ERROR) }
+            if publish.qos == 0u8 { return Next.Continue }
+            let ack = blood_mqtt.codec.Packet.Puback { packet_id: publish.packet_id }
+            let reason: u8 = if subscribers == 0u64 { blood_mqtt.codec.REASON_NO_MATCHING_SUBSCRIBERS } else { 0u8 }
+            if enqueue_with(mut b, conn, ack, blood_mqtt.codec.Extras { reason_code: reason }) {
+                Next.Continue
+            } else {
+                Next.Violation
+            }
+        }
+        blood_mqtt.codec.Packet.Puback { packet_id } => {
+            acknowledge(mut b, i, packet_id)
+            Next.Continue
+        }
+        blood_mqtt.codec.Packet.Subscribe { packet_id, subscriptions } => {
+            if b.subscribe_as(conn, packet_id, subscriptions, extras).is_some() { Next.Continue } else { Next.Violation }
+        }
+        blood_mqtt.codec.Packet.Unsubscribe { packet_id, filters } => {
+            if b.unsubscribe(conn, packet_id, filters) { Next.Continue } else { Next.Violation }
+        }
+        blood_mqtt.codec.Packet.Pingreq => {
+            if enqueue_packet(mut b, conn, blood_mqtt.codec.Packet.Pingresp) { Next.Continue } else { Next.Violation }
+        }
+        blood_mqtt.codec.Packet.Disconnect => {
+            if v5 {
+                if session_expiry(extras.properties) is .Some(seconds) {
+                    // A session opened to end with its connection cannot be kept now.
+                    if b.sessions[i].expiry_s == 0u32 && seconds > 0u32 {
+                        return b.reject(conn, blood_mqtt.codec.REASON_PROTOCOL_ERROR)
+                    }
+                    b.sessions[i].expiry_s = seconds
+                }
+                // Any reason but success asks for, or allows, the will.
+                if extras.reason_code != blood_mqtt.codec.REASON_SUCCESS { b.drop_connection(conn) }
+            }
+            Next.Goodbye
+        }
+        _ => b.reject(conn, blood_mqtt.codec.REASON_PROTOCOL_ERROR),
+    }
+}

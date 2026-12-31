@@ -1,0 +1,110 @@
+// QoS 1 publishes on their way to the broker: sending, resending and settling.
+namespace blood_mqtt.client
+
+/// An unacknowledged publish and when to send it again.
+linear struct Flight {
+    pending: blood_mqtt.session.InFlightPublish,
+    due_ns: u64,
+}
+
+/// Publishes through the session, which tracks QoS 1.
+fn publish(
+    mut session: blood_mqtt.session.MqttSession,
+    mut flights: Vec<Flight>,
+    topic: str,
+    payload: [u8],
+    qos: u8,
+    retain: bool,
+    properties: [blood_mqtt.codec.Property],
+    retry_ns: u64,
+) -> Option<End> needs { blood_mqtt.transport.Transport } {
+    try {
+        match blood_mqtt.session.publish_with(mut session, topic, payload, qos, retain, properties)? {
+            blood_mqtt.session.Sent.Untracked { wire } => send_wire(wire),
+            blood_mqtt.session.Sent.Tracked { wire, pending } => {
+                // Tracked before sending, so a failed send still reports it.
+                flights.push_linear(Flight { pending, due_ns: std.perf.now_ns() + retry_ns })
+                send_wire(wire)
+            }
+        }
+    } catch {
+        blood_mqtt.session.SessionError { fault } => Option.Some(End.OutOfPacketIds),
+        blood_mqtt.codec.CodecError { fault } => Option.Some(End.Protocol { fault }),
+    }
+}
+
+/// Whether another QoS 1 publish has to wait: the broker's window is full, or
+/// older ones are still waiting.
+fn must_hold(qos: u8, in_flight: u64, link: Link, waiting: bool) -> bool {
+    qos == 1u8 && (waiting || in_flight >= link.receive_max.load(std.sync.Ordering.SeqCst))
+}
+
+/// A publish that waits for room in the broker's window.
+fn held_publish(
+    move topic: str,
+    move payload: Vec<u8>,
+    qos: u8,
+    retain: bool,
+    move properties: Vec<blood_mqtt.codec.Property>,
+) -> blood_mqtt.codec.Publish {
+    blood_mqtt.codec.Publish { topic, payload, qos, retain, dup: false, packet_id: 0u16, properties }
+}
+
+/// Drops the flight that `packet_id` acknowledges.
+fn settle(mut session: blood_mqtt.session.MqttSession, mut flights: Vec<Flight>, packet_id: u16) {
+    Vec.drain_with(move std.mem.replace(mut flights, Vec.new_linear())) { move flight =>
+        let Flight { pending, due_ns } = flight
+        match blood_mqtt.session.ack(move pending, mut session, packet_id) {
+            blood_mqtt.session.Acked.Delivered => {}
+            blood_mqtt.session.Acked.NotMine { pending } => flights.push_linear(Flight { pending, due_ns }),
+        }
+    }
+}
+
+/// Resends every publish whose PUBACK is overdue. While `hold`, the PUBACK may
+/// be sitting unread, so deadlines move forward instead.
+fn retry_overdue(
+    mut session: blood_mqtt.session.MqttSession,
+    mut flights: Vec<Flight>,
+    mut unacked: Vec<blood_mqtt.codec.Publish>,
+    retry_ns: u64,
+    hold: bool,
+) -> Option<End> needs { blood_mqtt.transport.Transport } {
+    let now = std.perf.now_ns()
+    let problem: Option<End> = .None
+    Vec.drain_with(move std.mem.replace(mut flights, Vec.new_linear())) { move flight =>
+        let Flight { pending, due_ns } = flight
+        if hold {
+            flights.push_linear(Flight { pending, due_ns: now + retry_ns })
+        } else if now < due_ns || problem.is_some() {
+            flights.push_linear(Flight { pending, due_ns })
+        } else {
+            match blood_mqtt.session.retry(move pending, mut session) {
+                blood_mqtt.session.Retried.Resend { wire, pending } => {
+                    flights.push_linear(Flight { pending, due_ns: now + retry_ns })
+                    problem = send_wire(wire)
+                }
+                blood_mqtt.session.Retried.GaveUp { message } => {
+                    unacked.push(move message)
+                    problem = Option.Some(End.Undelivered)
+                }
+                // Every flight here came from `session`.
+                blood_mqtt.session.Retried.WrongSession { pending } =>
+                    flights.push_linear(Flight { pending, due_ns }),
+            }
+        }
+    }
+    problem
+}
+
+/// Hands back every publish still unacknowledged.
+fn abandon_all(
+    mut session: blood_mqtt.session.MqttSession,
+    move flights: Vec<Flight>,
+    mut unacked: Vec<blood_mqtt.codec.Publish>,
+) {
+    Vec.drain_with(move flights) { move flight =>
+        let Flight { pending, due_ns } = flight
+        unacked.push(blood_mqtt.session.abandon(move pending, mut session))
+    }
+}

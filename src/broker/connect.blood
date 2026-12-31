@@ -1,0 +1,235 @@
+// The life of a connection and its session: CONNECT, takeover, resumption,
+// DISCONNECT, wills and session expiry.
+namespace blood_mqtt.broker
+
+fn refuse(move sink: std.sync.Sink<Vec<u8>>, version: blood_mqtt.codec.Version, code: u8) {
+    let return_code: u8 = if version.is_v5() { v5_reason(code) } else { code }
+    try {
+        let wire = blood_mqtt.codec.encode_as(
+            blood_mqtt.codec.Packet.Connack { session_present: false, return_code }, version, blood_mqtt.codec.Extras {},
+        )?
+        let _queued = std.sync.Sink.try_send(sink, move wire)
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => {}
+    }
+    std.sync.Sink.release(move sink)
+}
+
+/// The CONNACK code for `connect`, before anything changes: a 3.1.1 return
+/// code, or a 5.0 reason for what 3.1.1 cannot ask.
+fn admission(b: Broker, connect: blood_mqtt.codec.Connect, version: blood_mqtt.codec.Version) -> u8 {
+    if version.is_v5() {
+        for i in 0u64..connect.properties.len() {
+            // Enhanced authentication: "bad authentication method".
+            if connect.properties[i] is .AuthenticationMethod(_) { return 0x8Cu8 }
+        }
+        if connect.will is .Some(will) {
+            if will.qos > 1u8 { return blood_mqtt.codec.REASON_QOS_NOT_SUPPORTED }
+        }
+    }
+    let code = authenticate(b.config, connect)
+    if code != ACCEPTED { return code }
+    // 5.0 assigns a name instead.
+    if !version.is_v5() && connect.client_id.is_empty() && !connect.clean_session { return ID_REJECTED }
+    if session_named(b, connect.client_id) is .Some(i) {
+        if b.sessions[i].owner != connect.username { return NOT_AUTHORIZED }
+    } else if b.sessions.len() >= b.config.max_sessions {
+        return UNAVAILABLE
+    }
+    ACCEPTED
+}
+
+fn session_expiry(properties: [blood_mqtt.codec.Property]) -> Option<u32> {
+    for i in 0u64..properties.len() {
+        if properties[i] is .SessionExpiry(seconds) { return .Some(seconds) }
+    }
+    .None
+}
+
+/// `connect_as` for 3.1.1.
+pub fn Broker.connect(mut b: Broker, connect: blood_mqtt.codec.Connect, move sink: std.sync.Sink<Vec<u8>>) -> Option<u64> {
+    b.connect_as(connect, blood_mqtt.codec.Version.V311, move sink)
+}
+
+/// Answers a CONNECT with CONNACK on `sink`, and returns the connection number
+/// that names it in later calls, or `.None` when refused (the sink is then
+/// released). A client id that is already connected is taken over. Unless
+/// `clean_session` (5.0: Clean Start) is set, subscriptions and unacknowledged
+/// messages of the earlier session are resumed.
+pub fn Broker.connect_as(
+    mut b: Broker,
+    connect: blood_mqtt.codec.Connect,
+    version: blood_mqtt.codec.Version,
+    move sink: std.sync.Sink<Vec<u8>>,
+) -> Option<u64> {
+    let code = admission(b, connect, version)
+    if code != ACCEPTED {
+        refuse(move sink, version, code)
+        return .None
+    }
+    // Taking over ends the old connection first, which publishes its will.
+    if session_named(b, connect.client_id) is .Some(i) {
+        let old = b.sessions[i].conn
+        if old != 0u64 {
+            let _told = b.reject(old, blood_mqtt.codec.REASON_SESSION_TAKEN_OVER)
+            b.drop_connection(old)
+        }
+    }
+
+    let resumed: Option<u64> = .None
+    if session_named(b, connect.client_id) is .Some(i) {
+        if connect.clean_session { end_session(mut b, i) } else { resumed = .Some(b.sessions[i].key) }
+    }
+
+    let conn = next_number(mut b)
+    b.link_at.insert(conn, Vec.len_linear(b.links))
+    Vec.push_linear(mut b.links, Link { conn, version, sink })
+    let present = resumed.is_some()
+
+    let client_id = connect.client_id.clone()
+    let properties: Vec<blood_mqtt.codec.Property> = Vec.new()
+    let receive_max = 65535u64
+    let max_packet = 268_435_460u64
+    let expiry_s: u32 = if connect.clean_session { 0u32 } else { FOREVER }
+    if version.is_v5() {
+        expiry_s = session_expiry(connect.properties) ?? 0u32
+        for i in 0u64..connect.properties.len() {
+            match connect.properties[i] {
+                blood_mqtt.codec.Property.ReceiveMaximum { value } => { receive_max = value.to_u64() }
+                blood_mqtt.codec.Property.MaximumPacketSize { value } => { max_packet = value.to_u64() }
+                _ => {}
+            }
+        }
+        properties.push(blood_mqtt.codec.Property.MaximumQos { value: 1u8 })
+        properties.push(blood_mqtt.codec.Property.SubscriptionIdAvailable { value: 0u8 })
+        properties.push(blood_mqtt.codec.Property.SharedAvailable { value: 0u8 })
+        if client_id.is_empty() {
+            let number = next_number(mut b)
+            client_id = "auto-$number"
+            properties.push(blood_mqtt.codec.Property.AssignedClientId { value: client_id.clone() })
+        }
+    }
+    let _greeted = enqueue_with(
+        mut b, conn,
+        blood_mqtt.codec.Packet.Connack { session_present: present, return_code: ACCEPTED },
+        blood_mqtt.codec.Extras { properties },
+    )
+
+    let key: u64 = resumed ?? next_number(mut b)
+    if !present {
+        b.session_at.insert(key, b.sessions.len())
+        b.sessions.push(Session {
+            key,
+            client_id,
+            owner: connect.username.clone(),
+            expiry_s,
+            gone_at_ns: 0u64,
+            pending_will: .None,
+            will_due_ns: 0u64,
+            version,
+            receive_max,
+            max_packet,
+            conn: 0u64,
+            will: .None,
+            last_packet_id: 0u16,
+            inflight: Vec.new(),
+            queued: Vec.new(),
+        })
+    }
+    let .Some(i) = session_keyed(b, key) else { return .Some(conn) }
+    b.sessions[i].conn = conn
+    b.key_on.insert(conn, key)
+    b.sessions[i].version = version
+    b.sessions[i].expiry_s = expiry_s
+    b.sessions[i].receive_max = receive_max
+    b.sessions[i].max_packet = max_packet
+    b.sessions[i].will = connect.will.clone()
+    // Back in time: the delayed will is not sent.
+    b.sessions[i].pending_will = .None
+
+    // What no longer fits in the client's window waits again, in order.
+    while b.sessions[i].inflight.len() > window_of(b, i) {
+        let .Some(last) = Vec.try_remove(mut b.sessions[i].inflight, b.sessions[i].inflight.len() - 1u64) else { break }
+        let waiting = Kept { message: last.message.clone(), expires_ns: last.expires_ns }
+        // Index 0 is always in range.
+        try { b.sessions[i].queued.insert(0u64, move waiting)? } catch { std.NotFound => {} }
+    }
+    // Unacknowledged messages go again, in order, before anything queued.
+    for j in 0u64..b.sessions[i].inflight.len() {
+        resend(mut b, i, j, std.perf.now_ns())
+    }
+    pump(mut b, i)
+    .Some(conn)
+}
+
+/// Removes a session for good, which publishes a will still waiting out its delay.
+fn end_session(mut b: Broker, i: u64) {
+    let will = b.sessions[i].pending_will.clone()
+    remove_session(mut b, i)
+    if will is .Some(w) { publish_will(mut b, w) }
+}
+
+/// Frees the connection; a session that does not outlive it goes too.
+fn end_connection(mut b: Broker, conn: u64) {
+    flush(mut b, conn)
+    // Its channel is about to close.
+    mark_ready(mut b, conn)
+    drop_link(mut b, conn)
+    if session_on(b, conn) is .Some(i) {
+        b.sessions[i].conn = 0u64
+        let _on = b.key_on.remove(conn)
+        b.sessions[i].gone_at_ns = std.perf.now_ns()
+        b.sessions[i].will = .None
+        if b.sessions[i].expiry_s == 0u32 { remove_session(mut b, i) }
+    }
+}
+
+/// The client said DISCONNECT: its will is discarded. An unknown or old
+/// connection is ignored.
+pub fn Broker.disconnect(mut b: Broker, conn: u64) {
+    end_connection(mut b, conn)
+}
+
+/// The connection was lost, timed out or broke the protocol: its will is
+/// published, after its delay if the session lasts that long. An unknown or old
+/// connection is ignored.
+pub fn Broker.drop_connection(mut b: Broker, conn: u64) {
+    let will: Option<blood_mqtt.codec.Will> = .None
+    let delay_s = 0u32
+    if session_on(b, conn) is .Some(i) {
+        will = b.sessions[i].will.clone()
+        if will is .Some(w) {
+            for j in 0u64..w.properties.len() {
+                if w.properties[j] is .WillDelay(seconds) { delay_s = seconds }
+            }
+        }
+        if delay_s > 0u32 && b.sessions[i].expiry_s > 0u32 {
+            b.sessions[i].pending_will = will.clone()
+            b.sessions[i].will_due_ns = std.perf.now_ns() + delay_s.to_u64() * 1_000_000_000u64
+            will = .None
+        }
+    }
+    end_connection(mut b, conn)
+    if will is .Some(w) { publish_will(mut b, w) }
+}
+
+/// Ends the sessions that have outlived their expiry interval, and publishes
+/// the delayed wills that are due.
+fn sweep(mut b: Broker, now_ns: u64) {
+    let i = b.sessions.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if i >= b.sessions.len() || b.sessions[i].conn != 0u64 { continue }
+        let expiry_s = b.sessions[i].expiry_s
+        let gone = b.sessions[i].gone_at_ns
+        if expiry_s != FOREVER && now_ns >= gone && now_ns - gone >= expiry_s.to_u64() * 1_000_000_000u64 {
+            end_session(mut b, i)
+            continue
+        }
+        if b.sessions[i].pending_will is .Some(_) && now_ns >= b.sessions[i].will_due_ns {
+            let will = b.sessions[i].pending_will.clone()
+            b.sessions[i].pending_will = .None
+            if will is .Some(w) { publish_will(mut b, w) }
+        }
+    }
+}

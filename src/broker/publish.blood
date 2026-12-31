@@ -1,0 +1,103 @@
+// Routing one message to every matching subscriber, and retained messages.
+namespace blood_mqtt.broker
+
+/// What a publisher's properties become on the way to subscribers.
+fn forwarded(properties: [blood_mqtt.codec.Property]) -> Vec<blood_mqtt.codec.Property> {
+    let kept: Vec<blood_mqtt.codec.Property> = Vec.new()
+    for i in 0u64..properties.len() {
+        match properties[i] {
+            blood_mqtt.codec.Property.PayloadFormat { .. }
+            | blood_mqtt.codec.Property.MessageExpiry { .. }
+            | blood_mqtt.codec.Property.ContentType { .. }
+            | blood_mqtt.codec.Property.ResponseTopic { .. }
+            | blood_mqtt.codec.Property.CorrelationData { .. }
+            | blood_mqtt.codec.Property.UserProperty { .. } => kept.push(properties[i].clone()),
+            _ => {}
+        }
+    }
+    kept
+}
+
+/// When a message published now expires; 0 for never.
+fn expiry_of(properties: [blood_mqtt.codec.Property]) -> u64 {
+    for i in 0u64..properties.len() {
+        if properties[i] is .MessageExpiry(seconds) {
+            return std.perf.now_ns() + seconds.to_u64() * 1_000_000_000u64
+        }
+    }
+    0u64
+}
+
+/// Stores, replaces or (for an empty payload) deletes a retained message.
+fn retain_message(mut b: Broker, message: blood_mqtt.codec.Publish, expires_ns: u64) {
+    let found: Option<u64> = .None
+    for i in 0u64..b.retained.len() {
+        if b.retained[i].message.topic == message.topic { found = .Some(i) }
+    }
+    if message.payload.is_empty() {
+        if found is .Some(i) { let _old = Vec.try_remove(mut b.retained, i) }
+        return
+    }
+    if found is .Some(i) {
+        b.retained[i] = Kept { message: message.clone(), expires_ns }
+    } else if b.retained.len() < b.config.max_retained {
+        b.retained.push(Kept { message: message.clone(), expires_ns })
+    }
+}
+
+/// `message` has a valid topic and a QoS of 0 or 1. `publisher` is the session
+/// it came from, or 0.
+fn route(mut b: Broker, publisher: u64, message: blood_mqtt.codec.Publish) -> Fanout {
+    // Without properties there is nothing to filter, and no need for a copy.
+    if message.properties.is_empty() {
+        if message.retain { retain_message(mut b, message, 0u64) }
+        return fan_out(mut b, publisher, message, 0u64)
+    }
+    let copy = message.clone()
+    copy.properties = forwarded(message.properties)
+    let expires_ns = expiry_of(copy.properties)
+    if copy.retain { retain_message(mut b, copy, expires_ns) }
+    fan_out(mut b, publisher, copy, expires_ns)
+}
+
+fn fan_out(mut b: Broker, publisher: u64, copy: blood_mqtt.codec.Publish, expires_ns: u64) -> Fanout {
+    let queued = 0u64
+    let dropped = 0u64
+    for found in b.router.matches_from(copy.topic, publisher) {
+        let .Some(i) = session_keyed(b, found.client) else { continue }
+        let qos: u8 = if found.qos < copy.qos { found.qos } else { copy.qos }
+        // Otherwise only a new subscription gets a message marked as retained.
+        let retain = found.retain_as_published && copy.retain
+        if deliver(mut b, i, copy, qos, retain, expires_ns) is .Some(accepted) {
+            if accepted { queued = queued + 1u64 } else { dropped = dropped + 1u64 }
+        }
+    }
+    Fanout { queued, dropped }
+}
+
+fn publish_from(mut b: Broker, publisher: u64, message: blood_mqtt.codec.Publish) -> Fanout fails { blood_mqtt.codec.CodecError } {
+    if message.qos > 1u8 { fail blood_mqtt.codec.CodecError { fault: blood_mqtt.codec.Fault.Unsupported } }
+    if !blood_mqtt.codec.is_valid_topic_name(message.topic) {
+        fail blood_mqtt.codec.CodecError { fault: blood_mqtt.codec.Fault.Malformed }
+    }
+    route(mut b, publisher, message)
+}
+
+/// Sends one message to every session with a matching subscription, at the
+/// lower of the publish QoS and the subscription QoS.
+pub fn Broker.publish(mut b: Broker, message: blood_mqtt.codec.Publish) -> Fanout fails { blood_mqtt.codec.CodecError } {
+    publish_from(mut b, 0u64, message)?
+}
+
+fn publish_will(mut b: Broker, will: blood_mqtt.codec.Will) {
+    let message = blood_mqtt.codec.Publish {
+        topic: will.topic.clone(),
+        payload: will.message.clone(),
+        qos: if will.qos > 1u8 { 1u8 } else { will.qos },
+        retain: will.retain,
+        dup: false,
+        packet_id: 0u16,
+        properties: will.properties.clone(),
+    }
+    let _sent = route(mut b, 0u64, message)
+}
