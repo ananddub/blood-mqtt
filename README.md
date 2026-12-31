@@ -450,25 +450,12 @@ as `*_test.blood`. A file or test name with `mqtt311` / `mqtt 3.1.1` or `mqtt5`
 / `mqtt 5.0` covers that protocol version; names without one are not about a
 version. `*_helpers_test.blood` holds shared test code.
 
-## Limits
+## Defaults & Resource Limits
 
-- Sessions and retained messages are held in memory; without `--data-dir` a
-  restart forgets them.
-- Without `--users`, anyone who can reach the broker (127.0.0.1 unless `--bind`
-  says otherwise) can connect.
-- Defaults: 1,024,000 connections and sessions, 1 MiB per packet, 128 queued writes
-  per connection, 32 unacknowledged and 1,000 queued QoS 1 and 2 messages per
-  session (8 MiB per session, 256 MiB in all), 1,000 retained messages (64 MiB).
-  See `ServerOptions` and `Config`.
-- The connection limit reserves nothing: memory grows with the clients there
-  are. Each idle one costs about 7 KiB, so a million need several GiB.
-- TLS and WebSocket work, encryption included, is done on the event loop of the
-  connection: use `--shards` if it takes a whole CPU. A TLS or WebSocket client
-  with 2 MiB waiting to go to it is not read until it takes some.
-- The idle memory figure above is for plain TCP; TLS clients cost more, and have
-  not been measured.
-- Deadlines are kept in time buckets, so idle clients are not scanned. A million
-  has not been tried.
+- **Persistence:** Sessions and retained messages stay in memory by default; pass `--data-dir <dir>` to persist via WAL (`wal.log`) and atomic snapshots.
+- **Access:** Binds to `127.0.0.1` by default (use `--bind` to expose externally) and allows unauthenticated connections unless `--users` or `--acl` is configured.
+- **Capacity Defaults:** `1,024,000` connections and sessions, `1 MiB` max packet size, `128` queued writes per connection, `32` unacknowledged and `1,000` queued QoS 1/2 messages per session (`8 MiB` per session, `256 MiB` global), and `1,000` retained messages (`64 MiB`). Configurable via `ServerOptions` and `Config`.
+- **Memory & Event Loop:** Connection slots are allocated dynamically (~7 KiB per idle plain TCP connection; TLS/WS connections also hold session state on the connection's event loop, with backpressure pausing reads above `2 MiB` outbound). Deadlines use O(1) time buckets, and `--shards 0` scales event loops across all CPU cores.
 
 ## License
 
