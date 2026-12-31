@@ -286,18 +286,17 @@ only browsers are bound to send it; the check is not a substitute for `--users`.
 
 #### How TLS and WebSocket are served
 
-The event loops speak only plain TCP. TLS, `ws://` and `wss://` are ended by a
-front end in the same process (`serve_front`), which relays each client to the
-plain listener over loopback. So such a client takes three descriptors rather
-than one, the broker does not see its address, and the relay runs on one thread
-of its own, whatever `--shards` says. Everything above the transport, enhanced
-authentication included, works the same on every listener.
+The event loops end TLS, `ws://` and `wss://` themselves, on the client's own
+socket. A client of any listener takes one file descriptor, is served by the
+shard it connected to (`--shards`), and counts towards the one
+`--max-connections` limit. The broker is told the address each client connects
+from (`Broker.peer_of`); access rules do not use it yet, and nothing logs it.
 
-With `--no-plain` that listener is still needed for the relay: it moves to
-`127.0.0.1` (`::1`) on a port the system picks, unreachable from other machines.
-A process on the same host can find and connect to it without TLS or a client
-certificate, so on a shared host use `--users` as well. The port argument is
-ignored.
+With `--no-plain` there is no plain TCP listener at all, not even on loopback,
+and the port argument is not listened on.
+
+In code, `serve_wires` and `serve_sharded_wires` take one listener for each
+protocol; `serve` and `serve_sharded` are plain TCP only.
 
 ### Metrics
 
@@ -438,8 +437,8 @@ only by tests here) and keeps the decoder's `Reader` move-only.
 ## Layout
 
     src/main.blood, demo.blood   the command line
-    src/broker/                  state, routing, delivery, event loops, front ends,
-                                 the peer mesh,
+    src/broker/                  state, routing, delivery, event loops and their TLS
+                                 and WebSocket layers, the peer mesh,
                                  persistence and the users and ACL files
     src/client/                  one session (reader, writer, keep-alive) and reconnect
     src/session/                 the client's QoS bookkeeping
@@ -453,8 +452,6 @@ version. `*_helpers_test.blood` holds shared test code.
 
 ## Limits
 
-- TLS and WebSocket go through a relay, not straight into the event loops (see
-  [WebSocket](#websocket)).
 - Sessions and retained messages are held in memory; without `--data-dir` a
   restart forgets them.
 - Without `--users`, anyone who can reach the broker (127.0.0.1 unless `--bind`
@@ -465,9 +462,11 @@ version. `*_helpers_test.blood` holds shared test code.
   See `ServerOptions` and `Config`.
 - The connection limit reserves nothing: memory grows with the clients there
   are. Each idle one costs about 7 KiB, so a million need several GiB.
-- Each connection needs a file descriptor: raise `ulimit -n` (and the kernel's
-  `fs.nr_open`) for large counts. TLS and WebSocket clients, secure or not, need three each, and
-  their loopback relay is bounded by the ephemeral port range, about 28,000.
+- TLS and WebSocket work, encryption included, is done on the event loop of the
+  connection: use `--shards` if it takes a whole CPU. A TLS or WebSocket client
+  with 2 MiB waiting to go to it is not read until it takes some.
+- The idle memory figure above is for plain TCP; TLS clients cost more, and have
+  not been measured.
 - Deadlines are kept in time buckets, so idle clients are not scanned. A million
   has not been tried.
 

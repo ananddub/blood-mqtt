@@ -78,9 +78,12 @@ fn greet(
         blood_mqtt.codec.Packet.Connect { connect } => {
             let outboxes = Vec.view_linear(l.outboxes)
             let shard = l.shard
+            let peer = l.clients[i].peer
             let accepted = broker.with { mut b =>
                 join_on(mut b, shard)
-                b.connect_as(connect, received.version, outboxes[i].sink())
+                let conn = b.connect_as(connect, received.version, outboxes[i].sink())
+                if conn is .Some(number) { b.set_peer(number, peer) }
+                conn
             }
             let .Some(conn) = accepted else { return false }
             l.clients[i].conn = conn
@@ -110,7 +113,7 @@ enum Step {
 
 /// Reads once from a connection into its inbox. False when there is nothing new
 /// to act on; a connection that ended is left and written to.
-fn read_bytes(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+fn read_bytes(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, Edge } {
     l.scratch.clear()
     let sockets = Vec.view_linear(l.sockets)
     let count: Option<u64> = try {
@@ -124,14 +127,21 @@ fn read_bytes(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) -> bool needs
         write_client(mut l, broker, i)
         return false
     }
-    l.clients[i].inbox.push(l.scratch.view_of())
-    true
+    if l.clients[i].wire == Wire.Tcp {
+        l.clients[i].inbox.push(l.scratch.view_of())
+        return true
+    }
+    unwrap_read(mut l, i)
+    if l.clients[i].inbox.len() > 0u64 || l.clients[i].ending { return true }
+    // A handshake or a ping: there is only the reply to send.
+    if l.clients[i].sent < l.clients[i].out.len() { write_client(mut l, broker, i) }
+    false
 }
 
 /// Takes the CONNECT that must come first; it says which version the rest of
 /// the connection speaks.
 fn handle_connect(mut l: Loop, broker: std.sync.Mutex<Broker>, options: ServerOptions, i: u64) -> Step
-    needs { std.sys.Net, std.sys.Poll, std.sys.Fs }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, Edge }
 {
     let first: Vec<blood_mqtt.transport.Received> = Vec.new()
     let bad = try {
@@ -174,7 +184,7 @@ fn handle_packets(
     options: ServerOptions,
     i: u64,
     mut batch: Vec<blood_mqtt.transport.Received>,
-) -> Step needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+) -> Step needs { std.sys.Net, std.sys.Poll, std.sys.Fs, Edge } {
     batch.clear()
     let conn = l.clients[i].conn
     let version = l.clients[i].version
@@ -217,7 +227,7 @@ fn read_client(
     broker: std.sync.Mutex<Broker>,
     options: ServerOptions,
     id: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, Edge } {
     let .Some(i) = l.at.lookup(id) else { return }
     if l.clients[i].closing_ns != 0u64 { return }
     if !read_bytes(mut l, broker, i) { return }
@@ -240,29 +250,51 @@ fn read_client(
     }
     if l.at.lookup(id) is .Some(at) {
         l.clients[at].inbox.trim()
+        if l.clients[at].ending {
+            leave(mut l, broker, at, false)
+            write_client(mut l, broker, at)
+            return
+        }
         // Group commit: the replies go out with `deliver_ready`, at the end of
         // the turn, so that one sync covers every connection read in it.
-        if !(l.journaling && broker.with { b => b.batches_sync() }) { write_client(mut l, broker, at) }
+        let owed = l.clients[at].wire != Wire.Tcp && l.clients[at].sent < l.clients[at].out.len()
+        if owed || !(l.journaling && broker.with { b => b.batches_sync() }) { write_client(mut l, broker, at) }
     }
 }
 
 /// Moves what is waiting in the channel to `out`, up to `WRITE_BYTES`. The
 /// buffer is kept for the next time, unless one large packet has stretched it.
-fn refill(mut l: Loop, i: u64) {
+/// False if TLS or WebSocket would not take it.
+fn refill(mut l: Loop, i: u64) -> bool needs { Edge } {
     l.clients[i].sent = 0u64
     if l.clients[i].out.cap() > 4u64 * WRITE_BYTES { l.clients[i].out = std.bytes.Bytes.new() } else { l.clients[i].out.clear() }
     let outboxes = Vec.view_linear(l.outboxes)
-    while l.clients[i].out.len() < WRITE_BYTES {
-        let .Ok(wire) = outboxes[i].try_recv() else { break }
-        l.clients[i].out.push_bytes(wire.view_of())
+    let taken = 0u64
+    let sealed = true
+    if l.clients[i].wire == Wire.Tcp {
+        while l.clients[i].out.len() < WRITE_BYTES {
+            let .Ok(wire) = outboxes[i].try_recv() else { break }
+            l.clients[i].out.push_bytes(wire.view_of())
+        }
+        taken = l.clients[i].out.len()
+    } else {
+        let plain = std.mem.replace(mut l.plain, std.bytes.Bytes.new())
+        plain.clear()
+        while plain.len() < WRITE_BYTES {
+            let .Ok(wire) = outboxes[i].try_recv() else { break }
+            plain.push_bytes(wire.view_of())
+        }
+        taken = plain.len()
+        if taken > 0u64 { sealed = queue_mqtt(mut l, i, plain.view_of()) }
+        if plain.cap() <= 4u64 * WRITE_BYTES { l.plain = move plain }
     }
-    let taken = l.clients[i].out.len()
-    if taken == 0u64 { return }
+    if taken == 0u64 { return true }
     l.clients[i].filled_ns = std.perf.now_ns()
     if l.clients[i].out.cap() > SMALL_BUFFER { arm(mut l, i, l.clients[i].filled_ns + IDLE_BUFFER_NS) }
     // The broker is told with the next hold of its lock, at the latest at the
     // end of the turn.
     l.drained.push(Drained { conn: l.clients[i].conn, size: taken })
+    sealed
 }
 
 /// Frees the buffer of a connection that has written all of it and stayed quiet.
@@ -283,13 +315,21 @@ fn commit(broker: std.sync.Mutex<Broker>) needs { std.sys.Fs } {
 
 /// Writes what is queued until the socket is full. A connection that is
 /// finished with, or that fails, is closed and forgotten.
-fn write_client(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+fn write_client(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, Edge } {
     let failed = false
     l.clients[i].blocked = false
     loop {
         if l.clients[i].sent == l.clients[i].out.len() {
-            refill(mut l, i)
-            if l.clients[i].out.is_empty() { break }
+            if !refill(mut l, i) {
+                failed = true
+                break
+            }
+            if l.clients[i].out.is_empty() {
+                // All is out; a connection on its way down says so under TLS.
+                if Vec.view_linear(l.outboxes)[i].is_closed() { begin_close(mut l, i) }
+                if l.clients[i].closing_ns != 0u64 { queue_close_notify(mut l, i) }
+                if l.clients[i].out.is_empty() { break }
+            }
             // Whatever is in the channel was recorded before it was queued.
             if l.journaling { commit(broker) }
         }
@@ -330,7 +370,7 @@ fn write_client(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) needs { std
 
 /// `deliver_ready`, but only once some connection has been given a quarter of
 /// its queue or of its byte budget. Until then more is left to gather, for fewer writes.
-fn deliver_backlog(mut l: Loop, broker: std.sync.Mutex<Broker>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+fn deliver_backlog(mut l: Loop, broker: std.sync.Mutex<Broker>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, Edge } {
     if !l.filling { return }
     l.filling = false
     deliver_ready(mut l, broker)
@@ -338,7 +378,7 @@ fn deliver_backlog(mut l: Loop, broker: std.sync.Mutex<Broker>) needs { std.sys.
 
 /// Writes, once, to every connection of this loop that the broker has queued
 /// something for. What becomes ready meanwhile is left for the next turn.
-fn deliver_ready(mut l: Loop, broker: std.sync.Mutex<Broker>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+fn deliver_ready(mut l: Loop, broker: std.sync.Mutex<Broker>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, Edge } {
     let shard = l.shard
     l.ready.clear()
     broker.with { mut b =>

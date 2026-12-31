@@ -1,0 +1,33 @@
+services:
+  mqtt-1:
+    image: dubeyanand/blood-mqtt:latest
+    command: ["--bind", "0.0.0.0", "--data-dir", "/data", "--peer-advertise", "mqtt-1:1883"]
+    ports:
+      - "1883:1883"
+    volumes:
+      - mqtt1-data:/data
+
+  mqtt-2:
+    image: dubeyanand/blood-mqtt:latest
+    command: ["--bind", "0.0.0.0", "--data-dir", "/data", "--peers", "mqtt-1:1883", "--peer-advertise", "mqtt-2:1883"]
+    ports:
+      - "1884:1883"
+    depends_on:
+      - mqtt-1
+    volumes:
+      - mqtt2-data:/data
+
+  mqtt-3:
+    image: dubeyanand/blood-mqtt:latest
+    command: ["--bind", "0.0.0.0", "--data-dir", "/data", "--peers", "mqtt-1:1883", "--peer-advertise", "mqtt-3:1883"]
+    ports:
+      - "1885:1883"
+    depends_on:
+      - mqtt-1
+    volumes:
+      - mqtt3-data:/data
+
+volumes:
+  mqtt1-data:
+  mqtt2-data:
+  mqtt3-data:

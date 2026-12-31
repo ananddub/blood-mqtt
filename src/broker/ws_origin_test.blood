@@ -1,28 +1,32 @@
-// The WebSocket front end: the origin check, and over TLS. Run: blood test -k "ws origin"
+// The WebSocket listener: the origin check, and over TLS. Run: blood test -k "ws origin"
 namespace blood_mqtt.broker
 
-/// The first byte of the status code a front end admitting `origins` answers an
+/// The first byte of the status code a listener admitting `origins` answers an
 /// upgrade from `origin` with; 0 when there is no answer.
 fn upgrade_status(origins: [str], origin: str) -> u8
-    needs { std.sys.Net, std.tasks.Tasks, blood_mqtt.transport.OpenSsl }
+    needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, blood_mqtt.transport.OpenSsl, Sockets }
 {
     let status: u8 = 0u8
     try {
-        let upstream = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
-        defer std.sys.Net.close_quiet(move upstream)
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
-        let relay = std.sys.SocketAddr.localhost(std.sys.Net.local_port(upstream)?)
         let port = std.sys.Net.local_port(listener)?
+        let rest: Vec<std.os.Fd> = Vec.new_linear()
         let none: Vec<blood_mqtt.transport.TlsContext> = Vec.new_linear()
+        let wires: Vec<Wire> = [Wire.WebSocket]
+        let broker = std.sync.Mutex.new(Broker.new(Config {}))
         let stop = std.tasks.CancelSource.new()
         scope {
-            let server = fork { serve_front(listener, relay, Vec.view_linear(none), 4u64, origins, false, stop) }
+            let server = fork {
+                serve_wires(listener, Vec.view_linear(rest), wires.view_of(), Vec.view_linear(none), origins, broker, ServerOptions {}, stop)
+            }
             status = ask(port, origin)
             std.tasks.CancelSource.cancel(stop)
             std.tasks.Task.join_ok(move server)
         }
         std.tasks.CancelSource.close(move stop)
+        Broker.close(std.sync.Mutex.into_inner(move broker))
+        close_listeners(move rest)
         Vec.drain_with(move none) { move context => blood_mqtt.transport.TlsContext.free(move context) }
     } catch {
         std.sys.IoError { path, kind } => { assert false }
@@ -55,7 +59,7 @@ fn ask(port: u16, origin: str) -> u8 needs { std.sys.Net } {
 
 @timeout(ms: 30000)
 test "ws origin: only a listed origin is upgraded once a list is configured" {
-    provide { std.sys.Net.Live, std.tasks.PoolTasks, blood_mqtt.transport.OpenSsl } {
+    provide { std.sys.Host, std.tasks.PoolTasks, blood_mqtt.transport.OpenSsl, blood_mqtt.broker.Sockets } {
         let listed: Vec<str> = ["https://app.example"]
         let any: Vec<str> = Vec.new()
         assert upgrade_status(listed.view_of(), "https://app.example") == 49u8
@@ -83,7 +87,7 @@ fn flush_tls(fd: std.os.Fd, engine: blood_mqtt.transport.TlsEngine)
     while sent < wire.len() { sent = sent + std.sys.Net.send_from(fd, wire, sent)? }
 }
 
-/// The first digit of the status a secure WebSocket front end answers an upgrade
+/// The first digit of the status a secure WebSocket listener answers an upgrade
 /// from `origin` with, and the first byte of the frame a Ping then gets back.
 fn secure_upgrade(fd: std.os.Fd, engine: blood_mqtt.transport.TlsEngine, origin: str) -> (u8, u8)
     needs { std.sys.Net, blood_mqtt.transport.OpenSsl }
@@ -150,7 +154,7 @@ fn ask_securely(port: u16, context: blood_mqtt.transport.TlsContext, origin: str
 
 @timeout(ms: 30000)
 test "ws over tls: upgrade, ping and origin check" {
-    provide { std.sys.Host, std.tasks.PoolTasks, blood_mqtt.transport.OpenSsl } {
+    provide { std.sys.Host, std.tasks.PoolTasks, blood_mqtt.transport.OpenSsl, blood_mqtt.broker.Sockets } {
         let temp = std.r#test.TempDir.with_prefix("wss")?
         let dir = temp.path().clone()
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -167,17 +171,18 @@ test "ws over tls: upgrade, ping and origin check" {
         })?
         defer blood_mqtt.transport.TlsContext.free(move trusting)
 
-        let upstream = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
-        defer std.sys.Net.close_quiet(move upstream)
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
-        let relay = std.sys.SocketAddr.localhost(std.sys.Net.local_port(upstream)?)
         let port = std.sys.Net.local_port(listener)?
         let listed: Vec<str> = ["https://app.example"]
+        let rest: Vec<std.os.Fd> = Vec.new_linear()
+        defer close_listeners(move rest)
+        let wires: Vec<Wire> = [Wire.SecureWebSocket]
+        let broker = std.sync.Mutex.new(Broker.new(Config {}))
         let stop = std.tasks.CancelSource.new()
         scope {
             let server = fork {
-                serve_front(listener, relay, Vec.view_linear(contexts), 4u64, listed.view_of(), true, stop)
+                serve_wires(listener, Vec.view_linear(rest), wires.view_of(), Vec.view_linear(contexts), listed.view_of(), broker, ServerOptions {}, stop)
             }
             // 101 and a Pong; then 403.
             let (admitted, pong) = ask_securely(port, trusting, "https://app.example")
@@ -188,5 +193,6 @@ test "ws over tls: upgrade, ping and origin check" {
             assert refused == 52u8
         }
         std.tasks.CancelSource.close(move stop)
+        Broker.close(std.sync.Mutex.into_inner(move broker))
     }
 }

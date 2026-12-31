@@ -98,7 +98,7 @@ fn admit(mut b: Broker, connect: blood_mqtt.codec.Connect, version: blood_mqtt.c
 fn attach(mut b: Broker, version: blood_mqtt.codec.Version, move sink: std.sync.Sink<Vec<u8>>) -> u64 {
     let conn = next_number(mut b)
     b.link_at.insert(conn, Vec.len_linear(b.links))
-    Vec.push_linear(mut b.links, Link { conn, version, sink, shard: b.joining })
+    Vec.push_linear(mut b.links, Link { conn, version, sink, shard: b.joining, peer: .None })
     b.tally.opened = b.tally.opened + 1u64
     conn
 }

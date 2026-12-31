@@ -1,0 +1,175 @@
+// What lies between a socket and MQTT on a TLS or WebSocket listener. The event
+// loop does it itself, on the client's own socket:
+//
+//     socket  <->  TLS engine  <->  WebSocket frames  <->  inbox / channel
+//
+// Either layer may be absent. `Client.out` holds bytes as the socket takes them.
+namespace blood_mqtt.broker
+
+/// What the clients of a listener speak.
+@derive(Copy, Eq, Show)
+pub enum Wire { Tcp, Tls, WebSocket, SecureWebSocket }
+
+fn Wire.is_tls(wire: Wire) -> bool {
+    wire == Wire.Tls || wire == Wire.SecureWebSocket
+}
+
+fn Wire.is_websocket(wire: Wire) -> bool {
+    wire == Wire.WebSocket || wire == Wire.SecureWebSocket
+}
+
+/// A TLS or WebSocket client is not read while this much waits to go to it, or
+/// one that sends pings and reads nothing would grow its buffer for good.
+const UNSENT_LIMIT: u64 = 2_097_152u64
+/// The longest WebSocket frame taken from a client.
+const WS_FRAME_LIMIT: u64 = 2_097_152u64
+/// Written bytes are dropped from the front of `out` once there are this many.
+const SENT_KEPT: u64 = 65_536u64
+
+/// Appends `bytes` to what goes to client `i`, encrypted if it speaks TLS.
+/// False if TLS would not take them.
+fn queue_sealed(mut l: Loop, i: u64, bytes: [u8]) -> bool needs { Edge } {
+    if l.clients[i].sent > SENT_KEPT {
+        let rest = std.bytes.Bytes.new()
+        let end = l.clients[i].out.len()
+        rest.push_bytes(l.clients[i].out.view_of()[l.clients[i].sent..end])
+        l.clients[i].out = move rest
+        l.clients[i].sent = 0u64
+    }
+    let engines = Vec.view_linear(l.engines)
+    match engines[i] {
+        .Some(engine) => {
+            Edge.seal(engine, bytes, mut l.clients[i].out)
+        }
+        .None => {
+            l.clients[i].out.push_bytes(bytes)
+            true
+        }
+    }
+}
+
+/// Appends a WebSocket frame holding `payload`. False if it cannot be made.
+fn queue_frame(mut l: Loop, i: u64, opcode: blood_mqtt.transport.WsOpcode, payload: [u8]) -> bool
+    needs { Edge }
+{
+    let frame = std.mem.replace(mut l.framed, std.bytes.Bytes.new())
+    frame.clear()
+    let made = try blood_mqtt.transport.ws_encode_frame(true, opcode, payload, .None, mut frame)
+    let queued = made.is_ok() && queue_sealed(mut l, i, frame.view_of())
+    // Kept for the next one, unless one large message has stretched it.
+    if frame.cap() <= 4u64 * WRITE_BYTES { l.framed = move frame }
+    queued
+}
+
+/// Appends MQTT bytes as client `i` is to receive them.
+fn queue_mqtt(mut l: Loop, i: u64, bytes: [u8]) -> bool needs { Edge } {
+    if l.clients[i].wire.is_websocket() {
+        queue_frame(mut l, i, blood_mqtt.transport.WsOpcode.Binary, bytes)
+    } else {
+        queue_sealed(mut l, i, bytes)
+    }
+}
+
+/// Queues `close_notify`, once, on a connection whose handshake is done.
+fn queue_close_notify(mut l: Loop, i: u64) needs { Edge } {
+    if !l.clients[i].open || l.clients[i].notified { return }
+    l.clients[i].notified = true
+    let engines = Vec.view_linear(l.engines)
+    if engines[i] is .Some(engine) {
+        Edge.close_notify(engine, mut l.clients[i].out)
+    }
+}
+
+/// Takes what was just read into `scratch` apart: MQTT bytes go to the inbox,
+/// handshake and control replies to `out`. `ending` is set when the connection
+/// is to end; what arrived before that still counts.
+fn unwrap_read(mut l: Loop, i: u64) needs { Edge } {
+    let websocket = l.clients[i].wire.is_websocket()
+    if !l.clients[i].wire.is_tls() {
+        l.clients[i].raw.push_bytes(l.scratch.view_of())
+        take_frames(mut l, i)
+        return
+    }
+    l.plain.clear()
+    let engines = Vec.view_linear(l.engines)
+    if engines[i] is .Some(engine) {
+        let got = Edge.unseal(engine, l.scratch.view_of(), l.clients[i].open, mut l.plain, mut l.clients[i].out)
+        l.clients[i].open = got.open
+        if !got.sound { l.clients[i].ending = true }
+    }
+    if websocket {
+        l.clients[i].raw.push_bytes(l.plain.view_of())
+        take_frames(mut l, i)
+    } else {
+        l.clients[i].inbox.push(l.plain.view_of())
+    }
+}
+
+/// Acts on one frame from the client. False when it ends the connection.
+priv fn take_frame(mut l: Loop, i: u64, frame: blood_mqtt.transport.WsFrame) -> bool
+    needs { Edge }
+{
+    match frame.opcode {
+        blood_mqtt.transport.WsOpcode.Binary | blood_mqtt.transport.WsOpcode.Continuation => {
+            l.clients[i].inbox.push(frame.payload.view_of())
+            true
+        }
+        blood_mqtt.transport.WsOpcode.Ping =>
+            queue_frame(mut l, i, blood_mqtt.transport.WsOpcode.Pong, frame.payload.view_of()),
+        blood_mqtt.transport.WsOpcode.Pong => true,
+        blood_mqtt.transport.WsOpcode.Close => {
+            let _said = queue_frame(mut l, i, blood_mqtt.transport.WsOpcode.Close, frame.payload.view_of())
+            false
+        }
+    }
+}
+
+/// Takes apart what `raw` holds: the upgrade request, then frames.
+fn take_frames(mut l: Loop, i: u64) needs { Edge } {
+    let used = 0u64
+    let ended = false
+    if !l.clients[i].upgraded {
+        let response = std.bytes.Bytes.new()
+        try {
+            match blood_mqtt.transport.ws_accept(l.clients[i].raw.view_of())? {
+                blood_mqtt.transport.WsUpgrade.NeedMore => {}
+                blood_mqtt.transport.WsUpgrade.Accepted { response: text, used: head } => {
+                    if !l.origins.is_empty() {
+                        blood_mqtt.transport.check_ws_origin(l.clients[i].raw.view_of(), l.origins.view_of())?
+                    }
+                    response.push_str(text)
+                    used = head
+                    l.clients[i].upgraded = true
+                }
+            }
+        } catch {
+            error => {
+                response.push_str(blood_mqtt.transport.ws_rejection(error))
+                ended = true
+            }
+        }
+        if !response.is_empty() && !queue_sealed(mut l, i, response.view_of()) { ended = true }
+    }
+    while l.clients[i].upgraded && !ended {
+        let end = l.clients[i].raw.len()
+        let decoded = try blood_mqtt.transport.ws_decode_frame(
+            l.clients[i].raw.view_of()[used..end], blood_mqtt.transport.WsRole.Server, WS_FRAME_LIMIT,
+        )
+        match move decoded {
+            .Ok(.NeedMore) => break,
+            .Ok(.Complete { frame, used: size }) => {
+                used = used + size
+                ended = !take_frame(mut l, i, frame)
+            }
+            // The stream cannot be picked up again after a bad frame.
+            .Err(error) => { ended = true }
+        }
+    }
+    if used > 0u64 {
+        let rest = std.bytes.Bytes.new()
+        let end = l.clients[i].raw.len()
+        rest.push_bytes(l.clients[i].raw.view_of()[used..end])
+        l.clients[i].raw = move rest
+    }
+    if ended { l.clients[i].ending = true }
+}

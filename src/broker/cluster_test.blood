@@ -397,7 +397,7 @@ fn server_context(dir: str) -> Vec<blood_mqtt.transport.TlsContext>
 
 @timeout(ms: 60000)
 test "cluster: links over TLS with client certificates carry publishes" {
-    provide { std.sys.Host, std.tasks.PoolTasks, blood_mqtt.transport.OpenSsl } {
+    provide { std.sys.Host, std.tasks.PoolTasks, blood_mqtt.transport.OpenSsl, blood_mqtt.broker.Sockets } {
         let dir = "/tmp/blood-mqtt-cluster-tls-${std.perf.now_ns()}"
         std.sys.Fs.make_dir_all(dir)?
         make_peer_cert(dir)?
@@ -405,14 +405,17 @@ test "cluster: links over TLS with client certificates carry publishes" {
         defer std.sys.Net.close_quiet(move a)
         let b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move b)
-        let secure_a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
-        defer std.sys.Net.close_quiet(move secure_a)
-        let secure_b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
-        defer std.sys.Net.close_quiet(move secure_b)
+        let secured_a: Vec<std.os.Fd> = Vec.new_linear()
+        defer close_listeners(move secured_a)
+        Vec.push_linear(mut secured_a, std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?)
+        let secured_b: Vec<std.os.Fd> = Vec.new_linear()
+        defer close_listeners(move secured_b)
+        Vec.push_linear(mut secured_b, std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?)
         let port_a = std.sys.Net.local_port(a)?
         let port_b = std.sys.Net.local_port(b)?
-        let tls_a = std.sys.Net.local_port(secure_a)?
-        let tls_b = std.sys.Net.local_port(secure_b)?
+        let tls_a = std.sys.Net.local_port(Vec.view_linear(secured_a)[0u64])?
+        let tls_b = std.sys.Net.local_port(Vec.view_linear(secured_b)[0u64])?
+        let wires: Vec<Wire> = [Wire.Tcp, Wire.Tls]
         let contexts = server_context(dir)?
         let origins: Vec<str> = Vec.new()
 
@@ -426,13 +429,11 @@ test "cluster: links over TLS with client certificates carry publishes" {
         let options = ServerOptions { poll_ns: 2_000_000u64 }
 
         scope {
-            let serving_a = fork { serve(a, node_a, options, stop) }
-            let serving_b = fork { serve(b, node_b, options, stop) }
-            let front_a = fork {
-                serve_front(secure_a, std.sys.SocketAddr.localhost(port_a), Vec.view_linear(contexts), 16u64, origins.view_of(), false, stop)
+            let serving_a = fork {
+                serve_wires(a, Vec.view_linear(secured_a), wires.view_of(), Vec.view_linear(contexts), origins.view_of(), node_a, options, stop)
             }
-            let front_b = fork {
-                serve_front(secure_b, std.sys.SocketAddr.localhost(port_b), Vec.view_linear(contexts), 16u64, origins.view_of(), false, stop)
+            let serving_b = fork {
+                serve_wires(b, Vec.view_linear(secured_b), wires.view_of(), Vec.view_linear(contexts), origins.view_of(), node_b, options, stop)
             }
             let linked_a = fork { serve_cluster(node_a, mesh_a, stop) }
             let linked_b = fork { serve_cluster(node_b, mesh_b, stop) }
@@ -451,8 +452,6 @@ test "cluster: links over TLS with client certificates carry publishes" {
             let _a = std.tasks.Task.join_ok(move on_a)
             std.tasks.Task.join_ok(move linked_a)
             std.tasks.Task.join_ok(move linked_b)
-            std.tasks.Task.join_ok(move front_a)
-            std.tasks.Task.join_ok(move front_b)
             std.tasks.Task.join_ok(move serving_a)
             std.tasks.Task.join_ok(move serving_b)
             assert linked

@@ -95,13 +95,16 @@ fn send_wakes(mut l: Loop, wakers: [std.sys.Waker]) {
 /// `event_loop` for one shard of several.
 fn shard_loop(
     mut l: Loop,
-    listener: std.os.Fd,
+    first: std.os.Fd,
+    rest: [std.os.Fd],
+    wires: [Wire],
+    tls: [blood_mqtt.transport.TlsContext],
     broker: std.sync.Mutex<Broker>,
     options: ServerOptions,
     stop: std.tasks.CancelSource,
     wakers: [std.sys.Waker],
     own: u64,
-) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Fs } {
+) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Fs, Edge } {
     let events: Vec<std.sys.PollEvent> = Vec.new()
     let redeliver_ns = options.redeliver_every_ms * 1_000_000u64
     let checked_at = std.perf.now_ns()
@@ -118,7 +121,12 @@ fn shard_loop(
             // What it was woken for is taken by `deliver_ready` below.
             if event.token.raw == std.sys.WAKE_TOKEN.raw { continue }
             if event.token.raw == LISTENER {
-                accept_clients(mut l, listener, options)
+                accept_clients(mut l, first, wires[0u64], first, rest, tls, options)
+                continue
+            }
+            if event.token.raw < MAX_LISTENERS {
+                let at = event.token.raw - LISTENER
+                accept_clients(mut l, rest[at - 1u64], wires[at], first, rest, tls, options)
                 continue
             }
             if event.readable || event.hangup || event.error {
@@ -140,7 +148,7 @@ fn shard_loop(
         if now - checked_at >= SLICE_NS {
             checked_at = now
             check_deadlines(mut l, broker)
-            resume_listening(mut l, listener, options)
+            resume_listening(mut l, first, rest, options)
         }
         deliver_ready(mut l, broker)
         send_wakes(mut l, wakers)
@@ -149,39 +157,24 @@ fn shard_loop(
     }
 }
 
-/// One shard from start to end: serves `listener` until `stop`, then cuts its
+/// One shard from start to end: serves its listeners until `stop`, then cuts its
 /// connections and closes `poller`.
 fn run_shard(
     move poller: std.sys.Poller,
-    listener: std.os.Fd,
+    first: std.os.Fd,
+    rest: [std.os.Fd],
+    wires: [Wire],
+    tls: [blood_mqtt.transport.TlsContext],
+    ws_origins: [str],
     broker: std.sync.Mutex<Broker>,
     options: ServerOptions,
     stop: std.tasks.CancelSource,
     wakers: [std.sys.Waker],
     own: u64,
-) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Fs } {
-    let l = Loop {
-        poller,
-        clients: Vec.new(),
-        at: std.Map.new(),
-        sockets: Vec.new_linear(),
-        outboxes: Vec.new_linear(),
-        by_conn: std.Map.new(),
-        listening: false,
-        last_id: 0u64,
-        scratch: std.bytes.Bytes.with_capacity(READ_BYTES),
-        ready: Vec.new(),
-        shard: own,
-        drained: Vec.new(),
-        wake: Vec.new(),
-        filling: false,
-        more: false,
-        timers: Timers.new(SLICE_NS),
-        due: Vec.new(),
-        journaling: broker.with { mut b => b.journaling() },
-    }
-    resume_listening(mut l, listener, options)
-    shard_loop(mut l, listener, broker, options, stop, wakers, own)
+) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Fs, Edge } {
+    let l = new_loop(move poller, own, ws_origins, broker.with { mut b => b.journaling() })
+    resume_listening(mut l, first, rest, options)
+    shard_loop(mut l, first, rest, wires, tls, broker, options, stop, wakers, own)
     while !l.clients.is_empty() {
         let last = l.clients.len() - 1u64
         leave(mut l, broker, last, false)
@@ -190,16 +183,14 @@ fn run_shard(
         wake_others(wakers, own)
     }
     if l.journaling { commit(broker) }
-    let Loop { poller: queue, clients, at, sockets, outboxes, by_conn, listening, last_id, scratch, ready, shard, drained, wake, filling, more, timers, due, journaling } = move l
-    Vec.drain_with(move sockets) { move socket => std.sys.Net.close_quiet(move socket) }
-    Vec.drain_with(move outboxes) { move outbox => std.sync.Channel.release(move outbox) }
+    let queue = free_loop(move l)
     try { std.sys.Poll.close(mut queue)? } catch {
         std.sys.IoError { path, kind } => assert false,
     }
 }
 
-/// Serves on every listener, one shard each, until `stop` is cancelled. All
-/// connections are then cut, as by `serve`. The listeners (from
+/// Serves plain TCP on every listener, one shard each, until `stop` is cancelled.
+/// All connections are then cut, as by `serve`. The listeners (from
 /// `listen_shards`) are left non-blocking; `config.shards` is not looked at.
 /// There must be at least one, and no more than `options.max_connections`.
 pub fn serve_sharded(
@@ -208,15 +199,55 @@ pub fn serve_sharded(
     config: ShardConfig,
     stop: std.tasks.CancelSource,
 ) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs } {
-    let shards = listeners.len()
+    let no_tls: Vec<blood_mqtt.transport.TlsContext> = Vec.new_linear()
+    let wires: Vec<Wire> = [Wire.Tcp]
+    let origins: Vec<str> = Vec.new()
+    provide { BareEdge } {
+        run_shards(listeners, wires.view_of(), Vec.view_linear(no_tls), origins.view_of(), broker, config, stop)
+    }
+    assert Vec.len_linear(no_tls) == 0u64
+    Vec.drain_with(move no_tls) { move context => drop_unused(move context) }
+}
+
+/// `serve_sharded` with several listeners to a shard, as `serve_wires` takes
+/// them. `listeners` holds each shard's `wires.len()` listeners in turn, so there
+/// is one shard for every `wires.len()` of them.
+pub fn serve_sharded_wires(
+    listeners: [std.os.Fd],
+    wires: [Wire],
+    tls: [blood_mqtt.transport.TlsContext],
+    ws_origins: [str],
+    broker: std.sync.Mutex<Broker>,
+    config: ShardConfig,
+    stop: std.tasks.CancelSource,
+) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs, blood_mqtt.transport.OpenSsl, Sockets } {
+    for n in 0u64..wires.len() { assert !wires[n].is_tls() || !tls.is_empty() }
+    provide { SystemEdge } {
+        run_shards(listeners, wires, tls, ws_origins, broker, config, stop)
+    }
+}
+
+/// The shards of `serve_sharded` and `serve_sharded_wires`.
+fn run_shards(
+    listeners: [std.os.Fd],
+    wires: [Wire],
+    tls: [blood_mqtt.transport.TlsContext],
+    ws_origins: [str],
+    broker: std.sync.Mutex<Broker>,
+    config: ShardConfig,
+    stop: std.tasks.CancelSource,
+) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs, Edge } {
+    let each = wires.len()
+    assert each > 0u64 && each <= MAX_LISTENERS && listeners.len() % each == 0u64
+    let shards = listeners.len() / each
     assert shards > 0u64 && shards <= std.num.max(config.options.max_connections, 1u64)
     seed_from_system(broker)
     provide { std.sys.Poll.Live } {
         let seats = std.sync.Channel.new<Seat>(shards)
         let wakers: Vec<std.sys.Waker> = Vec.new_linear()
         try {
+            for n in 0u64..listeners.len() { std.sys.Net.set_nonblocking(listeners[n], true)? }
             for at in 0u64..shards {
-                std.sys.Net.set_nonblocking(listeners[at], true)?
                 let poller = std.sys.Poll.open()?
                 Vec.push_linear(mut wakers, poller.waker(std.sys.WAKE_TOKEN)?)
                 // There is room for every seat.
@@ -234,7 +265,11 @@ pub fn serve_sharded(
                     let .Ok(seat) = seats.try_recv() else { assert false }
                     let Seat { at, poller } = move seat
                     let options = shard_options(config.options, shards, at)
-                    run_shard(move poller, listeners[at], broker, options, stop, Vec.view_linear(wakers), at)
+                    let from = at * each
+                    run_shard(
+                        move poller, listeners[from], listeners[from + 1u64..from + each], wires, tls,
+                        ws_origins, broker, options, stop, Vec.view_linear(wakers), at,
+                    )
                 })
             }
             Vec.drain_with(move running) { move shard => std.tasks.Task.join_ok(move shard) }

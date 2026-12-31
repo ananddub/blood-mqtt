@@ -121,6 +121,8 @@ linear struct Link {
     sink: std.sync.Sink<Vec<u8>>,
     /// Which event loop writes it.
     shard: u64,
+    /// Where the client is connected from, when the event loop could tell.
+    peer: Option<std.sys.SocketAddr>,
 }
 
 pub linear struct Broker {
@@ -298,8 +300,20 @@ pub fn Broker.close(move b: Broker) {
 }
 
 fn release_link(move link: Link) {
-    let Link { conn, version, sink, shard } = move link
+    let Link { conn, version, sink, shard, peer } = move link
     std.sync.Sink.release(move sink)
+}
+
+/// The address the client of connection `conn` came from. `.None` for a
+/// connection that is gone, or one no event loop made.
+pub fn Broker.peer_of(b: Broker, conn: u64) -> Option<std.sys.SocketAddr> {
+    let .Some(i) = b.link_at.lookup(conn) else { return .None }
+    Vec.view_linear(b.links)[i].peer
+}
+
+/// Records where connection `conn` came from.
+fn Broker.set_peer(mut b: Broker, conn: u64, peer: Option<std.sys.SocketAddr>) {
+    if b.link_at.lookup(conn) is .Some(i) { b.links[i].peer = peer }
 }
 
 pub fn Broker.connection_count(b: Broker) -> u64 {

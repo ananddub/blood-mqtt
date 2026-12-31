@@ -262,7 +262,7 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
     if found.wal_batch.is_some() && found.data_dir.is_none() { fail std.Malformed { at: args.len() } }
     // There would be nothing to check.
     if !found.ws_origins.is_empty() && found.ws_port.is_none() && found.wss_port.is_none() { fail std.Malformed { at: args.len() } }
-    // With neither front end, nobody could connect at all.
+    // With none of these listeners, nobody could connect at all.
     if found.no_plain && !tls && found.ws_port.is_none() { fail std.Malformed { at: args.len() } }
     found
 }
@@ -348,11 +348,24 @@ fn peer_login(path: Option<str>) -> Option<(str, Vec<u8>)>
     .Some((name, std.bytes.of_str(secret)))
 }
 
-/// The address the front ends reach the plain listener on: `bind` itself, or
-/// loopback when `bind` is every address.
-fn upstream_of(bind: str, port: u16) -> std.sys.SocketAddr fails { std.Malformed } {
-    let ip: str = if bind == "0.0.0.0" { "127.0.0.1" } else if bind == "::" { "::1" } else { bind.clone() }
-    address_of(ip, port)?
+/// A listener on `bind`:`port` for each of `shards` event loops, or nothing
+/// without a port.
+fn listen_group(bind: str, port: Option<u16>, shards: u64) -> Vec<std.os.Fd>
+    needs { std.sys.Net }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let .Some(number) = port else { return Vec.new_linear() }
+    if shards == 1u64 { return optional_listener(bind, port)? }
+    blood_mqtt.broker.listen_shards(address_of(bind, number)?, shards)?
+}
+
+/// Moves a listener of `from`, if it has any left, to `to`.
+fn move_one(mut from: Vec<std.os.Fd>, mut to: Vec<std.os.Fd>) {
+    if Vec.len_linear(from) == 0u64 { return }
+    try { Vec.push_linear(mut to, Vec.pop(mut from)?) } catch {
+        // It was just seen to hold one.
+        std.NotFound => assert false,
+    }
 }
 
 /// A list holding a listener on `bind`:`port`, or nothing without a port.
@@ -469,7 +482,7 @@ fn await_signal(watcher: std.sys.SignalWatcher, stop: std.tasks.CancelSource)
 
 /// Serves all that `asked` names until SIGINT or SIGTERM.
 fn run_broker(asked: BrokerArgs)
-    needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, blood_mqtt.transport.OpenSsl }
+    needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, blood_mqtt.transport.OpenSsl, blood_mqtt.broker.Sockets }
     fails { std.sys.IoError, std.Malformed, blood_mqtt.transport.TlsError, AclFileError, UsersFileError, DataError }
 {
     // Opened before any thread is forked, so that all of them leave the signals
@@ -482,37 +495,37 @@ fn run_broker(asked: BrokerArgs)
     let options = blood_mqtt.broker.ServerOptions { max_connections: asked.max_connections, poll_ns }
     let shard_config = blood_mqtt.broker.ShardConfig { shards: asked.shards, options }
     let shards = blood_mqtt.broker.shard_count(shard_config)
-    // Without a plain listener, the front ends still need one to relay to: it
-    // is kept to loopback, on a port the system picks.
-    let bind: str = if !asked.no_plain { asked.bind.clone() } else if asked.bind.contains(":") { "::1" } else { "127.0.0.1" }
-    let port: u16 = if asked.no_plain { 0u16 } else { asked.port }
-    let address = address_of(bind, port)?
     let host: str = if asked.bind.contains(":") { "[${asked.bind}]" } else { asked.bind.clone() }
     let tls_port = asked.tls_port ?? DEFAULT_TLS_PORT
 
     // Everything that can fail is opened before anything is served.
     let contexts = tls_contexts(asked)?
     defer free_contexts(move contexts)
-    let listeners: Vec<std.os.Fd> = if shards == 1u64 {
-        optional_listener(bind, .Some(port))?
-    } else {
-        blood_mqtt.broker.listen_shards(address, shards)?
-    }
+    // The listeners of every event loop, loop by loop, each loop's in the order
+    // of `wires`.
+    let listeners: Vec<std.os.Fd> = Vec.new_linear()
     defer blood_mqtt.broker.close_listeners(move listeners)
-    let relay_port: u16 = if asked.no_plain {
-        std.sys.Net.local_port(Vec.view_linear(listeners)[0u64])?
-    } else {
-        asked.port
+    let wires: Vec<blood_mqtt.broker.Wire> = Vec.new()
+    let plain_group = listen_group(asked.bind, if asked.no_plain { .None } else { .Some(asked.port) }, shards)?
+    defer blood_mqtt.broker.close_listeners(move plain_group)
+    let websocket = listen_group(asked.bind, asked.ws_port, shards)?
+    defer blood_mqtt.broker.close_listeners(move websocket)
+    let secured = listen_group(asked.bind, if asked.cert.is_some() { .Some(tls_port) } else { .None }, shards)?
+    defer blood_mqtt.broker.close_listeners(move secured)
+    let secure_websocket = listen_group(asked.bind, asked.wss_port, shards)?
+    defer blood_mqtt.broker.close_listeners(move secure_websocket)
+    if Vec.len_linear(plain_group) > 0u64 { wires.push(blood_mqtt.broker.Wire.Tcp) }
+    if Vec.len_linear(websocket) > 0u64 { wires.push(blood_mqtt.broker.Wire.WebSocket) }
+    if Vec.len_linear(secured) > 0u64 { wires.push(blood_mqtt.broker.Wire.Tls) }
+    if Vec.len_linear(secure_websocket) > 0u64 { wires.push(blood_mqtt.broker.Wire.SecureWebSocket) }
+    for _ in 0u64..shards {
+        move_one(mut plain_group, mut listeners)
+        move_one(mut websocket, mut listeners)
+        move_one(mut secured, mut listeners)
+        move_one(mut secure_websocket, mut listeners)
     }
-    let upstream = upstream_of(bind, relay_port)?
     let scraped = optional_listener(asked.bind, asked.metrics_port)?
     defer blood_mqtt.broker.close_listeners(move scraped)
-    let websocket = optional_listener(asked.bind, asked.ws_port)?
-    defer blood_mqtt.broker.close_listeners(move websocket)
-    let secured = optional_listener(asked.bind, if asked.cert.is_some() { .Some(tls_port) } else { .None })?
-    defer blood_mqtt.broker.close_listeners(move secured)
-    let secure_websocket = optional_listener(asked.bind, asked.wss_port)?
-    defer blood_mqtt.broker.close_listeners(move secure_websocket)
 
     // Read before the broker exists, so that a bad file leaves nothing to close.
     let acl = access_rules(asked.acl_file)?
@@ -536,7 +549,7 @@ fn run_broker(asked: BrokerArgs)
     }
     let meshed = !asked.peers.is_empty() || asked.peer_advertise.is_some()
     let advertise: Option<str> = if meshed {
-        advertised(asked, if asked.peer_tls { tls_port } else { relay_port })
+        advertised(asked, if asked.peer_tls { tls_port } else { asked.port })
     } else {
         .None
     }
@@ -571,7 +584,6 @@ fn run_broker(asked: BrokerArgs)
 
     // Cancelled by the signal watcher, which ends every loop below.
     let stop = std.tasks.CancelSource.new()
-    let none: Vec<blood_mqtt.transport.TlsContext> = Vec.new_linear()
     scope {
         let beside: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         if Vec.len_linear(scraped) > 0u64 {
@@ -579,35 +591,18 @@ fn run_broker(asked: BrokerArgs)
                 blood_mqtt.broker.serve_metrics(Vec.view_linear(scraped)[0u64], metrics, stop)
             })
         }
-        if Vec.len_linear(websocket) > 0u64 {
-            Vec.push_linear(mut beside, fork {
-                blood_mqtt.broker.serve_front(
-                    Vec.view_linear(websocket)[0u64], upstream, Vec.view_linear(none),
-                    asked.max_connections, asked.ws_origins.view_of(), false, stop,
-                )
-            })
-        }
-        if Vec.len_linear(secured) > 0u64 {
-            Vec.push_linear(mut beside, fork {
-                blood_mqtt.broker.serve_front(
-                    Vec.view_linear(secured)[0u64], upstream, Vec.view_linear(contexts),
-                    asked.max_connections, asked.ws_origins.view_of(), false, stop,
-                )
-            })
-        }
-        if Vec.len_linear(secure_websocket) > 0u64 {
-            Vec.push_linear(mut beside, fork {
-                blood_mqtt.broker.serve_front(
-                    Vec.view_linear(secure_websocket)[0u64], upstream, Vec.view_linear(contexts),
-                    asked.max_connections, asked.ws_origins.view_of(), true, stop,
-                )
-            })
-        }
         Vec.push_linear(mut beside, fork {
+            let all = Vec.view_linear(listeners)
             if shards == 1u64 {
-                blood_mqtt.broker.serve(Vec.view_linear(listeners)[0u64], broker, options, stop)
+                blood_mqtt.broker.serve_wires(
+                    all[0u64], all[1u64..all.len()], wires.view_of(), Vec.view_linear(contexts),
+                    asked.ws_origins.view_of(), broker, options, stop,
+                )
             } else {
-                blood_mqtt.broker.serve_sharded(Vec.view_linear(listeners), broker, shard_config, stop)
+                blood_mqtt.broker.serve_sharded_wires(
+                    all, wires.view_of(), Vec.view_linear(contexts), asked.ws_origins.view_of(),
+                    broker, shard_config, stop,
+                )
             }
         })
         if meshed {
@@ -617,7 +612,6 @@ fn run_broker(asked: BrokerArgs)
         await_signal(watcher, stop)
         Vec.drain_with(move beside) { move task => std.tasks.Task.join_ok(move task) }
     }
-    free_contexts(move none)
     std.tasks.CancelSource.close(move stop)
     std.sync.Shared.release(move metrics)
     let state = std.sync.Mutex.into_inner(move broker)
@@ -629,7 +623,7 @@ fn run_broker(asked: BrokerArgs)
 }
 
 fn run_command(args: [str])
-    needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, blood_mqtt.transport.OpenSsl }
+    needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, blood_mqtt.transport.OpenSsl, blood_mqtt.broker.Sockets }
     fails { std.sys.IoError, std.Malformed, blood_mqtt.transport.TlsError, AclFileError, UsersFileError, DataError }
 {
     // Flags alone ask for a broker.
@@ -651,7 +645,7 @@ fn run_command(args: [str])
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals } {
     let args = std.os.args()
-    provide { std.sys.Net.Live, std.tasks.PoolTasks, blood_mqtt.transport.OpenSsl } {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, blood_mqtt.transport.OpenSsl, blood_mqtt.broker.Sockets } {
         try {
             run_command(args)?
             0u8
