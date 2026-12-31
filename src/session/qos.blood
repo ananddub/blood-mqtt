@@ -11,8 +11,10 @@ pub const MAX_RETRIES: u64 = 5u64
 pub linear struct InFlightPublish {
     /// The session that sent it: packet ids are only unique within one.
     client_id: str,
-    message: blood_mqtt.codec.Publish,
+    id: u16,
+    /// The PUBLISH as sent. The only copy kept: the message is read back from it.
     wire: Vec<u8>,
+    version: blood_mqtt.codec.Version,
     retries: u64,
 }
 
@@ -33,42 +35,58 @@ pub enum Retried {
 }
 
 pub fn packet_id_of(pending: InFlightPublish) -> u16 {
-    pending.message.packet_id
+    pending.id
+}
+
+/// The message inside a PUBLISH this session encoded, so decoding cannot fail.
+fn message_of(wire: [u8], version: blood_mqtt.codec.Version) -> blood_mqtt.codec.Publish {
+    let framed = try {
+        blood_mqtt.codec.decode_as(wire, blood_mqtt.codec.MAX_REMAINING_LENGTH + 5u64, version)?
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => { assert false }
+    }
+    match move framed {
+        blood_mqtt.codec.Framed.Complete { packet, extras, version: found, used } => {
+            let blood_mqtt.codec.Packet.Publish { publish } = move packet else { assert false }
+            publish
+        }
+        blood_mqtt.codec.Framed.NeedMore => { assert false }
+    }
 }
 
 /// Settles `pending` with the packet id of a received PUBACK.
 pub fn ack(move pending: InFlightPublish, mut s: MqttSession, packet_id: u16) -> Acked {
-    if pending.client_id != s.client_id || pending.message.packet_id != packet_id {
+    if pending.client_id != s.client_id || pending.id != packet_id {
         return Acked.NotMine { pending }
     }
-    let InFlightPublish { client_id, message, wire, retries } = pending
+    let InFlightPublish { client_id, id, wire, version, retries } = pending
     release_id(mut s.ids, packet_id)
     Acked.Delivered
 }
 
 /// Stops tracking `pending` when its connection is over, and gives the message
-/// back so the caller can publish it again on a new session.
+/// back so the caller can publish it again on a new session. It is what was
+/// sent: a 3.1.1 message comes back without properties.
 pub fn abandon(move pending: InFlightPublish, mut s: MqttSession) -> blood_mqtt.codec.Publish {
-    let InFlightPublish { client_id, message, wire, retries } = pending
+    let InFlightPublish { client_id, id, wire, version, retries } = pending
     // Another session's packet id means nothing here.
-    if client_id == s.client_id { release_id(mut s.ids, message.packet_id) }
-    message
+    if client_id == s.client_id { release_id(mut s.ids, id) }
+    message_of(wire.view_of(), version)
 }
 
 /// Call when no PUBACK arrived in time.
 pub fn retry(move pending: InFlightPublish, mut s: MqttSession) -> Retried {
     if pending.client_id != s.client_id { return Retried.WrongSession { pending } }
-    let InFlightPublish { client_id, message, wire, retries } = pending
+    let InFlightPublish { client_id, id, wire, version, retries } = pending
     if retries >= MAX_RETRIES {
-        release_id(mut s.ids, message.packet_id)
-        return Retried.GaveUp { message }
+        release_id(mut s.ids, id)
+        return Retried.GaveUp { message: message_of(wire.view_of(), version) }
     }
-    message.dup = true
     // DUP is bit 3 of the first header byte.
     wire[0u64] = wire[0u64] | 0x08u8
     let again = wire.clone()
     Retried.Resend {
         wire: again,
-        pending: InFlightPublish { client_id, message, wire, retries: retries + 1u64 },
+        pending: InFlightPublish { client_id, id, wire, version, retries: retries + 1u64 },
     }
 }

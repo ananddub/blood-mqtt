@@ -28,6 +28,7 @@
 //   reader.blood      packets coming in
 //   writer.blood      commands going out, and the end of a session
 //   flights.blood     QoS 1 publishes awaiting PUBACK
+//   batch.blood       packets gathered into one send
 //   feeder.blood      wakes an idle writer when `outbox` gets a command
 //   keepalive.blood, reconnect.blood
 namespace blood_mqtt.client

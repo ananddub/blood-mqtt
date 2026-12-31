@@ -5,12 +5,111 @@ namespace blood_mqtt.client
 linear struct Flight {
     pending: blood_mqtt.session.InFlightPublish,
     due_ns: u64,
+    /// Tells this publish from an earlier one with the same packet id.
+    seq: u64,
+}
+
+/// A place in publish order.
+@derive(Copy)
+struct Ticket {
+    packet_id: u16,
+    seq: u64,
+}
+
+/// The unacknowledged publishes. `items` is in no order, so that one can be taken
+/// out without moving the others; `order` keeps the order they were published in,
+/// which resending needs. A `Ticket` whose publish has been settled stays behind
+/// until it reaches the front or `compact` drops it.
+linear struct Flights {
+    items: Vec<Flight>,
+    /// Packet id to position in `items`.
+    index: Map<u16, u64>,
+    order: std.VecDeque<Ticket>,
+    next_seq: u64,
+    /// No publish is due before this.
+    next_due: u64,
+    /// No publish is due before this either: it moves forward while PUBACKs may
+    /// be sitting unread.
+    floor: u64,
+}
+
+fn Flights.new() -> Flights {
+    Flights {
+        items: Vec.new_linear(),
+        index: Map.new(),
+        order: std.VecDeque.new(),
+        next_seq: 0u64,
+        next_due: std.u64.MAX,
+        floor: 0u64,
+    }
+}
+
+fn Flights.len(flights: Flights) -> u64 {
+    flights.items.len()
+}
+
+/// Adds a publish that has just been sent for the first time.
+fn Flights.track(mut flights: Flights, move pending: blood_mqtt.session.InFlightPublish, due_ns: u64) {
+    let ticket = Ticket { packet_id: blood_mqtt.session.packet_id_of(pending), seq: flights.next_seq }
+    flights.next_seq = flights.next_seq + 1u64
+    flights.order.push_back(ticket)
+    Flights.put(mut flights, Flight { pending, due_ns, seq: ticket.seq })
+}
+
+fn Flights.put(mut flights: Flights, move flight: Flight) {
+    if flight.due_ns < flights.next_due { flights.next_due = flight.due_ns }
+    flights.index.insert(blood_mqtt.session.packet_id_of(flight.pending), flights.items.len())
+    flights.items.push_linear(move flight)
+}
+
+/// Takes out the publish with `packet_id`; the last one fills its place.
+fn Flights.take(mut flights: Flights, packet_id: u16) -> Option<Flight> {
+    let found: Option<u64> = flights.index.remove(packet_id)
+    let .Some(at) = found else { return .None }
+    let last = flights.items.len() - 1u64
+    if at != last {
+        Vec.swap(mut flights.items, at, last)
+        flights.index.insert(blood_mqtt.session.packet_id_of(flights.items[at].pending), at)
+    }
+    Vec.try_remove(mut flights.items, last)
+}
+
+/// Where the publish a ticket stands for is, unless it has been settled.
+fn Flights.find(flights: Flights, ticket: Ticket) -> Option<u64> {
+    let found: Option<u64> = flights.index.lookup(ticket.packet_id)
+    let .Some(at) = found else { return .None }
+    if flights.items[at].seq == ticket.seq { .Some(at) } else { .None }
+}
+
+fn Flights.ticket(flights: Flights, i: u64) -> Option<Ticket> {
+    match flights.order.get(i) {
+        .Some(ticket) => .Some(Ticket { packet_id: ticket.packet_id, seq: ticket.seq }),
+        .None => .None,
+    }
+}
+
+/// Forgets the tickets of settled publishes: those at the front as they appear,
+/// and all of them once they outnumber the rest.
+fn Flights.compact(mut flights: Flights) {
+    loop {
+        let .Some(first) = Flights.ticket(flights, 0u64) else { return }
+        if Flights.find(flights, first) is .Some(_) { break }
+        let _settled = flights.order.pop_front()
+    }
+    if flights.order.len() <= 2u64 * flights.items.len() + 64u64 { return }
+    let live: std.VecDeque<Ticket> = std.VecDeque.new()
+    for i in 0u64..flights.order.len() {
+        let .Some(ticket) = Flights.ticket(flights, i) else { break }
+        if Flights.find(flights, ticket) is .Some(_) { live.push_back(ticket) }
+    }
+    flights.order = live
 }
 
 /// Publishes through the session, which tracks QoS 1.
 fn publish(
     mut session: blood_mqtt.session.MqttSession,
-    mut flights: Vec<Flight>,
+    mut flights: Flights,
+    mut batch: Batch,
     topic: str,
     payload: [u8],
     qos: u8,
@@ -20,11 +119,11 @@ fn publish(
 ) -> Option<End> needs { blood_mqtt.transport.Transport } {
     try {
         match blood_mqtt.session.publish_with(mut session, topic, payload, qos, retain, properties)? {
-            blood_mqtt.session.Sent.Untracked { wire } => send_wire(wire),
+            blood_mqtt.session.Sent.Untracked { wire } => Batch.add(mut batch, wire.view_of()),
             blood_mqtt.session.Sent.Tracked { wire, pending } => {
                 // Tracked before sending, so a failed send still reports it.
-                flights.push_linear(Flight { pending, due_ns: std.perf.now_ns() + retry_ns })
-                send_wire(wire)
+                Flights.track(mut flights, move pending, std.perf.now_ns() + retry_ns)
+                Batch.add(mut batch, wire.view_of())
             }
         }
     } catch {
@@ -50,77 +149,82 @@ fn held_publish(
     blood_mqtt.codec.Publish { topic, payload, qos, retain, dup: false, packet_id: 0u16, properties }
 }
 
-/// Drops the flight that `packet_id` acknowledges. PUBACKs mostly arrive in the
-/// order sent, so the search usually ends at the first flight.
-fn settle(mut session: blood_mqtt.session.MqttSession, mut flights: Vec<Flight>, packet_id: u16) {
-    for i in 0u64..flights.len() {
-        if blood_mqtt.session.packet_id_of(flights[i].pending) != packet_id { continue }
-        // `try_remove` keeps the rest in publish order, which resending needs.
-        let .Some(flight) = Vec.try_remove(mut flights, i) else { return }
-        let Flight { pending, due_ns } = flight
-        match blood_mqtt.session.ack(move pending, mut session, packet_id) {
-            blood_mqtt.session.Acked.Delivered => {}
-            blood_mqtt.session.Acked.NotMine { pending } => flights.push_linear(Flight { pending, due_ns }),
-        }
-        return
+/// Drops the flight that `packet_id` acknowledges.
+fn settle(mut session: blood_mqtt.session.MqttSession, mut flights: Flights, packet_id: u16) {
+    let .Some(flight) = Flights.take(mut flights, packet_id) else { return }
+    let Flight { pending, due_ns, seq } = flight
+    match blood_mqtt.session.ack(move pending, mut session, packet_id) {
+        blood_mqtt.session.Acked.Delivered => Flights.compact(mut flights),
+        blood_mqtt.session.Acked.NotMine { pending } => Flights.put(mut flights, Flight { pending, due_ns, seq }),
     }
 }
 
-fn any_due(flights: Vec<Flight>, now: u64) -> bool {
-    for i in 0u64..flights.len() {
-        if now >= flights[i].due_ns { return true }
-    }
-    false
-}
-
-/// Resends every publish whose PUBACK is overdue. While `hold`, the PUBACK may
-/// be sitting unread, so deadlines move forward instead.
+/// Resends every publish whose PUBACK is overdue, oldest first. While `hold`,
+/// the PUBACK may be sitting unread, so deadlines move forward instead.
 fn retry_overdue(
     mut session: blood_mqtt.session.MqttSession,
-    mut flights: Vec<Flight>,
+    mut flights: Flights,
+    mut batch: Batch,
     mut unacked: Vec<blood_mqtt.codec.Publish>,
     retry_ns: u64,
     hold: bool,
 ) -> Option<End> needs { blood_mqtt.transport.Transport } {
     let now = std.perf.now_ns()
     if hold {
-        for i in 0u64..flights.len() { flights[i].due_ns = now + retry_ns }
+        flights.floor = now + retry_ns
         return .None
     }
-    // The list is only rebuilt when something has to be resent.
-    if !any_due(flights, now) { return .None }
+    // Nothing is looked at until something can be due.
+    if now < flights.floor || now < flights.next_due { return .None }
     let problem: Option<End> = .None
-    Vec.drain_with(move std.mem.replace(mut flights, Vec.new_linear())) { move flight =>
-        let Flight { pending, due_ns } = flight
-        if now < due_ns || problem.is_some() {
-            flights.push_linear(Flight { pending, due_ns })
-        } else {
-            match blood_mqtt.session.retry(move pending, mut session) {
-                blood_mqtt.session.Retried.Resend { wire, pending } => {
-                    flights.push_linear(Flight { pending, due_ns: now + retry_ns })
-                    problem = send_wire(wire)
-                }
-                blood_mqtt.session.Retried.GaveUp { message } => {
-                    unacked.push(move message)
-                    problem = Option.Some(End.Undelivered)
-                }
-                // Every flight here came from `session`.
-                blood_mqtt.session.Retried.WrongSession { pending } =>
-                    flights.push_linear(Flight { pending, due_ns }),
+    let earliest = std.u64.MAX
+    for i in 0u64..flights.order.len() {
+        let .Some(ticket) = Flights.ticket(flights, i) else { break }
+        let .Some(at) = Flights.find(flights, ticket) else { continue }
+        let due = flights.items[at].due_ns
+        if now < due || problem.is_some() {
+            if due < earliest { earliest = due }
+            continue
+        }
+        let .Some(flight) = Flights.take(mut flights, ticket.packet_id) else { continue }
+        let Flight { pending, due_ns, seq } = flight
+        match blood_mqtt.session.retry(move pending, mut session) {
+            blood_mqtt.session.Retried.Resend { wire, pending } => {
+                Flights.put(mut flights, Flight { pending, due_ns: now + retry_ns, seq })
+                if now + retry_ns < earliest { earliest = now + retry_ns }
+                batch.urgent = true
+                problem = Batch.add(mut batch, wire.view_of())
             }
+            blood_mqtt.session.Retried.GaveUp { message } => {
+                unacked.push(move message)
+                problem = Option.Some(End.Undelivered)
+            }
+            // Every flight here came from `session`.
+            blood_mqtt.session.Retried.WrongSession { pending } =>
+                Flights.put(mut flights, Flight { pending, due_ns, seq }),
         }
     }
+    flights.next_due = earliest
     problem
 }
 
-/// Hands back every publish still unacknowledged.
+/// Hands back every publish still unacknowledged, oldest first.
 fn abandon_all(
     mut session: blood_mqtt.session.MqttSession,
-    move flights: Vec<Flight>,
+    move flights: Flights,
     mut unacked: Vec<blood_mqtt.codec.Publish>,
 ) {
-    Vec.drain_with(move flights) { move flight =>
-        let Flight { pending, due_ns } = flight
+    for i in 0u64..flights.order.len() {
+        let .Some(ticket) = Flights.ticket(flights, i) else { break }
+        if Flights.find(flights, ticket) is .None { continue }
+        let .Some(flight) = Flights.take(mut flights, ticket.packet_id) else { continue }
+        let Flight { pending, due_ns, seq } = flight
+        unacked.push(blood_mqtt.session.abandon(move pending, mut session))
+    }
+    let Flights { items, index, order, next_seq, next_due, floor } = flights
+    // Every flight had a ticket, so none is left.
+    Vec.drain_with(move items) { move flight =>
+        let Flight { pending, due_ns, seq } = flight
         unacked.push(blood_mqtt.session.abandon(move pending, mut session))
     }
 }

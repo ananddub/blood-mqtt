@@ -132,6 +132,11 @@ fn check_properties(properties: [Property], place: u8) fails { CodecError } {
 
 /// The length of the list, then each property.
 fn push_properties(mut out: std.bytes.Bytes, properties: [Property], place: u8) fails { CodecError } {
+    push_properties_expiring(mut out, properties, place, Option.None)?
+}
+
+/// `push_properties`, writing `expiry` (if given) as the message expiry.
+fn push_properties_expiring(mut out: std.bytes.Bytes, properties: [Property], place: u8, expiry: Option<u32>) fails { CodecError } {
     check_properties(properties, place)?
     let list = std.bytes.Bytes.new()
     for i in 0u64..properties.len() {
@@ -149,7 +154,10 @@ fn push_properties(mut out: std.bytes.Bytes, properties: [Property], place: u8) 
             Property.ReceiveMaximum { value } => list.push_u16_be(value),
             Property.TopicAliasMaximum { value } => list.push_u16_be(value),
             Property.TopicAlias { value } => list.push_u16_be(value),
-            Property.MessageExpiry { seconds } => list.push_u32_be(seconds),
+            Property.MessageExpiry { seconds } => {
+                let written: u32 = if expiry is .Some(left) { left } else { seconds }
+                list.push_u32_be(written)
+            }
             Property.SessionExpiry { seconds } => list.push_u32_be(seconds),
             Property.WillDelay { seconds } => list.push_u32_be(seconds),
             Property.MaximumPacketSize { value } => list.push_u32_be(value),

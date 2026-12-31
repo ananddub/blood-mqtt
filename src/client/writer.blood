@@ -27,10 +27,12 @@ fn send_with(packet: blood_mqtt.codec.Packet, version: blood_mqtt.codec.Version,
 /// What the writer keeps while its session is alive.
 linear struct Writer {
     session: blood_mqtt.session.MqttSession,
-    flights: Vec<Flight>,
+    flights: Flights,
+    /// Packets ready to go out.
+    batch: Batch,
     unacked: Vec<blood_mqtt.codec.Publish>,
     /// New QoS 1 publishes waiting for room in the broker's window.
-    held: Vec<blood_mqtt.codec.Publish>,
+    held: std.VecDeque<blood_mqtt.codec.Publish>,
     /// How many of `resend` this session has taken over.
     resent: u64,
     retry_ns: u64,
@@ -64,9 +66,10 @@ fn open_writer(options: Options, link: Link, stop: std.tasks.CancelSource) -> Op
     let problem = send_wire(wire)
     .Some(Writer {
         session,
-        flights: Vec.new_linear(),
+        flights: Flights.new(),
+        batch: Batch.new(),
         unacked: Vec.new(),
-        held: Vec.new(),
+        held: std.VecDeque.new(),
         resent: 0u64,
         retry_ns: options.retry_ms * 1_000_000u64,
         drain_until: 0u64,
@@ -104,9 +107,11 @@ fn write_loop(
         // 5.0 forbids resending on the same connection.
         if !link.version.is_v5() {
             let hold = link.delivering.load(std.sync.Ordering.SeqCst) != 0u64
-            w.problem = retry_overdue(mut w.session, mut w.flights, mut w.unacked, w.retry_ns, hold)
+            w.problem = retry_overdue(mut w.session, mut w.flights, mut w.batch, mut w.unacked, w.retry_ns, hold)
         }
         drain_signals(mut w, link, stop, !w.held.is_empty() || w.resent < resend.len())
+        // PUBACKs, PINGREQ and resends do not wait for more to gather.
+        if w.problem.is_none() && w.batch.urgent { w.problem = Batch.flush(mut w.batch) }
         if w.problem.is_some() { break }
         if !w.subscribed {
             resubscribe(mut w, options, link)
@@ -134,11 +139,14 @@ fn write_loop(
                 let _asked = link.wanted.try_send(())
             }
         }
+        // Nothing more is ready: send what has gathered before sleeping.
+        w.problem = Batch.flush(mut w.batch)
+        if w.problem.is_some() { break }
         match link.signals.recv_timeout(SLICE_NS) {
             .Ok(signal) => take_signal(mut w, move signal, link, stop, waiting),
             .Err(_) => {
                 // Nothing queued and nothing in flight: the clean stop is complete.
-                if closing && w.flights.is_empty() && !waiting && outbox.len() == 0u64 { break }
+                if closing && Flights.len(w.flights) == 0u64 && !waiting && outbox.len() == 0u64 { break }
             }
         }
     }
@@ -160,11 +168,13 @@ fn keep_unsent(mut unacked: Vec<blood_mqtt.codec.Publish>, move command: Command
     }
 }
 
-/// Sends a packet and counts it for the keep-alive task.
+/// Queues a packet and counts it for the keep-alive task.
 fn emit(mut w: Writer, link: Link, packet: blood_mqtt.codec.Packet, move extras: blood_mqtt.codec.Extras)
     needs { blood_mqtt.transport.Transport }
 {
-    w.problem = send_with(packet, link.version, extras)
+    try { w.problem = Batch.add(mut w.batch, blood_mqtt.codec.encode_as(packet, link.version, extras)?.view_of()) } catch {
+        blood_mqtt.codec.CodecError { fault } => { w.problem = Option.Some(End.Protocol { fault }) }
+    }
     count_write(link)
 }
 
@@ -174,9 +184,14 @@ fn take_signal(mut w: Writer, move signal: Signal, link: Link, stop: std.tasks.C
 {
     match move signal {
         Signal.Received { packet_id } => settle(mut w.session, mut w.flights, packet_id),
-        Signal.Owed { packet_id } =>
-            emit(mut w, link, blood_mqtt.codec.Packet.Puback { packet_id }, blood_mqtt.codec.Extras {}),
-        Signal.Ping => emit(mut w, link, blood_mqtt.codec.Packet.Pingreq, blood_mqtt.codec.Extras {}),
+        Signal.Owed { packet_id } => {
+            w.batch.urgent = true
+            emit(mut w, link, blood_mqtt.codec.Packet.Puback { packet_id }, blood_mqtt.codec.Extras {})
+        }
+        Signal.Ping => {
+            w.batch.urgent = true
+            emit(mut w, link, blood_mqtt.codec.Packet.Pingreq, blood_mqtt.codec.Extras {})
+        }
         Signal.Queued { command } => {
             w.asked = false
             take_command(mut w, move command, link, stop, waiting)
@@ -211,20 +226,20 @@ fn send_backlog(mut w: Writer, resend: [blood_mqtt.codec.Publish], link: Link) -
     needs { blood_mqtt.transport.Transport }
 {
     let next = w.resent
-    if next < resend.len() && !must_hold(resend[next].qos, w.flights.len(), link, false) {
-        let tracked = w.flights.len()
+    if next < resend.len() && !must_hold(resend[next].qos, Flights.len(w.flights), link, false) {
+        let tracked = Flights.len(w.flights)
         w.problem = publish(
-            mut w.session, mut w.flights, resend[next].topic, resend[next].payload,
+            mut w.session, mut w.flights, mut w.batch, resend[next].topic, resend[next].payload,
             resend[next].qos, resend[next].retain, resend[next].properties, w.retry_ns,
         )
-        if w.flights.len() > tracked { w.resent = next + 1u64 }
+        if Flights.len(w.flights) > tracked { w.resent = next + 1u64 }
         count_write(link)
         return true
     }
-    if next < resend.len() || w.held.is_empty() || must_hold(1u8, w.flights.len(), link, false) { return false }
-    if Vec.try_remove(mut w.held, 0u64) is .Some(message) {
+    if next < resend.len() || w.held.is_empty() || must_hold(1u8, Flights.len(w.flights), link, false) { return false }
+    if w.held.pop_front() is .Some(message) {
         w.problem = publish(
-            mut w.session, mut w.flights, message.topic, message.payload,
+            mut w.session, mut w.flights, mut w.batch, message.topic, message.payload,
             message.qos, message.retain, message.properties, w.retry_ns,
         )
         count_write(link)
@@ -243,11 +258,11 @@ priv fn publish_or_hold(
     link: Link,
     waiting: bool,
 ) needs { blood_mqtt.transport.Transport } {
-    if must_hold(qos, w.flights.len(), link, waiting) {
-        w.held.push(held_publish(move topic, move payload, qos, retain, move properties))
+    if must_hold(qos, Flights.len(w.flights), link, waiting) {
+        w.held.push_back(held_publish(move topic, move payload, qos, retain, move properties))
         return
     }
-    w.problem = publish(mut w.session, mut w.flights, topic, payload, qos, retain, properties, w.retry_ns)
+    w.problem = publish(mut w.session, mut w.flights, mut w.batch, topic, payload, qos, retain, properties, w.retry_ns)
     count_write(link)
 }
 
@@ -298,13 +313,15 @@ fn end_writer(
     link: Link,
     stop: std.tasks.CancelSource,
 ) -> Vec<blood_mqtt.codec.Publish> needs { blood_mqtt.transport.Transport } {
-    let Writer { session, flights, unacked, held, resent, retry_ns, drain_until, subscribed, asked, farewell, problem } = w
+    let Writer { session, flights, batch, unacked, held, resent, retry_ns, drain_until, subscribed, asked, farewell, problem } = w
     if problem is .Some(why) { finish(why, link, stop) }
+    // What was queued before the writer stopped still goes out, ahead of any DISCONNECT.
+    if Batch.flush(mut batch) is .Some(why) { finish(why, link, stop) }
     // A clean stop, whether or not every PUBACK arrived in time.
     let clean = link.ended.len() == 0u64 && stop.is_cancelled()
     abandon_all(mut session, move flights, mut unacked)
     for i in resent..resend.len() { unacked.push(resend[i].clone()) }
-    Vec.drain_with(move held) { move message => unacked.push(move message) }
+    while held.pop_front() is .Some(message) { unacked.push(move message) }
     // Nothing is in flight now, so `Busy` cannot happen.
     let closed: Option<blood_mqtt.session.Disconnected> = try { Option.Some(blood_mqtt.session.disconnect(move session)?) } catch {
         blood_mqtt.codec.CodecError { fault } => Option.None,

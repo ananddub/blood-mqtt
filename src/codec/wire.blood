@@ -13,10 +13,21 @@ fn push_binary(mut out: std.bytes.Bytes, data: [u8]) fails { CodecError } {
     out.push_bytes(data)
 }
 
+fn check_length(text: str) fails { CodecError } {
+    if text.len() > 65535u64 { fail CodecError { fault: Fault.TooLarge } }
+}
+
 fn check_string(text: str) fails { CodecError } {
     // MQTT forbids U+0000 inside strings.
-    malformed_unless(!text.contains("\0"))?
-    if text.len() > 65535u64 { fail CodecError { fault: Fault.TooLarge } }
+    malformed_unless(!marks_of(text).nul)?
+    check_length(text)?
+}
+
+/// `check_string` and `is_valid_topic_name` together, in one pass.
+fn check_topic_name(name: str) fails { CodecError } {
+    let marks = marks_of(name)
+    malformed_unless(!name.is_empty() && !marks.nul && !marks.wildcard)?
+    check_length(name)?
 }
 
 fn push_string(mut out: std.bytes.Bytes, text: str) fails { CodecError } {
@@ -78,7 +89,7 @@ fn read_string(mut r: Reader, body: [u8]) -> str fails { CodecError } {
         std.Malformed { at } => fail CodecError { fault: Fault.Malformed },
     }
     r.pos = r.pos + count
-    malformed_unless(!decoded.contains("\0"))?
+    malformed_unless(!marks_of(decoded).nul)?
     decoded
 }
 

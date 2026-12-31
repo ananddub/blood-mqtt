@@ -46,7 +46,8 @@ fn encode_connect(c: Connect, version: Version) -> Vec<u8> fails { CodecError } 
 }
 
 /// Appends one whole PUBLISH to `out`; a `packet_id` of 0 means there is none
-/// (QoS 0). The length is worked out first, so the payload is copied once.
+/// (QoS 0). The caller has checked `topic`. `expiry`, if given, is written in
+/// place of the seconds of a message expiry property. The length is worked out first, so the payload is copied once.
 /// False, with `out` untouched, if the packet would be longer than `max_size`.
 fn push_publish(
     mut out: std.bytes.Bytes,
@@ -56,12 +57,12 @@ fn push_publish(
     payload: [u8],
     version: Version,
     properties: [Property],
+    expiry: Option<u32>,
     max_size: u64,
 ) -> bool fails { CodecError } {
-    check_string(topic)?
     let v5 = version.is_v5()
     let list = std.bytes.Bytes.new()
-    if v5 && !properties.is_empty() { push_properties(mut list, properties, IN_PUBLISH)? }
+    if v5 && !properties.is_empty() { push_properties_expiring(mut list, properties, IN_PUBLISH, expiry)? }
     // No properties is a length of zero, one byte: written without a buffer.
     let bare = v5 && properties.is_empty()
     let id_size: u64 = if packet_id != 0u16 { 2u64 } else { 0u64 }
@@ -84,7 +85,9 @@ fn push_publish(
 fn encode_publish(p: Publish, version: Version) -> Vec<u8> fails { CodecError } {
     // In 5.0 a topic alias may stand in for the name.
     let aliased = version.is_v5() && p.topic.is_empty() && has_topic_alias(p.properties)
-    malformed_unless(p.qos <= 2u8 && (aliased || is_valid_topic_name(p.topic)))?
+    malformed_unless(p.qos <= 2u8)?
+    // An aliased topic is empty, so there is nothing in it to check.
+    if !aliased { check_topic_name(p.topic)? }
     // QoS 0 is never redelivered and has no packet id; QoS 1 and 2 need one.
     malformed_unless(if p.qos == 0u8 { !p.dup && p.packet_id == 0u16 } else { p.packet_id != 0u16 })?
 
@@ -97,7 +100,7 @@ fn encode_publish(p: Publish, version: Version) -> Vec<u8> fails { CodecError } 
     // The format's own limit is checked inside, so no caller limit is needed.
     let _fits = push_publish(
         mut out, first, p.topic, p.packet_id, p.payload.view_of(), version, p.properties.view_of(),
-        MAX_REMAINING_LENGTH + 5u64,
+        Option.None, MAX_REMAINING_LENGTH + 5u64,
     )?
     std.bytes.Bytes.into_vec(move out)
 }
@@ -114,9 +117,29 @@ pub fn push_publish_qos0(
     properties: [Property],
     max_size: u64,
 ) -> bool fails { CodecError } {
-    malformed_unless(is_valid_topic_name(topic))?
+    check_topic_name(topic)?
     let first: u8 = if retain { 0x31u8 } else { 0x30u8 }
-    push_publish(mut out, first, topic, 0u16, payload, version, properties, max_size)?
+    push_publish(mut out, first, topic, 0u16, payload, version, properties, Option.None, max_size)?
+}
+
+/// A QoS 0 PUBLISH as bytes of its own, from borrowed parts. `expiry` replaces
+/// the seconds of a message expiry property, so ageing a message needs no copy
+/// of it. `.None` if the packet would be longer than `max_size`.
+pub fn encode_publish_qos0(
+    topic: str,
+    payload: [u8],
+    retain: bool,
+    version: Version,
+    properties: [Property],
+    expiry: Option<u32>,
+    max_size: u64,
+) -> Option<Vec<u8>> fails { CodecError } {
+    check_topic_name(topic)?
+    let first: u8 = if retain { 0x31u8 } else { 0x30u8 }
+    let out = std.bytes.Bytes.with_capacity(topic.len() + payload.len() + 16u64)
+    let fits = push_publish(mut out, first, topic, 0u16, payload, version, properties, expiry, max_size)?
+    if !fits { return .None }
+    .Some(std.bytes.Bytes.into_vec(move out))
 }
 
 fn encode_subscribe(packet_id: u16, subscriptions: [Subscription], version: Version, extras: Extras) -> Vec<u8> fails { CodecError } {

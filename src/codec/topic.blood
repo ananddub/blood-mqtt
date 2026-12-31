@@ -1,20 +1,48 @@
 // Topic names (used by PUBLISH) and topic filters (used by SUBSCRIBE).
 namespace blood_mqtt.codec
 
+// The bytes topics and strings care about.
+const NUL: u8 = 0x00u8
+const HASH: u8 = 0x23u8
+const PLUS: u8 = 0x2Bu8
+const SLASH: u8 = 0x2Fu8
+
+/// Which restricted characters a string holds.
+@derive(Copy)
+struct Marks {
+    nul: bool,
+    wildcard: bool,
+}
+
+/// Finds them all in one pass over `text`.
+fn marks_of(text: str) -> Marks {
+    let nul = false
+    let wildcard = false
+    for i in 0u64..text.len() {
+        let byte = text.byte(i)
+        // All three are at most `+`, so most bytes cost one comparison.
+        if byte <= PLUS {
+            if byte == NUL { nul = true }
+            if byte == PLUS || byte == HASH { wildcard = true }
+        }
+    }
+    Marks { nul, wildcard }
+}
+
 /// A topic name is not empty and has no wildcards.
 pub fn is_valid_topic_name(name: str) -> bool {
-    !name.is_empty() && !name.contains("+") && !name.contains("#")
+    !name.is_empty() && !marks_of(name).wildcard
 }
 
 /// In a filter, `+` must fill a whole level, and `#` must fill the last level.
 pub fn is_valid_topic_filter(filter: str) -> bool {
-    if filter.is_empty() { return false }
-    let levels = filter.split("/")
-    for i in 0u64..levels.len() {
-        let has_plus = levels[i].contains("+")
-        let has_hash = levels[i].contains("#")
-        if (has_plus || has_hash) && levels[i].len() != 1u64 { return false }
-        if has_hash && i + 1u64 != levels.len() { return false }
+    let size = filter.len()
+    for i in 0u64..size {
+        let byte = filter.byte(i)
+        if byte != PLUS && byte != HASH { continue }
+        if i > 0u64 && filter.byte(i - 1u64) != SLASH { return false }
+        let next = i + 1u64
+        if next < size && (byte == HASH || filter.byte(next) != SLASH) { return false }
     }
-    true
+    size > 0u64
 }

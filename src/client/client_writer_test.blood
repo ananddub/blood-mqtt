@@ -80,3 +80,38 @@ test "mqtt 3.1.1: client writer: commands to an idle client go out in order, PUB
         std.sync.Channel.release(move inbox)
     }
 }
+
+test "mqtt 3.1.1: client writer: what is still unacknowledged is resent in publish order" {
+    provide { blood_mqtt.transport.MockTransport, std.tasks.PoolTasks, Patient } {
+        let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+        let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+        for i in 0u64..4u64 { let _queued = outbox.send(qos1("t")) }
+        let stop = std.tasks.CancelSource.new()
+
+        let report = scope {
+            let served = fork {
+                if !mock_await(1u64) { false } else {
+                    mock_reply(blood_mqtt.codec.Packet.Connack { session_present: false, return_code: 0u8 })
+                    let published = mock_await(5u64)
+                    // Taking the first out moves the last one into its place.
+                    for id in [1u16, 3u16] { mock_reply(blood_mqtt.codec.Packet.Puback { packet_id: id }) }
+                    let resent = published && mock_await(7u64)
+                    let sent = mock_sent()
+                    let ordered = resent && is_publish(sent[5u64], 2u16, true) && is_publish(sent[6u64], 4u16, true)
+                    for id in [4u16, 2u16] { mock_reply(blood_mqtt.codec.Packet.Puback { packet_id: id }) }
+                    outbox.close()
+                    ordered
+                }
+            }
+            let report = run(options(0u16, 200u64, 5_000u64), outbox, inbox, stop)
+            assert std.tasks.Task.join_ok(move served)
+            report
+        }
+        assert report.end is .Stopped
+        assert report.unacked.is_empty()
+
+        std.tasks.CancelSource.close(move stop)
+        std.sync.Channel.release(move outbox)
+        std.sync.Channel.release(move inbox)
+    }
+}

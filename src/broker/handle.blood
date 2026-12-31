@@ -6,6 +6,16 @@ pub fn Broker.subscribe(mut b: Broker, conn: u64, packet_id: u16, subscriptions:
     b.subscribe_as(conn, packet_id, subscriptions, blood_mqtt.codec.Extras {})
 }
 
+/// Sends session `i` the retained message at `j`, unless it has expired.
+fn replay_retained(mut b: Broker, i: u64, j: u64, granted: u8) {
+    let expires_ns = b.retained[j].expires_ns
+    if expired(expires_ns) { return }
+    let message = b.retained[j].message.clone()
+    let qos: u8 = if granted < message.qos { granted } else { message.qos }
+    let shared = SharedQos0.new()
+    let _accepted = deliver(mut b, i, message, qos, true, expires_ns, mut shared)
+}
+
 /// Queues SUBACK, then the retained messages the new filters match. Returns the
 /// return codes (the granted QoS, at most 1, or why the filter was refused), or
 /// `.None` if the connection is gone or cannot take the SUBACK.
@@ -56,14 +66,14 @@ pub fn Broker.subscribe_as(
 
     for n in 0u64..subscriptions.len() {
         if !replay[n] { continue }
+        let filter = subscriptions[n].filter
+        // A filter without wildcards names the one topic it can match.
+        if !filter.contains("+") && !filter.contains("#") {
+            if b.retained_at.lookup(filter) is .Some(j) { replay_retained(mut b, i, j, codes[n]) }
+            continue
+        }
         for j in 0u64..b.retained.len() {
-            if expired(b.retained[j].expires_ns) { continue }
-            if !topic_matches(subscriptions[n].filter, b.retained[j].message.topic) { continue }
-            let message = b.retained[j].message.clone()
-            let expires_ns = b.retained[j].expires_ns
-            let qos: u8 = if codes[n] < message.qos { codes[n] } else { message.qos }
-            let shared = SharedQos0.new()
-            let _accepted = deliver(mut b, i, message, qos, true, expires_ns, mut shared)
+            if topic_matches(filter, b.retained[j].message.topic) { replay_retained(mut b, i, j, codes[n]) }
         }
     }
     .Some(codes)

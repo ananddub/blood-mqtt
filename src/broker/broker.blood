@@ -73,12 +73,32 @@ struct Session {
     inflight: Vec<Inflight>,
     /// QoS 1 messages waiting for room in `inflight`.
     queued: std.VecDeque<Kept>,
+    /// Weight of everything in `inflight` and `queued`.
+    bytes: u64,
+}
+
+/// What one event loop has to write. A broker that is not sharded has one.
+struct Outbound {
+    /// The connections something has been queued for or that were let go of,
+    /// and what each has had since they were last taken.
+    ready: std.Map<u64, Added>,
+    /// The most writes, and the most bytes, any one of them has had.
+    backlog: u64,
+    backlog_bytes: u64,
+    /// `ready` stopped being empty and its loop has not been woken for it.
+    wake_due: bool,
+}
+
+fn Outbound.new() -> Outbound {
+    Outbound { ready: std.Map.new(), backlog: 0u64, backlog_bytes: 0u64, wake_due: false }
 }
 
 linear struct Link {
     conn: u64,
     version: blood_mqtt.codec.Version,
     sink: std.sync.Sink<Vec<u8>>,
+    /// Which event loop writes it.
+    shard: u64,
 }
 
 pub linear struct Broker {
@@ -91,9 +111,16 @@ pub linear struct Broker {
     priv link_at: std.Map<u64, u64>,
     priv session_at: std.Map<u64, u64>,
     priv key_on: std.Map<u64, u64>,
+    /// Client id to session key.
+    priv name_at: std.Map<str, u64>,
     priv router: Router,
     priv targets: TargetCache,
     priv retained: Vec<Kept>,
+    /// Topic to its place in `retained`.
+    priv retained_at: std.Map<str, u64>,
+    priv retained_bytes: u64,
+    /// Weight of the QoS 1 messages all sessions hold.
+    priv qos1_bytes: u64,
     /// Source of session keys and connection numbers.
     priv last_number: u64,
     priv batching: bool,
@@ -101,12 +128,10 @@ pub linear struct Broker {
     /// Connection number to its place in `pending`.
     priv pending_index: std.Map<u64, u64>,
     priv watched: bool,
-    /// While `watched`, the connections something has been queued for, and what
-    /// each has had since they were last taken.
-    priv ready: std.Map<u64, Added>,
-    /// The most writes, and the most bytes, any one of them has had.
-    priv backlog: u64,
-    priv backlog_bytes: u64,
+    /// Filled while `watched`, one for each event loop.
+    priv outbound: Vec<Outbound>,
+    /// The event loop whose CONNECT is being handled.
+    priv joining: u64,
     /// While `watched`, the bytes waiting for each connection's writer.
     priv held: std.Map<u64, u64>,
     /// The size of the last batched chunk, to size the next one.
@@ -139,17 +164,20 @@ pub fn Broker.new(move config: Config) -> Broker {
         link_at: std.Map.new(),
         session_at: std.Map.new(),
         key_on: std.Map.new(),
+        name_at: std.Map.new(),
         router: Router.new(),
         targets: TargetCache.new(),
         retained: Vec.new(),
+        retained_at: std.Map.new(),
+        retained_bytes: 0u64,
+        qos1_bytes: 0u64,
         last_number: 0u64,
         batching: false,
         pending: Vec.new(),
         pending_index: std.Map.new(),
         watched: false,
-        ready: std.Map.new(),
-        backlog: 0u64,
-        backlog_bytes: 0u64,
+        outbound: [Outbound.new()],
+        joining: 0u64,
         held: std.Map.new(),
         chunk_hint: 0u64,
     }
@@ -157,12 +185,12 @@ pub fn Broker.new(move config: Config) -> Broker {
 
 /// Releases every connection's sink.
 pub fn Broker.close(move b: Broker) {
-    let Broker { config, sessions, links, link_at, session_at, key_on, router, targets, retained, last_number, batching, pending, pending_index, watched, ready, backlog, backlog_bytes, held, chunk_hint } = move b
+    let Broker { config, sessions, links, link_at, session_at, key_on, name_at, router, targets, retained, retained_at, retained_bytes, qos1_bytes, last_number, batching, pending, pending_index, watched, outbound, joining, held, chunk_hint } = move b
     Vec.drain_with(move links) { move link => release_link(move link) }
 }
 
 fn release_link(move link: Link) {
-    let Link { conn, version, sink } = move link
+    let Link { conn, version, sink, shard } = move link
     std.sync.Sink.release(move sink)
 }
 
@@ -192,10 +220,8 @@ fn session_keyed(b: Broker, key: u64) -> Option<u64> {
 /// An empty client id never names an earlier session.
 fn session_named(b: Broker, client_id: str) -> Option<u64> {
     if client_id.is_empty() { return .None }
-    for i in 0u64..b.sessions.len() {
-        if b.sessions[i].client_id == client_id { return .Some(i) }
-    }
-    .None
+    let .Some(key) = b.name_at.lookup(client_id) else { return .None }
+    session_keyed(b, key)
 }
 
 fn link_of(b: Broker, conn: u64) -> Option<u64> {
@@ -219,6 +245,11 @@ fn drop_link(mut b: Broker, conn: u64) {
 fn remove_session(mut b: Broker, i: u64) {
     let key = b.sessions[i].key
     let conn = b.sessions[i].conn
+    b.qos1_bytes = b.qos1_bytes - b.sessions[i].bytes
+    let client_id = b.sessions[i].client_id.clone()
+    if b.name_at.lookup(client_id) is .Some(named) {
+        if named == key { let _name = b.name_at.remove(client_id) }
+    }
     b.router.remove_client(key)
     // Cached targets name sessions by their place.
     b.targets.clear()

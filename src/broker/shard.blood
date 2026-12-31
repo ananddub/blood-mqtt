@@ -13,10 +13,10 @@
 // not split: sessions, subscriptions and retained messages sit behind the one
 // lock, so a message reaches subscribers on any shard.
 //
-// A loop only writes to its own connections. What one shard queues for another
-// shard's connection is picked up when that shard is woken (`std.sys.Waker`):
-// it then looks through the queues of the connections it owns. Its own
-// `check_deadlines` does the same every `SLICE_NS`, so nothing is left behind.
+// A loop only writes to its own connections. The broker keeps a ready list for
+// each shard; what one shard queues for another's connection goes on that
+// shard's list, and only that shard is woken (`std.sys.Waker`). Its own
+// `check_deadlines` looks through its queues every `SLICE_NS` besides.
 //
 // `SO_REUSEPORT` is POSIX only: `listen_shards` fails on Windows.
 namespace blood_mqtt.broker
@@ -79,28 +79,17 @@ struct Seat {
     poller: std.sys.Poller,
 }
 
-/// Tells every shard but `own` to look through its queues.
+/// Tells every shard but `own` to look at what is ready for it.
 fn wake_others(wakers: [std.sys.Waker], own: u64) {
     for i in 0u64..wakers.len() {
         if i != own { wakers[i].wake() }
     }
 }
 
-/// Writes to this shard's connections that have something waiting or that the
-/// broker has let go of, whichever shard caused it.
-fn write_waiting(mut l: Loop, broker: std.sync.Mutex<Broker>) needs { std.sys.Net, std.sys.Poll } {
-    let i = l.clients.len()
-    // Downwards: a closed connection is replaced by one already looked at.
-    while i > 0u64 {
-        i = i - 1u64
-        if i >= l.clients.len() || l.clients[i].closing_ns != 0u64 { continue }
-        if Vec.view_linear(l.outboxes)[i].is_closed() {
-            begin_close(mut l, i)
-            write_client(mut l, broker, i)
-        } else if !l.clients[i].blocked && Vec.view_linear(l.outboxes)[i].len() > 0u64 {
-            write_client(mut l, broker, i)
-        }
-    }
+/// Wakes the shards the broker named.
+fn send_wakes(mut l: Loop, wakers: [std.sys.Waker]) {
+    for i in 0u64..l.wake.len() { wakers[l.wake[i]].wake() }
+    l.wake.clear()
 }
 
 /// `event_loop` for one shard of several.
@@ -119,18 +108,15 @@ fn shard_loop(
     let redelivered_at = checked_at
     while !std.tasks.CancelToken.is_cancelled(std.tasks.CancelSource.token(stop)) && !std.tasks.scope_cancelled() {
         try {
-            let _count = std.sys.Poll.wait(mut l.poller, mut events, .Some(SLICE_NS))?
+            let wait_ns: u64 = if l.more { 0u64 } else { SLICE_NS }
+            let _count = std.sys.Poll.wait(mut l.poller, mut events, .Some(wait_ns))?
         } catch {
             std.sys.IoError { path, kind } => { break }
         }
-        let woken = false
         for n in 0u64..events.len() {
             let event = events[n]
-            // Waking others in answer to a wake would never end.
-            if event.token.raw == std.sys.WAKE_TOKEN.raw {
-                woken = true
-                continue
-            }
+            // What it was woken for is taken by `deliver_ready` below.
+            if event.token.raw == std.sys.WAKE_TOKEN.raw { continue }
             if event.token.raw == LISTENER {
                 accept_clients(mut l, listener, options)
                 continue
@@ -139,19 +125,17 @@ fn shard_loop(
                 read_client(mut l, broker, options, event.token.raw)
                 // Each time, so that another shard's queues do not fill up
                 // while this one has more to read.
-                wake_others(wakers, own)
+                send_wakes(mut l, wakers)
             }
             if event.writable {
                 if l.at.lookup(event.token.raw) is .Some(i) { write_client(mut l, broker, i) }
             }
-            deliver_backlog(mut l, broker, options)
         }
         let now = std.perf.now_ns()
         // The broker's periodic work needs only one shard to do it.
         if own == 0u64 && now - redelivered_at >= redeliver_ns {
             redelivered_at = now
             let _resent = broker.with { mut b => b.redeliver(now) }
-            wake_others(wakers, own)
         }
         if now - checked_at >= SLICE_NS {
             checked_at = now
@@ -159,7 +143,7 @@ fn shard_loop(
             resume_listening(mut l, listener, options)
         }
         deliver_ready(mut l, broker)
-        if woken { write_waiting(mut l, broker) }
+        send_wakes(mut l, wakers)
     }
 }
 
@@ -185,6 +169,11 @@ fn run_shard(
         last_id: 0u64,
         scratch: std.bytes.Bytes.with_capacity(READ_BYTES),
         ready: Vec.new(),
+        shard: own,
+        drained: Vec.new(),
+        wake: Vec.new(),
+        filling: false,
+        more: false,
     }
     resume_listening(mut l, listener, options)
     shard_loop(mut l, listener, broker, options, stop, wakers, own)
@@ -195,7 +184,7 @@ fn run_shard(
         // Its will may be for a shard that is still running.
         wake_others(wakers, own)
     }
-    let Loop { poller: queue, clients, at, sockets, outboxes, by_conn, listening, last_id, scratch, ready } = move l
+    let Loop { poller: queue, clients, at, sockets, outboxes, by_conn, listening, last_id, scratch, ready, shard, drained, wake, filling, more } = move l
     Vec.drain_with(move sockets) { move socket => std.sys.Net.close_quiet(move socket) }
     Vec.drain_with(move outboxes) { move outbox => std.sync.Channel.release(move outbox) }
     try { std.sys.Poll.close(mut queue)? } catch {
@@ -230,7 +219,7 @@ pub fn serve_sharded(
             // As in `serve`: returning would look like a clean stop.
             std.sys.IoError { path, kind } => assert false,
         }
-        broker.with { mut b => b.watch(true) }
+        broker.with { mut b => watch_shards(mut b, true, shards) }
         scope {
             let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
             for n in 0u64..shards {

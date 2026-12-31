@@ -79,6 +79,17 @@ pub fn publish_with(
     retain: bool,
     properties: [blood_mqtt.codec.Property],
 ) -> Sent fails { SessionError, blood_mqtt.codec.CodecError } {
+    // A QoS 0 message is not kept, so it is encoded straight from the borrowed
+    // parts. An empty topic (a 5.0 topic alias) takes the general path below.
+    if qos == 0u8 && !topic.is_empty() {
+        let out = std.bytes.Bytes.with_capacity(topic.len() + payload.len() + 16u64)
+        // The format's own limit is checked inside, so no caller limit is needed.
+        let _fits = blood_mqtt.codec.push_publish_qos0(
+            mut out, topic, payload, retain, s.version, properties,
+            blood_mqtt.codec.MAX_REMAINING_LENGTH + 5u64,
+        )?
+        return Sent.Untracked { wire: std.bytes.Bytes.into_vec(move out) }
+    }
     let kept: Vec<blood_mqtt.codec.Property> = Vec.new()
     for i in 0u64..properties.len() { kept.push(properties[i].clone()) }
     let packet_id = 0u16
@@ -92,17 +103,17 @@ pub fn publish_with(
         packet_id,
         properties: kept,
     }
-    let packet = blood_mqtt.codec.Packet.Publish { publish: message }
-    let wire = blood_mqtt.codec.encode_as(packet, s.version, blood_mqtt.codec.Extras {})?
+    let wire = blood_mqtt.codec.encode_as(
+        blood_mqtt.codec.Packet.Publish { publish: message }, s.version, blood_mqtt.codec.Extras {},
+    )?
     if qos == 0u8 { return Sent.Untracked { wire } }
 
     claim_id(mut s.ids, packet_id)
-    // Take the message back out of the packet rather than encode a copy of it.
-    let blood_mqtt.codec.Packet.Publish { publish: message } = move packet else { assert false }
     let pending = InFlightPublish {
         client_id: s.client_id.clone(),
-        message,
+        id: packet_id,
         wire: wire.clone(),
+        version: s.version,
         retries: 0u64,
     }
     Sent.Tracked { wire, pending }

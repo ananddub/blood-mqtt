@@ -148,3 +148,15 @@ test "mqtt 5.0: codec: PUBLISH header bytes with a packet id and a property" {
         [0x33u8, 9u8, 0u8, 1u8, 0x74u8, 0u8, 7u8, 2u8, 0x01u8, 1u8, 0x68u8],
     )
 }
+
+test "codec: encode_publish_qos0 rewrites the expiry and keeps to the limit" {
+    let properties: Vec<Property> = [Property.MessageExpiry { seconds: 60u32 }]
+    let wanted: Vec<u8> = [0x30u8, 10u8, 0u8, 1u8, 0x74u8, 5u8, 0x02u8, 0u8, 0u8, 0u8, 9u8, 0x68u8]
+    let aged = encode_publish_qos0("t", [0x68u8], false, Version.V5, properties.view_of(), .Some(9u32), 12u64)?
+    let .Some(wire) = aged else {
+        assert false
+        return
+    }
+    assert same(wire, wanted)
+    assert encode_publish_qos0("t", [0x68u8], false, Version.V5, properties.view_of(), .None, 11u64)?.is_none()
+}

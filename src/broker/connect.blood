@@ -72,7 +72,7 @@ pub fn Broker.connect_as(
 
     let conn = next_number(mut b)
     b.link_at.insert(conn, Vec.len_linear(b.links))
-    Vec.push_linear(mut b.links, Link { conn, version, sink })
+    Vec.push_linear(mut b.links, Link { conn, version, sink, shard: b.joining })
     let present = resumed.is_some()
 
     let terms = terms_of(connect, version)
@@ -83,8 +83,12 @@ pub fn Broker.connect_as(
         properties.push(blood_mqtt.codec.Property.SubscriptionIdAvailable { value: 0u8 })
         properties.push(blood_mqtt.codec.Property.SharedAvailable { value: 0u8 })
         if client_id.is_empty() {
-            let number = next_number(mut b)
-            client_id = "auto-$number"
+            // Not a name a client has chosen for itself.
+            loop {
+                let number = next_number(mut b)
+                client_id = "auto-$number"
+                if session_named(b, client_id).is_none() { break }
+            }
             properties.push(blood_mqtt.codec.Property.AssignedClientId { value: client_id.clone() })
         }
     }
@@ -159,6 +163,7 @@ fn terms_of(connect: blood_mqtt.codec.Connect, version: blood_mqtt.codec.Version
 /// Adds an empty session; `connect_as` then fills in what CONNECT asked for.
 fn open_session(mut b: Broker, key: u64, move client_id: str, move owner: Option<str>, version: blood_mqtt.codec.Version) {
     b.session_at.insert(key, b.sessions.len())
+    if !client_id.is_empty() { b.name_at.insert(client_id.clone(), key) }
     b.sessions.push(Session {
         key,
         client_id,
@@ -175,6 +180,7 @@ fn open_session(mut b: Broker, key: u64, move client_id: str, move owner: Option
         last_packet_id: 0u16,
         inflight: Vec.new(),
         queued: std.VecDeque.new(),
+        bytes: 0u64,
     })
 }
 
@@ -209,7 +215,10 @@ fn end_connection(mut b: Broker, conn: u64) {
     b.targets.clear()
     flush(mut b, conn)
     // Its channel is about to close.
-    mark_ready(mut b, conn, 0u64)
+    if link_of(b, conn) is .Some(i) {
+        let shard = Vec.view_linear(b.links)[i].shard
+        mark_ready(mut b, conn, shard, 0u64)
+    }
     drop_link(mut b, conn)
     if session_on(b, conn) is .Some(i) {
         b.sessions[i].conn = 0u64

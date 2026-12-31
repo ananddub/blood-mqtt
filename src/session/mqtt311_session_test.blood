@@ -148,7 +148,9 @@ fn exhaust(move pending: InFlightPublish, mut s: MqttSession, resends: u64) -> u
             exhaust(move next, mut s, resends + 1u64)
         }
         Retried.GaveUp { message } => {
-            assert message.packet_id == 1u16
+            // Read back from the resent bytes.
+            assert message.packet_id == 1u16 && message.qos == 1u8 && message.dup && !message.retain
+            assert message.topic == "t" && std.bytes.eq(message.payload, [0x68u8, 0x69u8])
             resends
         }
         Retried.WrongSession { pending: other } => {
@@ -285,5 +287,23 @@ test "mqtt 3.1.1: session qos 1: running out of packet ids leaves the session un
     settle(move pending, mut s)
     for i in 1u64..65536u64 { release_id(mut s.ids, i.to_u16()) }
     assert s.ids.count == 0u64
+    let _bye = finish(move s)
+}
+
+test "mqtt 3.1.1: session: an abandoned message has no properties, as none were sent" {
+    let s = start("a")
+    let sent = try {
+        publish_with(mut s, "t", [1u8], 1u8, true, [blood_mqtt.codec.Property.PayloadFormat { value: 1u8 }])?
+    } catch {
+        SessionError { fault } => { assert false }
+        blood_mqtt.codec.CodecError { fault } => { assert false }
+    }
+    match sent {
+        Sent.Tracked { wire, pending } => {
+            let message = abandon(move pending, mut s)
+            assert message.retain && !message.dup && message.properties.is_empty()
+        }
+        Sent.Untracked { wire } => assert false,
+    }
     let _bye = finish(move s)
 }

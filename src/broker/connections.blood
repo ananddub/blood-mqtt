@@ -50,6 +50,23 @@ linear struct Loop {
     scratch: std.bytes.Bytes,
     /// Connections the broker has queued something for.
     ready: Vec<u64>,
+    /// Which of the broker's event loops this is.
+    shard: u64,
+    /// What has been taken off channels and the broker not yet told.
+    drained: Vec<Drained>,
+    /// Other event loops to wake.
+    wake: Vec<u64>,
+    /// A queue is filling: deliver without waiting for the end of the turn.
+    filling: bool,
+    /// Something became ready while delivering, so the next turn must not wait.
+    more: bool,
+}
+
+/// Bytes a connection's writer has taken (`Broker.drained`).
+@derive(Copy)
+struct Drained {
+    conn: u64,
+    size: u64,
 }
 
 fn interest_of(client: Client) -> std.sys.Interest {

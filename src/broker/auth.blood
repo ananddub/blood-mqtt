@@ -22,9 +22,18 @@ pub struct Config {
     /// else is waiting. Applies to a watched broker (`Broker.watch`), whose
     /// writer reports what it has taken (`Broker.drained`).
     max_held_bytes: u64 = 1_048_576u64,
+    /// Bytes of QoS 1 messages one session may hold, queued or in flight. A
+    /// message is weighed by its topic, payload and properties. Past it the
+    /// message is dropped; one larger message still goes when nothing is held.
+    max_session_bytes: u64 = 8_388_608u64,
+    /// The same, for all sessions together. Never exceeded.
+    max_qos1_bytes: u64 = 268_435_456u64,
     /// Stored and connected sessions together.
     max_sessions: u64 = 1000u64,
     max_retained: u64 = 1000u64,
+    /// Bytes of retained messages together, weighed as above. A message that
+    /// does not fit is not retained, and the one it replaces is deleted.
+    max_retained_bytes: u64 = 67_108_864u64,
 }
 
 const ACCEPTED: u8 = 0u8

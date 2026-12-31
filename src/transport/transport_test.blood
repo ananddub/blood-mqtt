@@ -157,3 +157,63 @@ test "transport mock: buffered_as takes what one read brought, without reading" 
         assert inbox.len() == 0u64
     }
 }
+
+test "transport inbox: room is what is left under the limit" {
+    let inbox = Inbox.new()
+    assert inbox.room(4u64) == 4u64
+    inbox.push(PINGREQ)
+    assert inbox.room(4u64) == 2u64
+    assert inbox.room(2u64) == 0u64
+    assert inbox.room(1u64) == 0u64
+}
+
+test "transport inbox: fill_from stops at the limit until packets are taken" {
+    provide { std.sys.Net.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = dial(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let server = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        // A PUBACK, then a PINGRESP.
+        std.sys.Net.send(client, [0x40u8, 0x02u8, 0x00u8, 0x07u8, 0xD0u8, 0x00u8])?
+
+        let inbox = Inbox.new()
+        assert inbox.fill_from(server, 0u64, 4u64)? is .Full
+        // Loopback may still deliver in pieces.
+        while inbox.len() < 4u64 {
+            assert inbox.fill_from(server, 64u64, 4u64)? is .Read { .. }
+        }
+        assert inbox.len() == 4u64
+        assert inbox.fill_from(server, 64u64, 4u64)? is .Full
+        assert inbox.len() == 4u64
+
+        let taken = buffered_as(mut inbox, LIMIT, blood_mqtt.codec.Version.V311)?
+        assert taken is .Some(_)
+        while inbox.len() < 2u64 {
+            assert inbox.fill_from(server, 64u64, 4u64)? is .Read { .. }
+        }
+        let next = buffered_as(mut inbox, LIMIT, blood_mqtt.codec.Version.V311)?
+        assert next is .Some(_)
+        assert inbox.len() == 0u64
+    }
+}
+
+test "transport inbox: fill_from tells an empty socket from a closed one" {
+    provide { std.sys.Net.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = dial(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let server = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+
+        let inbox = Inbox.new()
+        std.sys.Net.set_nonblocking(server, true)?
+        assert inbox.fill_from(server, 64u64, LIMIT)? is .WouldBlock
+        std.sys.Net.set_nonblocking(server, false)?
+        std.sys.Net.shutdown_write(client)?
+        assert inbox.fill_from(server, 64u64, LIMIT)? is .Closed
+        assert inbox.len() == 0u64
+    }
+}

@@ -30,6 +30,19 @@ pub shareable service Transport {
     fn shutdown() fails { TransportError };
 }
 
+/// What one `Inbox.fill_from` did.
+@derive(Copy)
+pub enum Fill {
+    /// `count` bytes (more than 0) were appended.
+    Read { count: u64 },
+    /// The peer closed its side.
+    Closed,
+    /// A non-blocking socket had nothing to read.
+    WouldBlock,
+    /// There was no room under the limit, so nothing was read.
+    Full,
+}
+
 /// Bytes received but not yet decoded. Keep one per connection: a single read
 /// can hold the start of the next packet.
 pub struct Inbox {
@@ -58,6 +71,35 @@ fn Inbox.compact(mut inbox: Inbox) {
 pub fn Inbox.push(mut inbox: Inbox, bytes: [u8]) {
     inbox.compact()
     inbox.bytes.push_bytes(bytes)
+}
+
+/// How many more bytes may wait to be decoded without passing `limit`.
+pub fn Inbox.room(inbox: Inbox, limit: u64) -> u64 {
+    if inbox.len() < limit { limit - inbox.len() } else { 0u64 }
+}
+
+/// Reads once from the socket `fd` straight into the inbox. It takes at most
+/// `max_bytes`, and never lets more than `limit` bytes wait. `limit` must be at
+/// least the largest packet accepted, or such a packet can never complete.
+///
+/// The buffer reserves room for the whole read before it knows how much will
+/// arrive, and `trim` gives back one larger than 16 KiB.
+pub fn Inbox.fill_from(mut inbox: Inbox, fd: std.os.Fd, max_bytes: u64, limit: u64) -> Fill
+    needs { std.sys.Net }
+    fails { TransportError }
+{
+    let want = std.num.min(max_bytes, inbox.room(limit))
+    if want == 0u64 { return Fill.Full }
+    inbox.compact()
+    try {
+        let count = std.sys.Net.recv_upto(fd, mut inbox.bytes, want)?
+        if count == 0u64 { Fill.Closed } else { Fill.Read { count } }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != std.sys.IoKind.WouldBlock { fail from_io(kind) }
+            Fill.WouldBlock
+        }
+    }
 }
 
 /// Gives back a buffer that grew large, once everything in it is decoded.

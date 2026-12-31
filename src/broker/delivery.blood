@@ -41,19 +41,22 @@ fn has_room(b: Broker, conn: u64, size: u64) -> bool {
 fn queue_wire(mut b: Broker, conn: u64, move wire: Vec<u8>) -> bool {
     let size = wire.len()
     let .Some(i) = link_of(b, conn) else { return false }
+    let shard = Vec.view_linear(b.links)[i].shard
     let queued = std.sync.Sink.try_send(Vec.view_linear(b.links)[i].sink, move wire).is_ok()
-    if queued { mark_ready(mut b, conn, size) }
+    if queued { mark_ready(mut b, conn, shard, size) }
     queued
 }
 
-fn mark_ready(mut b: Broker, conn: u64, size: u64) {
+fn mark_ready(mut b: Broker, conn: u64, shard: u64, size: u64) {
     if !b.watched { return }
-    let added = b.ready.lookup(conn) ?? Added { writes: 0u64, bytes: 0u64 }
+    let at: u64 = if shard < b.outbound.len() { shard } else { 0u64 }
+    if b.outbound[at].ready.is_empty() { b.outbound[at].wake_due = true }
+    let added = b.outbound[at].ready.lookup(conn) ?? Added { writes: 0u64, bytes: 0u64 }
     added.writes = added.writes + 1u64
     added.bytes = added.bytes + size
-    b.ready.insert(conn, added)
-    if added.writes > b.backlog { b.backlog = added.writes }
-    if added.bytes > b.backlog_bytes { b.backlog_bytes = added.bytes }
+    b.outbound[at].ready.insert(conn, added)
+    if added.writes > b.outbound[at].backlog { b.outbound[at].backlog = added.writes }
+    if added.bytes > b.outbound[at].backlog_bytes { b.outbound[at].backlog_bytes = added.bytes }
     b.held.insert(conn, (b.held.lookup(conn) ?? 0u64) + size)
 }
 
@@ -66,33 +69,71 @@ pub fn Broker.drained(mut b: Broker, conn: u64, size: u64) {
 /// For a server that writes the channels itself: while watched, the broker
 /// notes which connections it has queued something for or let go of.
 pub fn Broker.watch(mut b: Broker, on: bool) {
+    watch_shards(mut b, on, 1u64)
+}
+
+/// `watch` for `shards` event loops, each told only of its own connections.
+fn watch_shards(mut b: Broker, on: bool, shards: u64) {
     b.watched = on
-    b.ready.clear()
-    b.backlog = 0u64
-    b.backlog_bytes = 0u64
+    b.outbound.clear()
+    for _ in 0u64..std.num.max(shards, 1u64) { b.outbound.push(Outbound.new()) }
+    b.joining = 0u64
     b.held.clear()
+}
+
+/// Connections opened from now on are written by event loop `shard`.
+fn join_on(mut b: Broker, shard: u64) {
+    b.joining = shard
 }
 
 /// Moves those connection numbers to `out`.
 pub fn Broker.take_ready(mut b: Broker, mut out: Vec<u64>) {
-    let conns = b.ready.keys_view()
+    take_ready_of(mut b, 0u64, mut out)
+}
+
+fn take_ready_of(mut b: Broker, shard: u64, mut out: Vec<u64>) {
+    let conns = b.outbound[shard].ready.keys_view()
     for i in 0u64..conns.len() {
         out.push(conns[i])
     }
-    b.ready.clear()
-    b.backlog = 0u64
-    b.backlog_bytes = 0u64
+    b.outbound[shard].ready.clear()
+    b.outbound[shard].backlog = 0u64
+    b.outbound[shard].backlog_bytes = 0u64
+}
+
+fn has_ready(b: Broker, shard: u64) -> bool {
+    !b.outbound[shard].ready.is_empty()
+}
+
+/// Adds to `out` the event loops that have to be woken for what is ready for
+/// them. `own` is the caller, which looks for itself.
+fn take_wakes(mut b: Broker, own: u64, mut out: Vec<u64>) {
+    for i in 0u64..b.outbound.len() {
+        if !b.outbound[i].wake_due { continue }
+        b.outbound[i].wake_due = false
+        if i != own { out.push(i) }
+    }
+}
+
+/// Whether a connection of `shard` has had `writes` writes, or a quarter of its
+/// byte budget, since it was last taken.
+fn filling(b: Broker, shard: u64, writes: u64) -> bool {
+    b.outbound[shard].backlog >= writes || b.outbound[shard].backlog_bytes >= b.config.max_held_bytes / 4u64
 }
 
 /// The most bytes any connection has been given since `take_ready`.
 pub fn Broker.backlog_bytes(b: Broker) -> u64 {
-    b.backlog_bytes
+    let most = 0u64
+    for i in 0u64..b.outbound.len() { most = std.num.max(most, b.outbound[i].backlog_bytes) }
+    most
 }
 
 /// The most writes any connection has had since `take_ready`: how full the
 /// fullest queue may have become.
 pub fn Broker.backlog(b: Broker) -> u64 {
-    b.backlog
+    let most = 0u64
+    for i in 0u64..b.outbound.len() { most = std.num.max(most, b.outbound[i].backlog) }
+    most
 }
 
 /// Queues what is held back for `conn`. A full queue loses it, as QoS 0 allows.
@@ -148,11 +189,14 @@ fn pending_of(mut b: Broker, conn: u64) -> u64 {
 struct SharedQos0 {
     /// Empty until a subscriber needs that form.
     forms: Vec<std.bytes.Bytes>,
+    /// Only one session matched, so there is nothing to share.
+    sole: bool,
 }
 
 fn SharedQos0.new() -> SharedQos0 {
     SharedQos0 {
         forms: [std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new()],
+        sole: false,
     }
 }
 
@@ -197,6 +241,8 @@ fn deliver_qos0(
         return .Some(enqueue_publish(mut b, conn, move wire))
     }
     let version = b.sessions[i].version
+    // A batch's only subscriber is encoded for straight into its buffer.
+    if shared.sole && b.batching { return .Some(gather_qos0(mut b, i, message, retain)) }
     let form: Option<u64> = try { Option.Some(form_of(mut shared, message, version, retain)?) } catch {
         blood_mqtt.codec.CodecError { fault } => Option.None,
     }
@@ -207,6 +253,25 @@ fn deliver_qos0(
     b.pending[held].bytes.push_bytes(shared.forms[at].view_of())
     if b.pending[held].bytes.len() >= BATCH_BYTES { flush(mut b, conn) }
     .Some(true)
+}
+
+/// Appends the message to what the batch holds for the session's connection,
+/// with no buffer of its own in between. False if the client would not take it.
+fn gather_qos0(mut b: Broker, i: u64, message: blood_mqtt.codec.Publish, retain: bool) -> bool {
+    let conn = b.sessions[i].conn
+    let version = b.sessions[i].version
+    let max_packet = b.sessions[i].max_packet
+    let held = pending_of(mut b, conn)
+    let added = try {
+        blood_mqtt.codec.push_publish_qos0(
+            mut b.pending[held].bytes, message.topic, message.payload.view_of(), retain, version,
+            message.properties.view_of(), max_packet,
+        )?
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => false,
+    }
+    if b.pending[held].bytes.len() >= BATCH_BYTES { flush(mut b, conn) }
+    added
 }
 
 /// The version a connection speaks.
@@ -307,7 +372,10 @@ fn window_of(b: Broker, i: u64) -> u64 {
 fn fill_window(mut b: Broker, i: u64) {
     while b.sessions[i].conn != 0u64 && b.sessions[i].inflight.len() < window_of(b, i) {
         let .Some(kept) = b.sessions[i].queued.pop_front() else { return }
-        if expired(kept.expires_ns) { continue }
+        if expired(kept.expires_ns) {
+            forget(mut b, i, weight(kept.message))
+            continue
+        }
         let Kept { message, expires_ns } = move kept
         let packet_id = take_packet_id(mut b, i)
         message.packet_id = packet_id
@@ -333,7 +401,7 @@ fn send_due(mut b: Broker, i: u64, now_ns: u64) -> bool {
         }
         let expires_ns = b.sessions[i].inflight[j].expires_ns
         let .Some(wire) = publish_wire(b, i, b.sessions[i].inflight[j].packet, expires_ns) else {
-            let _never = Vec.try_remove(mut b.sessions[i].inflight, j)
+            discard(mut b, i, j)
             dropped = true
             continue
         }
@@ -357,6 +425,41 @@ fn pump(mut b: Broker, i: u64) {
     }
 }
 
+/// What one property is counted as, besides the text or bytes it carries.
+const PROPERTY_WEIGHT: u64 = 32u64
+
+/// What a stored message counts for against the byte caps.
+fn weight(message: blood_mqtt.codec.Publish) -> u64 {
+    let size = message.topic.len() + message.payload.len()
+    for i in 0u64..message.properties.len() {
+        let carried: u64 = match message.properties[i] {
+            blood_mqtt.codec.Property.ContentType { value } => value.len(),
+            blood_mqtt.codec.Property.ResponseTopic { value } => value.len(),
+            blood_mqtt.codec.Property.CorrelationData { value } => value.len(),
+            blood_mqtt.codec.Property.UserProperty { name, value } => name.len() + value.len(),
+            _ => 0u64,
+        }
+        size = size + PROPERTY_WEIGHT + carried
+    }
+    size
+}
+
+/// Takes `size` off what session `i` holds.
+fn forget(mut b: Broker, i: u64, size: u64) {
+    b.sessions[i].bytes = b.sessions[i].bytes - size
+    b.qos1_bytes = b.qos1_bytes - size
+}
+
+/// Removes the message at `j` from the window of session `i`.
+fn discard(mut b: Broker, i: u64, j: u64) {
+    let size: u64 = match b.sessions[i].inflight[j].packet {
+        blood_mqtt.codec.Packet.Publish { publish } => weight(publish),
+        _ => 0u64,
+    }
+    let _gone = Vec.try_remove(mut b.sessions[i].inflight, j)
+    forget(mut b, i, size)
+}
+
 /// Gives one message to one session. False if it was refused by a full queue.
 /// A QoS 0 message for an absent client is discarded, as the protocol allows.
 /// `shared` is for this message alone.
@@ -371,6 +474,12 @@ fn deliver(
 ) -> Option<bool> {
     if qos == 0u8 { return deliver_qos0(mut b, i, message, retain, expires_ns, mut shared) }
     if b.sessions[i].queued.len() >= b.config.max_queued { return .Some(false) }
+    let size = weight(message)
+    let held = b.sessions[i].bytes
+    if held != 0u64 && held + size > b.config.max_session_bytes { return .Some(false) }
+    if b.qos1_bytes + size > b.config.max_qos1_bytes { return .Some(false) }
+    b.sessions[i].bytes = held + size
+    b.qos1_bytes = b.qos1_bytes + size
     let copy = blood_mqtt.codec.Publish {
         topic: message.topic.clone(),
         payload: message.payload.clone(),
@@ -388,7 +497,7 @@ fn deliver(
 fn acknowledge(mut b: Broker, i: u64, packet_id: u16) {
     for j in 0u64..b.sessions[i].inflight.len() {
         if b.sessions[i].inflight[j].packet_id == packet_id {
-            let _done = Vec.try_remove(mut b.sessions[i].inflight, j)
+            discard(mut b, i, j)
             break
         }
     }

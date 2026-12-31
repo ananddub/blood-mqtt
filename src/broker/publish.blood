@@ -28,20 +28,37 @@ fn expiry_of(properties: [blood_mqtt.codec.Property]) -> u64 {
     0u64
 }
 
-/// Stores, replaces or (for an empty payload) deletes a retained message.
+/// Stores, replaces or (for an empty payload) deletes a retained message. One
+/// that is over `max_retained_bytes` deletes too, so that nothing stale stays.
 fn retain_message(mut b: Broker, message: blood_mqtt.codec.Publish, expires_ns: u64) {
-    let found: Option<u64> = .None
-    for i in 0u64..b.retained.len() {
-        if b.retained[i].message.topic == message.topic { found = .Some(i) }
-    }
-    if message.payload.is_empty() {
-        if found is .Some(i) { let _old = Vec.try_remove(mut b.retained, i) }
+    let found = b.retained_at.lookup(message.topic)
+    let old: u64 = if found is .Some(i) { weight(b.retained[i].message) } else { 0u64 }
+    let size = weight(message)
+    let fits = !message.payload.is_empty()
+        && b.retained_bytes - old + size <= b.config.max_retained_bytes
+        && (found.is_some() || b.retained.len() < b.config.max_retained)
+    if !fits {
+        if found is .Some(i) { remove_retained(mut b, i) }
         return
     }
+    b.retained_bytes = b.retained_bytes - old + size
     if found is .Some(i) {
         b.retained[i] = Kept { message: message.clone(), expires_ns }
-    } else if b.retained.len() < b.config.max_retained {
+    } else {
+        b.retained_at.insert(message.topic.clone(), b.retained.len())
         b.retained.push(Kept { message: message.clone(), expires_ns })
+    }
+}
+
+/// Removes the retained message at `i`; the last one takes its place.
+fn remove_retained(mut b: Broker, i: u64) {
+    let topic = b.retained[i].message.topic.clone()
+    b.retained_bytes = b.retained_bytes - weight(b.retained[i].message)
+    let _at = b.retained_at.remove(topic)
+    let _gone = try Vec.swap_remove(mut b.retained, i)
+    if i < b.retained.len() {
+        let moved = b.retained[i].message.topic.clone()
+        b.retained_at.insert(move moved, i)
     }
 }
 
@@ -65,6 +82,7 @@ fn fan_out(mut b: Broker, publisher: u64, copy: blood_mqtt.codec.Publish, expire
     let dropped = 0u64
     let shared = SharedQos0.new()
     let resolved = take_targets(mut b, publisher, copy.topic)
+    shared.sole = resolved.targets.len() == 1u64
     for n in 0u64..resolved.targets.len() {
         let found = resolved.targets[n]
         let qos: u8 = if found.qos < copy.qos { found.qos } else { copy.qos }

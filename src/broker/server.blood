@@ -96,7 +96,8 @@ fn event_loop(
     let redelivered_at = checked_at
     while !std.tasks.CancelToken.is_cancelled(std.tasks.CancelSource.token(stop)) && !std.tasks.scope_cancelled() {
         try {
-            let _count = std.sys.Poll.wait(mut l.poller, mut events, .Some(SLICE_NS))?
+            let wait_ns: u64 = if l.more { 0u64 } else { SLICE_NS }
+            let _count = std.sys.Poll.wait(mut l.poller, mut events, .Some(wait_ns))?
         } catch {
             std.sys.IoError { path, kind } => { break }
         }
@@ -112,7 +113,6 @@ fn event_loop(
             if event.writable {
                 if l.at.lookup(event.token.raw) is .Some(i) { write_client(mut l, broker, i) }
             }
-            deliver_backlog(mut l, broker, options)
         }
         let now = std.perf.now_ns()
         if now - redelivered_at >= redeliver_ns {
@@ -152,6 +152,11 @@ pub fn serve(
                 last_id: 0u64,
                 scratch: std.bytes.Bytes.with_capacity(READ_BYTES),
                 ready: Vec.new(),
+                shard: 0u64,
+                drained: Vec.new(),
+                wake: Vec.new(),
+                filling: false,
+                more: false,
             }
             broker.with { mut b => b.watch(true) }
             resume_listening(mut l, listener, options)
@@ -162,7 +167,7 @@ pub fn serve(
                 close_client(mut l, last)
             }
             broker.with { mut b => b.watch(false) }
-            let Loop { poller, clients, at, sockets, outboxes, by_conn, listening, last_id, scratch, ready } = move l
+            let Loop { poller, clients, at, sockets, outboxes, by_conn, listening, last_id, scratch, ready, shard, drained, wake, filling, more } = move l
             Vec.drain_with(move sockets) { move socket => std.sys.Net.close_quiet(move socket) }
             Vec.drain_with(move outboxes) { move outbox => std.sync.Channel.release(move outbox) }
             std.sys.Poll.close(mut poller)?

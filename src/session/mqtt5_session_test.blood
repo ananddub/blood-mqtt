@@ -1,0 +1,64 @@
+// Tests for what a 5.0 session encodes and reads back.
+//
+// Run: blood test -k session
+namespace blood_mqtt.session
+
+/// A 5.0 session. `assert false` follows the linear value, as in the 3.1.1 tests.
+fn start5() -> MqttSession {
+    let connect = blood_mqtt.codec.Connect {
+        client_id: "five",
+        clean_session: true,
+        keep_alive: 60u16,
+        will: .None,
+        username: .None,
+        password: .None,
+    }
+    let opened = try { open_as(connect, blood_mqtt.codec.Version.V5)? } catch {
+        blood_mqtt.codec.CodecError { fault } => { assert false }
+    }
+    let Opened { session, wire } = opened
+    session
+}
+
+fn send5(mut s: MqttSession, topic: str, qos: u8, move properties: Vec<blood_mqtt.codec.Property>) -> Sent {
+    try { publish_with(mut s, topic, [0x68u8], qos, false, properties.view_of())? } catch {
+        SessionError { fault } => { assert false }
+        blood_mqtt.codec.CodecError { fault } => { assert false }
+    }
+}
+
+fn check_qos0(topic: str, move properties: Vec<blood_mqtt.codec.Property>, expected: [u8]) {
+    let s = start5()
+    match send5(mut s, topic, 0u8, move properties) {
+        Sent.Untracked { wire } => assert std.bytes.eq(wire, expected),
+        Sent.Tracked { wire, pending } => {
+            let _message = abandon(move pending, mut s)
+            assert false
+        }
+    }
+    discard(move s)
+}
+
+test "mqtt 5.0: session qos 0: properties and topic aliases are encoded" {
+    let format: Vec<blood_mqtt.codec.Property> = Vec.new()
+    format.push(blood_mqtt.codec.Property.PayloadFormat { value: 1u8 })
+    check_qos0("t", move format, [0x30u8, 7u8, 0u8, 1u8, 0x74u8, 2u8, 0x01u8, 1u8, 0x68u8])
+    let alias: Vec<blood_mqtt.codec.Property> = Vec.new()
+    alias.push(blood_mqtt.codec.Property.TopicAlias { value: 3u16 })
+    check_qos0("", move alias, [0x30u8, 7u8, 0u8, 0u8, 3u8, 0x23u8, 0u8, 3u8, 0x68u8])
+}
+
+test "mqtt 5.0: session qos 1: an abandoned message keeps its properties" {
+    let s = start5()
+    let properties: Vec<blood_mqtt.codec.Property> = Vec.new()
+    properties.push(blood_mqtt.codec.Property.UserProperty { name: "k", value: "v" })
+    match send5(mut s, "t", 1u8, move properties) {
+        Sent.Tracked { wire, pending } => {
+            let message = abandon(move pending, mut s)
+            assert message.topic == "t" && std.bytes.eq(message.payload, [0x68u8])
+            assert message.properties.len() == 1u64 && message.properties[0] is .UserProperty
+        }
+        Sent.Untracked { wire } => assert false,
+    }
+    discard(move s)
+}

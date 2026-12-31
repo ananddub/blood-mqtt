@@ -264,3 +264,16 @@ test "codec: push_publish_qos0 writes what encode_as writes" {
         assert out.is_empty()
     }
 }
+
+test "codec: topic names and filters refuse bad characters" {
+    assert is_valid_topic_name("a//b")
+    assert !is_valid_topic_name("")
+    assert !is_valid_topic_name("a/+")
+    assert !is_valid_topic_name("a#")
+    assert is_valid_topic_filter("+")
+    assert is_valid_topic_filter("/+/")
+    assert is_valid_topic_filter("a/#")
+    assert !is_valid_topic_filter("++")
+    assert !is_valid_topic_filter("a/+b")
+    assert !is_valid_topic_filter("#/")
+}
