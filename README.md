@@ -11,7 +11,13 @@ Building needs OpenSSL 3.0 or later (`libssl`, `libcrypto`).
 
 ## Docker
 
-    docker run --rm -p 1883:1883 dubeyanand/blood-mqtt:latest
+    docker build -t dubeyanand/blood-mqtt:latest .
+    docker run --rm --init --network host dubeyanand/blood-mqtt:latest
+    docker run --rm dubeyanand/blood-mqtt:latest demo
+
+The broker listens on 127.0.0.1 only, so it needs `--network host` (Linux);
+publishing a port with `-p` does not reach it. `--init` makes Ctrl+C work. The
+image runs as user 65534, which must be able to read any mounted TLS files.
 
 ## Run
 
