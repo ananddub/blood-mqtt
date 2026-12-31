@@ -1,0 +1,449 @@
+// Topic matching and the router, for every protocol version.
+namespace blood_mqtt.broker
+
+test "topic matching: literals and +" {
+    assert topic_matches("a/b", "a/b")
+    assert !topic_matches("a/b", "a/c")
+    assert !topic_matches("a/b", "a/b/c")
+    assert !topic_matches("a/b/c", "a/b")
+    assert !topic_matches("A", "a")
+    assert topic_matches("a/+/c", "a/b/c")
+    assert topic_matches("a/+/c", "a//c")
+    assert !topic_matches("a/+", "a")
+    assert !topic_matches("a/+", "a/b/c")
+    assert topic_matches("a/+", "a/")
+    assert topic_matches("+/+", "/x")
+    assert !topic_matches("+", "/x")
+}
+
+test "topic matching: # , $ topics and invalid input" {
+    assert topic_matches("#", "a/b/c")
+    assert topic_matches("a/#", "a")
+    assert topic_matches("a/#", "a/b/c")
+    assert !topic_matches("a/#", "ab")
+    assert topic_matches("+/b/#", "a/b")
+    assert !topic_matches("#", "$$SYS/load")
+    assert !topic_matches("+/load", "$$SYS/load")
+    assert topic_matches("$$SYS/#", "$$SYS/load")
+    assert !topic_matches("a#", "a")
+    assert !topic_matches("#", "a/+")
+    assert !topic_matches("#", "")
+}
+
+test "broker router: one match per client at the highest QoS" {
+    let router = Router.new()
+    router.subscribe(1u64, "a/#", 0u8)
+    router.subscribe(1u64, "a/+", 1u8)
+    router.subscribe(2u64, "a/b", 0u8)
+    let found = router.matches("a/b")
+    assert found.len() == 2u64
+    assert found[0u64].client == 1u64 && found[0u64].qos == 1u8
+    assert found[1u64].client == 2u64 && found[1u64].qos == 0u8
+    router.subscribe(1u64, "a/+", 0u8)
+    assert router.matches("a/b")[0u64].qos == 0u8
+    router.remove_client(1u64)
+    assert router.matches("a/b").len() == 1u64
+}
+
+test "broker router: leaving and unsubscribing keep the other clients' routes" {
+    let router = Router.new()
+    for client in 1u64..6u64 { router.subscribe(client, "t", 0u8) }
+    router.subscribe(2u64, "u", 1u8)
+    router.remove_client(2u64)
+    router.remove_client(2u64)
+    assert router.matches("t").len() == 4u64
+    assert router.matches("u").is_empty()
+    // The client that moved into the gap is still found by its own number.
+    assert router.unsubscribe(5u64, "t")
+    assert !router.unsubscribe(5u64, "t")
+    router.remove_client(4u64)
+    let found = router.matches("t")
+    assert found.len() == 2u64
+    assert found[0u64].client + found[1u64].client == 4u64
+    router.subscribe(5u64, "t", 1u8)
+    assert router.matches("t").len() == 3u64
+}
+
+/// Whether the router and `topic_matches` agree on one filter and name.
+fn routed_like_matched(router: Router, filter: str, name: str) -> bool {
+    (router.matches(name).len() == 1u64) == topic_matches(filter, name)
+}
+
+test "broker router: the tree agrees with topic_matches" {
+    let filters: Vec<str> = [
+        "a", "a/b", "a/+", "a/#", "+", "+/+", "#", "+/b/#", "a//c", "a/+/c", "/x", "+/x",
+        "$$SYS/#", "+/load", "a/b/c/#",
+    ]
+    let names: Vec<str> = [
+        "a", "b", "a/", "a/b", "a/c", "a/b/c", "a/b/c/d", "a//c", "/x", "x/b", "$$SYS", "$$SYS/load", "x/load",
+    ]
+    for f in 0u64..filters.len() {
+        let router = Router.new()
+        router.subscribe(1u64, filters[f], 0u8)
+        for n in 0u64..names.len() { assert routed_like_matched(router, filters[f], names[n]) }
+    }
+}
+
+test "broker router: unsubscribing prunes only what no filter needs" {
+    let router = Router.new()
+    router.subscribe(1u64, "a/b/c", 0u8)
+    router.subscribe(2u64, "a/b", 0u8)
+    assert router.unsubscribe(1u64, "a/b/c")
+    assert router.matches("a/b/c").is_empty()
+    assert router.matches("a/b").len() == 1u64
+    // The places that were freed are used again.
+    router.subscribe(3u64, "d/e", 1u8)
+    assert router.matches("d/e")[0u64].client == 3u64
+    router.remove_client(2u64)
+    router.remove_client(3u64)
+    assert router.matches("a/b").is_empty() && router.matches("d/e").is_empty()
+    assert router.tree.nodes.len() == router.tree.free.len() + 1u64
+}
+
+test "broker router: a filter with very many levels is routed" {
+    let filter = "a"
+    for i in 0u64..20_000u64 { filter.push("/a") }
+    let router = Router.new()
+    router.subscribe(1u64, filter, 0u8)
+    assert router.matches(filter).len() == 1u64
+    router.remove_client(1u64)
+    assert router.matches(filter).is_empty()
+}
+
+// ---- invalidation ----
+//
+// What a change forgets from the target cache and the ACL cache, rules matched
+// without splitting the topic, and connection queues that grow.
+
+/// How many sessions a message on `topic` was queued for.
+fn reach(mut b: Broker, topic: str) -> u64 {
+    let fanout = try { b.publish(publication(topic, [1u8], 0u8, false))? } catch {
+        blood_mqtt.codec.CodecError { fault } => assert false,
+    }
+    fanout.queued
+}
+
+test "target cache: only the topics a filter matches are forgotten" {
+    let out = inbox()
+    let broker = Broker.new(Config {})
+    let conn = join(mut broker, connecting("s", true), out)
+    let _a = broker.subscribe(conn, 1u16, wanting("a/x", 0u8))
+    assert reach(mut broker, "a/x") == 1u64 && reach(mut broker, "b/y") == 0u64
+    assert broker.targets.names.len() == 2u64
+
+    let _b = broker.subscribe(conn, 2u16, wanting("b/+", 0u8))
+    assert broker.targets.names.len() == 1u64 && broker.targets.at.lookup("a/x") is .Some(_)
+    assert reach(mut broker, "b/y") == 1u64
+
+    assert broker.unsubscribe(conn, 3u16, ["a/x"])
+    assert broker.targets.at.lookup("a/x") is .None && broker.targets.at.lookup("b/y") is .Some(_)
+    assert reach(mut broker, "a/x") == 0u64 && reach(mut broker, "b/y") == 1u64
+    broker.close()
+    out.release()
+}
+
+test "target cache: connecting and disconnecting keep it, a removed session leaves it" {
+    let out = inbox()
+    let broker = Broker.new(Config {})
+    let first = join(mut broker, connecting("first", true), out)
+    // 3.1.1, so that its session outlives the connection.
+    let kept = broker.connect(connecting("kept", false), out.sink()) ?? 0u64
+    let last = join(mut broker, connecting("last", true), out)
+    let _a = broker.subscribe(first, 1u16, wanting("t", 0u8))
+    let _b = broker.subscribe(kept, 2u16, wanting("t", 0u8))
+    let _c = broker.subscribe(last, 3u16, wanting("t", 0u8))
+    assert reach(mut broker, "t") == 3u64
+
+    let other = join(mut broker, connecting("other", true), out)
+    broker.disconnect(other)
+    broker.disconnect(kept)
+    assert broker.targets.names.len() == 1u64 && broker.targets.held == 3u64
+    // Away, so QoS 0 is not queued; back, and it is.
+    assert reach(mut broker, "t") == 2u64
+    let _back = broker.connect(connecting("kept", false), out.sink())
+    assert reach(mut broker, "t") == 3u64
+
+    // The last session takes the place of the removed one.
+    broker.disconnect(first)
+    assert broker.targets.names.len() == 1u64 && broker.targets.held == 2u64
+    for n in 0u64..broker.targets.lists[0u64].len() {
+        assert broker.targets.lists[0u64][n].session < broker.sessions.len()
+    }
+    assert reach(mut broker, "t") == 2u64
+    broker.disconnect(last)
+    assert reach(mut broker, "t") == 1u64
+    broker.close()
+    out.release()
+}
+
+test "acl: levels are matched in place, empty ones included" {
+    let acl = Acl.new(AclEffect.Deny)
+    acl.add(AclRule { subject: AclSubject.Anyone, access: AclAccess.Write, effect: AclEffect.Allow, filter: "a//+" })?
+    assert acl.permits(.None, "c", AclAccess.Write, "a//b")
+    assert acl.permits(.None, "c", AclAccess.Write, "a//")
+    assert !acl.permits(.None, "c", AclAccess.Write, "a/b")
+    assert !acl.permits(.None, "c", AclAccess.Write, "a/")
+    assert !acl.permits(.None, "c", AclAccess.Write, "a//b/c")
+    assert !acl.permits(.None, "c", AclAccess.Write, "ab//c")
+}
+
+test "acl cache: an answer lasts as long as the connection, in a bounded table" {
+    let acl = Acl.new(AclEffect.Deny)
+    acl.add(AclRule { subject: AclSubject.Anyone, access: AclAccess.Write, effect: AclEffect.Allow, filter: "ok/#" })?
+    let out = inbox()
+    let broker = Broker.new(Config { acl: .Some(move acl) })
+    let conn = broker.connect(connecting("p", false), out.sink()) ?? 0u64
+    for _ in 0u64..2u64 {
+        assert may_publish(mut broker, 0u64, "ok/a")
+        assert !may_publish(mut broker, 0u64, "no/a")
+    }
+    assert broker.sessions[0u64].may_write.len() == 2u64
+    for n in 0u64..ACL_CACHED_TOPICS { assert may_publish(mut broker, 0u64, "ok/$n") }
+    assert broker.sessions[0u64].may_write.len() <= ACL_CACHED_TOPICS
+    broker.disconnect(conn)
+    assert broker.sessions[0u64].may_write.len() == 0u64
+    broker.close()
+    out.release()
+}
+
+test "connection queues: the capacity is never above the cap, nor a ring size" {
+    assert outbox_capacity(128u64) == 127u64 && outbox_capacity(4u64) == 3u64
+    assert outbox_capacity(100u64) == 100u64 && outbox_capacity(1u64) == 1u64 && outbox_capacity(2u64) == 2u64
+}
+
+// ---- shared ----
+//
+// Shared subscriptions. Run: blood test -k "shared"
+
+fn deliveries(inbox: std.sync.Channel<Vec<u8>>) -> u64 {
+    let n = 0u64
+    while take(inbox) is .Some(_) { n = n + 1u64 }
+    n
+}
+
+fn say_to(mut b: Broker, topic: str, qos: u8) {
+    let sent = try {
+        let _fanout = b.publish(publication(topic, [1u8], qos, false))?
+        true
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => false,
+    }
+    assert sent
+}
+
+test "shared: members of a group take turns, and each group gets one copy" {
+    let broker = Broker.new(Config {})
+    let one = inbox()
+    let two = inbox()
+    let other = inbox()
+    let a = broker.connect(connecting("a", true), one.sink()) ?? 0u64
+    let b = broker.connect(connecting("b", true), two.sink()) ?? 0u64
+    let c = broker.connect(connecting("c", true), other.sink()) ?? 0u64
+    skip(one)
+    skip(two)
+    skip(other)
+    assert broker.subscribe(a, 1u16, wanting("$$share/g/job/+", 0u8)).is_some()
+    assert broker.subscribe(b, 1u16, wanting("$$share/g/job/+", 0u8)).is_some()
+    assert broker.subscribe(c, 1u16, wanting("$$share/h/job/#", 0u8)).is_some()
+    skip(one)
+    skip(two)
+    skip(other)
+    for n in 0u64..4u64 { say_to(mut broker, "job/x", 0u8) }
+    assert deliveries(one) == 2u64
+    assert deliveries(two) == 2u64
+    assert deliveries(other) == 4u64
+    // The one that is left takes them all.
+    assert broker.unsubscribe(a, 2u16, ["$$share/g/job/+"])
+    skip(one)
+    for n in 0u64..2u64 { say_to(mut broker, "job/x", 0u8) }
+    assert deliveries(one) == 0u64
+    assert deliveries(two) == 2u64
+    broker.close()
+    one.release()
+    two.release()
+    other.release()
+}
+
+test "shared: a member who is away is passed over, and retained messages are not replayed" {
+    let broker = Broker.new(Config {})
+    let one = inbox()
+    let two = inbox()
+    let kept = publication("t", [9u8], 0u8, true)
+    let sent = try { let _f = broker.publish(kept)?; true } catch { blood_mqtt.codec.CodecError { fault } => false }
+    assert sent
+    let a = broker.connect(connecting("a", false), one.sink()) ?? 0u64
+    let b = broker.connect(connecting("b", false), two.sink()) ?? 0u64
+    skip(one)
+    skip(two)
+    assert broker.subscribe(a, 1u16, wanting("$$share/g/t", 1u8)).is_some()
+    assert broker.subscribe(b, 1u16, wanting("$$share/g/t", 1u8)).is_some()
+    skip(one)
+    skip(two)
+    assert take(one).is_none()
+    broker.drop_connection(a)
+    for n in 0u64..3u64 { say_to(mut broker, "t", 1u8) }
+    assert deliveries(two) == 3u64
+    broker.close()
+    one.release()
+    two.release()
+}
+
+test "shared: a filter without a group or a topic is refused" {
+    for filter in ["$$share/g", "$$share//t", "$$share/+/t", "$$share/g/"] {
+        assert share_name(filter).is_none()
+    }
+    let .Some(found) = share_name("$$share/g/a/+/#") else { assert false }
+    assert found.group == "g" && found.filter == "a/+/#"
+}
+
+// ---- subscription id ----
+//
+// 5.0 Subscription Identifiers. Run: blood test -k "subscription identifiers"
+
+fn naming(identifier: u64) -> blood_mqtt.codec.Extras {
+    blood_mqtt.codec.Extras {
+        properties: [blood_mqtt.codec.Property.SubscriptionIdentifier { value: identifier }],
+    }
+}
+
+fn subscribed(mut b: Broker, conn: u64, filter: str, qos: u8, identifier: u64, inbox: std.sync.Channel<Vec<u8>>) {
+    let extras = if identifier == 0u64 { blood_mqtt.codec.Extras {} } else { naming(identifier) }
+    assert b.subscribe_as(conn, 1u16, wanting(filter, qos), extras).is_some()
+    let _suback = take5(inbox)
+}
+
+/// The identifiers on the next PUBLISH, smallest first.
+fn named(inbox: std.sync.Channel<Vec<u8>>) -> Vec<u64> {
+    let .Some(publish) = publish_on(inbox) else { assert false }
+    let found = blood_mqtt.codec.subscription_identifiers(publish.properties.view_of())
+    if found.len() == 2u64 && found[0u64] > found[1u64] { return [found[1u64], found[0u64]] }
+    found
+}
+
+test "subscription identifiers: each client gets those of its matching filters" {
+    let broker = Broker.new(Config {})
+    let a: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let b: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let one = join(mut broker, connecting("one", true), a)
+    let two = join(mut broker, connecting("two", true), b)
+    subscribed(mut broker, one, "t/#", 0u8, 7u64, a)
+    subscribed(mut broker, one, "t/x", 1u8, 300000u64, a)
+    subscribed(mut broker, two, "t/x", 0u8, 0u64, b)
+    put(mut broker, message("t/x", []))
+    let both = named(a)
+    assert both.len() == 2u64 && both[0u64] == 7u64 && both[1u64] == 300000u64
+    assert named(b).is_empty()
+    // Subscribing again without one takes it away.
+    subscribed(mut broker, one, "t/x", 1u8, 0u64, a)
+    put(mut broker, message("t/x", []))
+    let left = named(a)
+    assert left.len() == 1u64 && left[0u64] == 7u64
+    let _second = named(b)
+    Broker.close(move broker)
+    std.sync.Channel.release(move a)
+    std.sync.Channel.release(move b)
+}
+
+test "subscription identifiers: shared picks and retained replays carry their own" {
+    let broker = Broker.new(Config {})
+    let a: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let one = join(mut broker, connecting("one", true), a)
+    let kept = publication("r", [1u8], 0u8, true)
+    put(mut broker, kept)
+    subscribed(mut broker, one, "r", 0u8, 4u64, a)
+    let replayed = named(a)
+    assert replayed.len() == 1u64 && replayed[0u64] == 4u64
+    subscribed(mut broker, one, "$$share/g/s", 0u8, 9u64, a)
+    subscribed(mut broker, one, "s", 0u8, 2u64, a)
+    put(mut broker, message("s", []))
+    // One copy for each subscription kind, each with its own.
+    let first = named(a)
+    let second = named(a)
+    assert first.len() == 1u64 && second.len() == 1u64
+    assert first[0u64] + second[0u64] == 11u64
+    Broker.close(move broker)
+    std.sync.Channel.release(move a)
+}
+
+test "subscription identifiers: they survive a snapshot" {
+    let broker = Broker.new(Config {})
+    let a: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let lasting = connecting("keeper", false)
+    lasting.properties = [blood_mqtt.codec.Property.SessionExpiry { seconds: 600u32 }]
+    let conn = join(mut broker, lasting, a)
+    subscribed(mut broker, conn, "t", 1u8, 12u64, a)
+    subscribed(mut broker, conn, "u", 1u8, 0u64, a)
+    let now = std.perf.now_ns()
+    let saved = broker.snapshot(now, 1_000u64 * SECOND_NS)
+    Broker.close(move broker)
+    let again = Broker.new(Config {})
+    let restored = try { again.restore(saved.view_of(), now, 1_000u64 * SECOND_NS)?; true } catch {
+        std.Malformed { at } => false,
+    }
+    assert restored
+    let back: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let resumed = connecting("keeper", false)
+    resumed.properties = [blood_mqtt.codec.Property.SessionExpiry { seconds: 600u32 }]
+    let _conn = join(mut again, resumed, back)
+    put(mut again, message("t", []))
+    let found = named(back)
+    assert found.len() == 1u64 && found[0u64] == 12u64
+    put(mut again, message("u", []))
+    assert named(back).is_empty()
+    Broker.close(move again)
+    std.sync.Channel.release(move a)
+    std.sync.Channel.release(move back)
+}
+
+// ---- topic alias ----
+//
+// Topic aliases. Run: blood test -k "topic alias"
+
+fn under_alias(topic: str, alias: u16) -> blood_mqtt.codec.Packet {
+    let publish = publication(topic, [1u8], 0u8, false)
+    publish.properties = [blood_mqtt.codec.Property.TopicAlias { value: alias }]
+    blood_mqtt.codec.Packet.Publish { publish: move publish }
+}
+
+test "topic alias: stands for the topic set on the same connection" {
+    let broker = Broker.new(Config {})
+    let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let conn = join(mut broker, connecting("p", true), inbox)
+    assert broker.subscribe(conn, 1u16, wanting("a/b", 0u8)).is_some()
+    let _suback = take5(inbox)
+    for topic in ["a/b", ""] {
+        assert broker.handle_as(conn, under_alias(topic, 3u16), blood_mqtt.codec.Extras {}) is .Continue
+        let .Some(got) = publish_on(inbox) else { assert false }
+        // The subscriber is told the name, not the alias.
+        assert got.topic == "a/b" && got.properties.is_empty()
+    }
+    Broker.close(move broker)
+    std.sync.Channel.release(move inbox)
+}
+
+test "topic alias: unknown, zero-capacity or out of range ends the connection" {
+    for bad in [(9u16, blood_mqtt.codec.REASON_PROTOCOL_ERROR), (17u16, blood_mqtt.codec.REASON_TOPIC_ALIAS_INVALID)] {
+        let broker = Broker.new(Config {})
+        let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+        let conn = join(mut broker, connecting("p", true), inbox)
+        let (alias, reason) = bad
+        assert broker.handle_as(conn, under_alias("", alias), blood_mqtt.codec.Extras {}) is .Violation
+        assert reason_of(inbox) == .Some(reason)
+        Broker.close(move broker)
+        std.sync.Channel.release(move inbox)
+    }
+}
+
+test "topic alias: a new connection starts with none" {
+    let broker = Broker.new(Config {})
+    let first: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let conn = join(mut broker, connecting("p", false), first)
+    assert broker.handle_as(conn, under_alias("t", 1u16), blood_mqtt.codec.Extras {}) is .Continue
+    broker.drop_connection(conn)
+    let second: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let back = join(mut broker, connecting("p", false), second)
+    assert broker.handle_as(back, under_alias("", 1u16), blood_mqtt.codec.Extras {}) is .Violation
+    Broker.close(move broker)
+    std.sync.Channel.release(move first)
+    std.sync.Channel.release(move second)
+}

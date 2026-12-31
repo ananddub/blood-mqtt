@@ -215,3 +215,107 @@ test "mqtt 3.1.1: client mock: an untracked PUBLISH and QoS 3 are refused" {
         assert scripted([move qos3]).end is .Protocol
     }
 }
+
+// ---- mqtt311 client tcp ----
+//
+// MQTT 3.1.1 client over loopback TCP.
+
+test "mqtt 3.1.1: client tcp: publish both ways, then a clean stop" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let got = tcp_session(Script.Exchange, 0u16, [qos1("a/b")])?
+        assert got.broker_ok
+        assert got.end is .Stopped
+        assert got.unacked == 0u64
+        // CONNACK, PUBACK and the broker's PUBLISH.
+        assert got.inbox == 3u64
+    }
+}
+
+test "mqtt 3.1.1: client tcp: PINGREQ keeps an idle session alive" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let got = tcp_session(Script.AnswerPings, 1u16, [])?
+        assert got.broker_ok
+        assert got.end is .Stopped
+        // PINGRESP is not passed on.
+        assert got.inbox == 1u64
+    }
+}
+
+test "mqtt 3.1.1: client tcp: a broker that ignores PINGREQ is dropped" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let got = tcp_session(Script.IgnorePings, 1u16, [])?
+        assert got.broker_ok
+        assert got.end is .KeepAliveExpired
+    }
+}
+
+test "mqtt 3.1.1: client tcp: broker hangs up" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let got = tcp_session(Script.HangUp, 60u16, [])?
+        assert got.broker_ok
+        assert got.end is .Closed
+    }
+}
+
+test "mqtt 3.1.1: client tcp: unsupported packet from the broker" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let got = tcp_session(Script.SendGarbage, 60u16, [])?
+        assert got.broker_ok
+        assert got.end is .Protocol
+    }
+}
+
+test "mqtt 3.1.1: client tcp: refused CONNECT and no CONNACK" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let refused = tcp_session(Script.Refuse, 60u16, [])?
+        assert refused.broker_ok
+        assert refused.end is .Refused
+        let silent = tcp_session(Script.Silent, 60u16, [])?
+        assert silent.broker_ok
+        assert silent.end is .ConnectTimeout
+    }
+}
+
+// ---- keepalive ----
+//
+// Keep-alive timing, for every protocol version.
+
+/// Writes and pongs are totals, as the session counts them.
+fn is_idle(a: Action) -> bool { match a { Action.Idle => true, _ => false } }
+
+fn is_ping(a: Action) -> bool { match a { Action.Ping => true, _ => false } }
+
+fn is_expired(a: Action) -> bool { match a { Action.Expired => true, _ => false } }
+
+test "client keep-alive: tick is half the interval, 0 is off" {
+    assert tick_ns(0u16) == 0u64
+    assert tick_ns(1u16) == 500_000_000u64
+    assert tick_ns(60u16) == 30_000_000_000u64
+}
+
+test "client keep-alive: pings only when nothing was written" {
+    let k = KeepAlive {}
+    // Something was written since the last tick, so no ping.
+    assert is_idle(KeepAlive.tick(mut k, 1u64, 0u64, false))
+    assert is_idle(KeepAlive.tick(mut k, 2u64, 0u64, false))
+    assert is_ping(KeepAlive.tick(mut k, 2u64, 0u64, false))
+    // The PINGREQ itself counts as a write, and PINGRESP arrived.
+    assert is_idle(KeepAlive.tick(mut k, 3u64, 1u64, false))
+    assert is_ping(KeepAlive.tick(mut k, 3u64, 1u64, false))
+}
+
+test "client keep-alive: an unanswered ping expires after two ticks" {
+    let k = KeepAlive {}
+    assert is_ping(KeepAlive.tick(mut k, 0u64, 0u64, false))
+    assert is_idle(KeepAlive.tick(mut k, 1u64, 0u64, false))
+    // Other traffic does not stand in for PINGRESP.
+    assert is_expired(KeepAlive.tick(mut k, 9u64, 0u64, false))
+}
+
+test "client keep-alive: a blocked reader does not expire" {
+    let k = KeepAlive {}
+    assert is_ping(KeepAlive.tick(mut k, 0u64, 0u64, false))
+    for i in 0u64..5u64 { assert is_idle(KeepAlive.tick(mut k, 1u64, 0u64, true)) }
+    assert is_idle(KeepAlive.tick(mut k, 1u64, 0u64, false))
+    assert is_expired(KeepAlive.tick(mut k, 1u64, 0u64, false))
+}

@@ -286,3 +286,245 @@ test "mqtt 3.1.1: server tcp: more pipelined QoS 1 publishes than the queue hold
         against_server(Config {}, ServerOptions { queue: 8u64 }, Scenario.Pipeline { count: 500u16 })
     }
 }
+
+// ---- shard ----
+//
+// The sharded server over loopback TCP. Run: blood test -k "server shards"
+
+/// Connects `count` subscribers and holds them all, then publishes once and
+/// expects every one of them to get it. The kernel places each connection on a
+/// shard, so with many of them the message has to cross shards.
+fn broadcast_across(port: u16, count: u64, left: u64) needs { std.sys.Net } fails { blood_mqtt.transport.TransportError } {
+    let fd = blood_mqtt.transport.dial(std.sys.SocketAddr.localhost(port), .None)?
+    provide { blood_mqtt.transport.TcpTransport(move fd) } {
+        let inbox = blood_mqtt.transport.Inbox.new()
+        if left == 0u64 {
+            say(blood_mqtt.codec.Packet.Connect { connect: hello_from("publisher", 0u16) })
+            assert accepted(mut inbox)
+            let publish = publication("news", [7u8], 1u8, false)
+            say(blood_mqtt.codec.Packet.Publish { publish })
+            assert receive(mut inbox) is .Some(_) // PUBACK
+            return
+        }
+        say(blood_mqtt.codec.Packet.Connect { connect: hello_from("sub-$left", 0u16) })
+        assert accepted(mut inbox)
+        let qos: u8 = (left % 2u64).to_u8()
+        say(blood_mqtt.codec.Packet.Subscribe { packet_id: 1u16, subscriptions: wanting("news", qos) })
+        assert receive(mut inbox) is .Some(_) // SUBACK
+        broadcast_across(port, count, left - 1u64)?
+        match receive(mut inbox) {
+            .Some(packet) => match packet {
+                blood_mqtt.codec.Packet.Publish { publish } => {
+                    assert publish.topic == "news" && publish.qos == qos
+                    if qos == 1u8 { say(blood_mqtt.codec.Packet.Puback { packet_id: publish.packet_id }) }
+                }
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+    }
+}
+
+/// Connects the same client id again and again: each takes over from the last,
+/// whichever shard that one is on, and the last one's socket is closed.
+fn take_over_in_turn(port: u16, left: u64) needs { std.sys.Net } fails { blood_mqtt.transport.TransportError } {
+    let fd = blood_mqtt.transport.dial(std.sys.SocketAddr.localhost(port), .None)?
+    provide { blood_mqtt.transport.TcpTransport(move fd) } {
+        let inbox = blood_mqtt.transport.Inbox.new()
+        say(blood_mqtt.codec.Packet.Connect { connect: hello_from("one", 0u16) })
+        assert accepted(mut inbox)
+        if left == 0u64 { return }
+        take_over_in_turn(port, left - 1u64)?
+        assert receive(mut inbox) is .None
+    }
+}
+
+@derive(Copy)
+enum ShardScenario {
+    FanOut { count: u64 },
+    TakeOver { times: u64 },
+}
+
+fn play_sharded(scenario: ShardScenario, port: u16) -> bool needs { std.sys.Net } {
+    try {
+        match scenario {
+            ShardScenario.FanOut { count } => broadcast_across(port, count, count)?,
+            ShardScenario.TakeOver { times } => take_over_in_turn(port, times)?,
+        }
+        true
+    } catch {
+        blood_mqtt.transport.TransportError.Closed
+        | blood_mqtt.transport.TransportError.Truncated
+        | blood_mqtt.transport.TransportError.TimedOut
+        | blood_mqtt.transport.TransportError.Failed { .. } => false,
+    }
+}
+
+/// `against_server` for a sharded server.
+fn against_shards(config: ShardConfig, scenario: ShardScenario) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs } {
+    try {
+        let listeners = listen_shards(std.sys.SocketAddr.localhost(0u16), shard_count(config))?
+        defer close_listeners(move listeners)
+        let port = std.sys.Net.local_port(Vec.view_linear(listeners)[0u64])?
+        let broker = std.sync.Mutex.new(Broker.new(Config {}))
+        let stop = std.tasks.CancelSource.new()
+        scope {
+            let server = fork { serve_sharded(Vec.view_linear(listeners), broker, config, stop) }
+            let passed = play_sharded(scenario, port)
+            std.tasks.CancelSource.cancel(stop)
+            std.tasks.Task.join_ok(move server)
+            assert passed
+        }
+        std.tasks.CancelSource.close(move stop)
+        Broker.close(std.sync.Mutex.into_inner(move broker))
+    } catch {
+        std.sys.IoError { path, kind } => { assert false }
+    }
+}
+
+test "server shards: the count follows the config and never passes max_connections" {
+    provide { std.tasks.PoolTasks } {
+        assert shard_count(ShardConfig { shards: 3u64 }) == 3u64
+        assert shard_count(ShardConfig {}) >= 1u64
+        let small = ShardConfig { shards: 8u64, options: ServerOptions { max_connections: 2u64 } }
+        assert shard_count(small) == 2u64
+        let none = ShardConfig { shards: 8u64, options: ServerOptions { max_connections: 0u64 } }
+        assert shard_count(none) == 1u64
+    }
+}
+
+test "server shards: max_connections is divided among the shards" {
+    let options = ServerOptions { max_connections: 10u64, queue: 7u64 }
+    let total = 0u64
+    for i in 0u64..4u64 {
+        let part = shard_options(options, 4u64, i)
+        assert part.queue == 7u64
+        assert part.max_connections == 2u64 || part.max_connections == 3u64
+        total = total + part.max_connections
+    }
+    assert total == 10u64
+}
+
+test "server shards: listeners share one port" {
+    provide { std.sys.Net.Live } {
+        try {
+            let listeners = listen_shards(std.sys.SocketAddr.localhost(0u16), 3u64)?
+            defer close_listeners(move listeners)
+            let all = Vec.view_linear(listeners)
+            assert all.len() == 3u64
+            let port = std.sys.Net.local_port(all[0u64])?
+            assert port != 0u16
+            for i in 1u64..all.len() {
+                assert std.sys.Net.local_port(all[i])? == port
+            }
+        } catch {
+            std.sys.IoError { path, kind } => { assert false }
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "server shards: one publish reaches subscribers on every shard" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
+        against_shards(ShardConfig { shards: 4u64 }, ShardScenario.FanOut { count: 48u64 })
+    }
+}
+
+@timeout(ms: 30000)
+test "server shards: takeover closes the old connection across shards" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
+        against_shards(ShardConfig { shards: 4u64 }, ShardScenario.TakeOver { times: 16u64 })
+    }
+}
+
+// ---- edge ----
+//
+// The peer address the broker is told. Run: blood test -k "peer address"
+
+/// Connects to `port` of `host`, and returns this end's port and the address
+/// the broker holds for the connection once CONNACK is back.
+fn seen_as(host: std.sys.SocketAddr, broker: std.sync.Mutex<Broker>) -> (u16, Option<std.sys.SocketAddr>)
+    needs { std.sys.Net }
+{
+    try {
+        let fd = std.sys.Net.connect(host, .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        // CONNECT, 3.1.1, clean session, client "p".
+        std.sys.Net.send(fd, [0x10u8, 13u8, 0u8, 4u8, 77u8, 81u8, 84u8, 84u8, 4u8, 2u8, 0u8, 60u8, 0u8, 1u8, 112u8])?
+        let answer = std.bytes.Bytes.new()
+        while answer.len() < 4u64 {
+            if std.sys.Net.recv_upto(fd, mut answer, 4u64)? == 0u64 { break }
+        }
+        let peer: Option<std.sys.SocketAddr> = .None
+        for conn in 0u64..4u64 {
+            let held = broker.with { b => b.peer_of(conn) }
+            if held is .Some(found) { peer = .Some(found) }
+        }
+        (std.sys.Net.local_port(fd)?, peer)
+    } catch {
+        std.sys.IoError { path, kind } => return (0u16, .None),
+    }
+}
+
+@timeout(ms: 30000)
+test "peer address: the broker holds the client's own, over IPv4 and IPv6" {
+    provide { std.sys.Host, std.tasks.PoolTasks, blood_mqtt.transport.OpenSsl, Sockets } {
+        let loopbacks: Vec<std.sys.SocketAddr> = [
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.parse("::1")?, port: 0u16 },
+        ]
+        for n in 0u64..loopbacks.len() {
+            let listener = std.sys.Net.listen(loopbacks[n], std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let at = loopbacks[n].with_port(std.sys.Net.local_port(listener)?)
+            let rest: Vec<std.os.Fd> = Vec.new_linear()
+            defer close_listeners(move rest)
+            let none: Vec<blood_mqtt.transport.TlsContext> = Vec.new_linear()
+            let wires: Vec<Wire> = [Wire.Tcp]
+            let origins: Vec<str> = Vec.new()
+            let broker = std.sync.Mutex.new(Broker.new(Config {}))
+            let stop = std.tasks.CancelSource.new()
+            scope {
+                let server = fork {
+                    serve_wires(listener, Vec.view_linear(rest), wires.view_of(), Vec.view_linear(none), origins.view_of(), broker, ServerOptions {}, stop)
+                }
+                let (port, peer) = seen_as(at, broker)
+                std.tasks.CancelSource.cancel(stop)
+                std.tasks.Task.join_ok(move server)
+                assert port != 0u16 && peer == .Some(loopbacks[n].with_port(port))
+            }
+            std.tasks.CancelSource.close(move stop)
+            Broker.close(std.sync.Mutex.into_inner(move broker))
+            Vec.drain_with(move none) { move context => blood_mqtt.transport.TlsContext.free(move context) }
+        }
+    }
+}
+
+// ---- timers ----
+
+test "timers: an id comes up once its tick is reached, and not before" {
+    let timers = Timers.new(10u64)
+    let armed = timers.arm(7u64, 0u64, 100u64, 0u64)
+    assert armed == 10u64
+    // Filing it later changes nothing.
+    assert timers.arm(7u64, armed, 500u64, 0u64) == armed
+    let out: Vec<Due> = Vec.new()
+    timers.take(99u64, mut out)
+    assert out.is_empty()
+    timers.take(100u64, mut out)
+    assert out.len() == 1u64 && out[0u64].id == 7u64 && out[0u64].tick == armed
+    out.clear()
+    // Filed under the tick just taken: up again on the next call.
+    let again = timers.arm(7u64, 0u64, 0u64, 100u64)
+    timers.take(100u64, mut out)
+    assert out.len() == 1u64 && out[0u64].tick == again
+}
+
+test "timers: a far deadline is filed at the horizon, and a long gap takes all" {
+    let timers = Timers.new(10u64)
+    assert timers.arm(1u64, 0u64, std.u64.MAX, 0u64) == HORIZON_NS / 10u64
+    let _two = timers.arm(2u64, 0u64, 50u64, 0u64)
+    let out: Vec<Due> = Vec.new()
+    timers.take(2u64 * HORIZON_NS, mut out)
+    assert out.len() == 2u64
+}

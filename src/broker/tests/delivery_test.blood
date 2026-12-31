@@ -164,3 +164,189 @@ test "mqtt 5.0: broker: a NO_LOCAL publisher does not share cached targets" {
     broker.close()
     own.release()
 }
+
+// ---- caps ----
+//
+// Byte caps, the client id and retained topic indexes, and per-shard ready lists.
+
+/// A subscriber to `q` at QoS 1 that reads and acknowledges nothing by itself.
+fn holding(mut b: Broker, client_id: str, out: std.sync.Channel<Vec<u8>>) -> u64 {
+    let conn = join(mut b, connecting(client_id, false), out)
+    let _codes = b.subscribe(conn, 1u16, wanting("q", 1u8))
+    skip(out)
+    conn
+}
+
+test "broker: a session holds no more QoS 1 bytes than max_session_bytes" {
+    let out = inbox()
+    // Each message weighs 2: a one byte topic and a one byte payload.
+    let broker = Broker.new(Config { max_inflight: 1u64, max_session_bytes: 5u64 })
+    let conn = holding(mut broker, "s", out)
+
+    for number in 1u8..4u8 { put(mut broker, numbered(number)) }
+    assert broker.sessions[0u64].bytes == 4u64 && broker.qos1_bytes == 4u64
+    assert broker.sessions[0u64].queued.len() == 1u64
+
+    // An acknowledgement gives the room back.
+    let .Some(first) = publish_on(out) else { assert false }
+    let _next = broker.handle(conn, blood_mqtt.codec.Packet.Puback { packet_id: first.packet_id })
+    assert broker.qos1_bytes == 2u64
+    put(mut broker, numbered(4u8))
+    assert broker.qos1_bytes == 4u64
+
+    // A session that ends gives back all it held.
+    broker.disconnect(conn)
+    let again = join(mut broker, connecting("s", true), out)
+    assert broker.qos1_bytes == 0u64
+    broker.disconnect(again)
+    broker.close()
+    out.release()
+}
+
+test "broker: all sessions together hold no more than max_qos1_bytes" {
+    let one = inbox()
+    let two = inbox()
+    let broker = Broker.new(Config { max_qos1_bytes: 6u64 })
+    let _first = holding(mut broker, "one", one)
+    let _second = holding(mut broker, "two", two)
+
+    put(mut broker, numbered(1u8))
+    put(mut broker, numbered(2u8))
+    assert broker.qos1_bytes == 6u64
+    assert broker.sessions[0u64].bytes + broker.sessions[1u64].bytes == 6u64
+    broker.close()
+    one.release()
+    two.release()
+}
+
+test "broker: retained messages stay within max_retained_bytes" {
+    let broker = Broker.new(Config { max_retained_bytes: 8u64 })
+    retain_message(mut broker, publication("a", [1u8, 2u8], 0u8, true), 0u64)
+    retain_message(mut broker, publication("b", [1u8, 2u8], 0u8, true), 0u64)
+    assert broker.retained_bytes == 6u64 && broker.retained.len() == 2u64
+
+    // No room for a third.
+    retain_message(mut broker, publication("c", [1u8, 2u8], 0u8, true), 0u64)
+    assert broker.retained_bytes == 6u64 && broker.retained.len() == 2u64
+
+    // A replacement that does not fit deletes what it replaces.
+    retain_message(mut broker, publication("a", [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8], 0u8, true), 0u64)
+    assert broker.retained_bytes == 3u64 && broker.retained.len() == 1u64
+
+    let nothing: Vec<u8> = Vec.new()
+    retain_message(mut broker, publication("b", nothing.view_of(), 0u8, true), 0u64)
+    assert broker.retained_bytes == 0u64 && broker.retained.is_empty()
+    broker.close()
+}
+
+test "broker: an exact filter finds its retained message after another is deleted" {
+    let out = inbox()
+    let broker = Broker.new(Config {})
+    put(mut broker, publication("a", [1u8], 0u8, true))
+    put(mut broker, publication("b", [2u8], 0u8, true))
+    put(mut broker, publication("c", [3u8], 0u8, true))
+    let nothing: Vec<u8> = Vec.new()
+    put(mut broker, publication("a", nothing.view_of(), 0u8, true))
+
+    let conn = join(mut broker, connecting("s", true), out)
+    let _codes = broker.subscribe(conn, 1u16, wanting("c", 0u8))
+    skip(out)
+    let .Some(found) = publish_on(out) else { assert false }
+    assert found.topic == "c" && found.payload[0u64] == 3u8
+    assert out.len() == 0u64
+    broker.close()
+    out.release()
+}
+
+test "broker: the client id index follows sessions as they come and go" {
+    let one = inbox()
+    let two = inbox()
+    let broker = Broker.new(Config {})
+    let first = join(mut broker, connecting("one", true), one)
+    // A 3.1.1 session that is kept after its connection.
+    let second = broker.connect(connecting("two", false), two.sink()) ?? 0u64
+    assert session_named(broker, "one") == .Some(0u64) && session_named(broker, "two") == .Some(1u64)
+
+    // The second moves into the first's place.
+    broker.disconnect(first)
+    assert session_named(broker, "one").is_none() && session_named(broker, "two") == .Some(0u64)
+
+    broker.disconnect(second)
+    assert session_named(broker, "two") == .Some(0u64)
+    broker.close()
+    one.release()
+    two.release()
+}
+
+test "broker: each event loop is told only of its own connections" {
+    let one = inbox()
+    let two = inbox()
+    let broker = Broker.new(Config {})
+    watch_shards(mut broker, true, 2u64)
+    join_on(mut broker, 0u64)
+    let first = join(mut broker, connecting("one", true), one)
+    join_on(mut broker, 1u64)
+    let second = join(mut broker, connecting("two", true), two)
+    let _a = broker.subscribe(first, 1u16, wanting("t", 0u8))
+    let _b = broker.subscribe(second, 1u16, wanting("t", 0u8))
+
+    let ready: Vec<u64> = Vec.new()
+    take_ready_of(mut broker, 0u64, mut ready)
+    assert ready.len() == 1u64 && ready[0u64] == first
+    ready.clear()
+    take_ready_of(mut broker, 1u64, mut ready)
+    assert ready.len() == 1u64 && ready[0u64] == second
+
+    // Shard 0 publishes: it wakes shard 1, once, and not itself.
+    let wakes: Vec<u64> = Vec.new()
+    take_wakes(mut broker, 0u64, mut wakes)
+    wakes.clear()
+    put(mut broker, publication("t", [1u8], 0u8, false))
+    take_wakes(mut broker, 0u64, mut wakes)
+    assert wakes.len() == 1u64 && wakes[0u64] == 1u64
+    wakes.clear()
+    put(mut broker, publication("t", [2u8], 0u8, false))
+    take_wakes(mut broker, 0u64, mut wakes)
+    assert wakes.is_empty()
+
+    // Letting a connection go is news for its loop alone.
+    ready.clear()
+    take_ready_of(mut broker, 0u64, mut ready)
+    take_ready_of(mut broker, 1u64, mut ready)
+    ready.clear()
+    broker.disconnect(second)
+    assert !has_ready(broker, 0u64) && has_ready(broker, 1u64)
+    broker.close()
+    one.release()
+    two.release()
+}
+
+test "broker qos 0: a batch's only subscriber gets the same bytes, within its limit" {
+    let out = inbox()
+    let small = inbox()
+    let broker = Broker.new(Config {})
+    let conn = join(mut broker, connecting("one", true), out)
+    let limited = connecting("small", true)
+    limited.properties.push(blood_mqtt.codec.Property.MaximumPacketSize { value: 5u32 })
+    let tight = join(mut broker, limited, small)
+    let _a = broker.subscribe(conn, 1u16, wanting("t", 0u8))
+    let _b = broker.subscribe(tight, 1u16, wanting("u", 0u8))
+    skip(out)
+    skip(small)
+
+    broker.begin_batch()
+    put(mut broker, publication("t", [1u8], 0u8, false))
+    put(mut broker, publication("u", [1u8], 0u8, false))
+    broker.end_batch()
+
+    assert small.len() == 0u64
+    // 5.0: header, length, topic, no properties, payload.
+    let same = match out.try_recv() {
+        .Ok(wire) => std.bytes.eq(wire, [0x30u8, 5u8, 0u8, 1u8, 0x74u8, 0u8, 1u8]),
+        .Err(e) => false,
+    }
+    assert same
+    broker.close()
+    out.release()
+    small.release()
+}

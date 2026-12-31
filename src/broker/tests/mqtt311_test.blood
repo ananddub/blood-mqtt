@@ -205,3 +205,140 @@ test "mqtt 3.1.1: broker: publish rejects a bad topic and QoS 3" {
     assert wildcard && qos3
     broker.close()
 }
+
+// ---- mqtt311 broker session ----
+//
+// MQTT 3.1.1 broker: what a session keeps: queued and unacknowledged messages.
+
+test "mqtt 3.1.1: broker persistent session: queued while away, resumed, then cleared" {
+    let before = inbox()
+    let after = inbox()
+    let fresh = inbox()
+    let broker = Broker.new(Config { max_queued: 2u64, max_inflight: 1u64 })
+    let conn = broker.connect(connecting("p", false), before.sink()) ?? 0u64
+    skip(before)
+    let _codes = broker.subscribe(conn, 1u16, wanting("q/#", 1u8))
+    skip(before)
+    broker.disconnect(conn)
+    assert broker.session_count() == 1u64 && broker.connection_count() == 0u64
+
+    let ok = try {
+        let one = broker.publish(publication("q/1", [1u8], 1u8, false))?
+        let two = broker.publish(publication("q/2", [2u8], 1u8, false))?
+        let full = broker.publish(publication("q/3", [3u8], 1u8, false))?
+        let zero = broker.publish(publication("q/0", [0u8], 0u8, false))?
+        one.queued == 1u64 && two.queued == 1u64 && full.dropped == 1u64
+            && zero.queued == 0u64 && zero.dropped == 0u64
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => false,
+    }
+    assert ok
+
+    let back = broker.connect(connecting("p", false), after.sink()) ?? 0u64
+    assert connack_is(after, true, 0u8)
+    // The window is one message: the second follows the first PUBACK.
+    let first = publish_is(after, "q/1", 1u8, false, false) ?? 0u16
+    assert first != 0u16 && after.len() == 0u64
+    assert broker.handle(back, blood_mqtt.codec.Packet.Puback { packet_id: first }) is .Continue
+    assert publish_is(after, "q/2", 1u8, false, false) is .Some(_)
+
+    broker.disconnect(back)
+    let _clean = broker.connect(connecting("p", true), fresh.sink())
+    assert connack_is(fresh, false, 0u8)
+    assert fresh.len() == 0u64
+    broker.close()
+    before.release()
+    after.release()
+    fresh.release()
+}
+
+test "mqtt 3.1.1: broker qos 1: redelivery with DUP until PUBACK, also after reconnect" {
+    let before = inbox()
+    let after = inbox()
+    let broker = Broker.new(Config { retry_ns: 1_000_000_000_000u64 })
+    let conn = broker.connect(connecting("p", false), before.sink()) ?? 0u64
+    skip(before)
+    let _codes = broker.subscribe(conn, 1u16, wanting("q", 1u8))
+    skip(before)
+    let sent = try {
+        let _one = broker.publish(publication("q", [1u8], 1u8, false))?
+        true
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => false,
+    }
+    assert sent
+    let id = publish_is(before, "q", 1u8, false, false) ?? 0u16
+
+    assert broker.redeliver(std.perf.now_ns()) == 0u64
+    let later = std.perf.now_ns() + 2_000_000_000_000u64
+    assert broker.redeliver(later) == 1u64
+    assert publish_is(before, "q", 1u8, false, true) == .Some(id)
+
+    broker.drop_connection(conn)
+    let back = broker.connect(connecting("p", false), after.sink()) ?? 0u64
+    assert connack_is(after, true, 0u8)
+    assert publish_is(after, "q", 1u8, false, true) == .Some(id)
+    let _ack = broker.handle(back, blood_mqtt.codec.Packet.Puback { packet_id: id })
+    assert broker.redeliver(later + 2_000_000_000_000u64) == 0u64
+    broker.close()
+    before.release()
+    after.release()
+}
+
+/// Every packet of one queued write, as QoS 0 payload bytes; 255 for any other.
+fn payloads(inbox: std.sync.Channel<Vec<u8>>) -> Vec<u8> {
+    let seen: Vec<u8> = Vec.new()
+    let .Ok(wire) = inbox.try_recv() else { return seen }
+    let at = 0u64
+    while at < wire.len() {
+        try {
+            match blood_mqtt.codec.decode(wire.view_of()[at..wire.len()], 4096u64)? {
+                blood_mqtt.codec.Decoded.NeedMore => { break }
+                blood_mqtt.codec.Decoded.Complete { packet, used } => {
+                    at = at + used
+                    match packet {
+                        blood_mqtt.codec.Packet.Publish { publish } => seen.push(publish.payload[0u64]),
+                        _ => seen.push(255u8),
+                    }
+                }
+            }
+        } catch {
+            blood_mqtt.codec.CodecError { fault } => { break }
+        }
+    }
+    seen
+}
+
+test "mqtt 3.1.1: broker batch: QoS 0 messages share one write and keep their order" {
+    let broker = Broker.new(Config {})
+    let publisher_inbox = inbox()
+    let subscriber_inbox = std.sync.Channel.new<Vec<u8>>(4u64)
+    let publisher = broker.connect(connecting("p", true), publisher_inbox.sink()) ?? 0u64
+    let subscriber = broker.connect(connecting("s", true), subscriber_inbox.sink()) ?? 0u64
+    let _codes = broker.subscribe(subscriber, 1u16, wanting("t", 0u8))
+    skip(subscriber_inbox) // CONNACK
+    skip(subscriber_inbox) // SUBACK
+
+    // Far more messages than the queue has places.
+    broker.begin_batch()
+    for n in 0u64..10u64 {
+        let packet = blood_mqtt.codec.Packet.Publish { publish: publication("t", [n.to_u8()], 0u8, false) }
+        assert broker.handle(publisher, packet) is .Continue
+    }
+    assert subscriber_inbox.len() == 0u64
+    // A packet that is not gathered goes after those that are.
+    assert broker.handle(subscriber, blood_mqtt.codec.Packet.Pingreq) is .Continue
+    let packet = blood_mqtt.codec.Packet.Publish { publish: publication("t", [10u8], 0u8, false) }
+    assert broker.handle(publisher, packet) is .Continue
+    broker.end_batch()
+
+    assert payloads(subscriber_inbox).len() == 10u64
+    assert payloads(subscriber_inbox)[0u64] == 255u8
+    let last = payloads(subscriber_inbox)
+    assert last.len() == 1u64 && last[0u64] == 10u8
+    broker.disconnect(publisher)
+    broker.disconnect(subscriber)
+    broker.close()
+    std.sync.Channel.release(move publisher_inbox)
+    std.sync.Channel.release(move subscriber_inbox)
+}

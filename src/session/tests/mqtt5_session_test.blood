@@ -62,3 +62,120 @@ test "mqtt 5.0: session qos 1: an abandoned message keeps its properties" {
     }
     discard(move s)
 }
+
+// ---- mqtt5 qos2 session ----
+//
+// Tests for what QoS 2 adds in 5.0: properties and reason codes.
+//
+// Run: blood test -k qos
+
+fn send_exactly_once5(mut s: MqttSession) -> AwaitingPubrec {
+    let properties: Vec<blood_mqtt.codec.Property> = Vec.new()
+    properties.push(blood_mqtt.codec.Property.PayloadFormat { value: 1u8 })
+    let sent = try { publish_exactly_once(mut s, "t", [0x68u8], false, properties.view_of())? } catch {
+        SessionError { fault } => { assert false }
+        blood_mqtt.codec.CodecError { fault } => { assert false }
+    }
+    let SentExactlyOnce { wire, pending } = sent
+    assert std.bytes.eq(wire, [0x34u8, 9u8, 0u8, 1u8, 0x74u8, 0u8, 1u8, 2u8, 0x01u8, 1u8, 0x68u8])
+    pending
+}
+
+test "mqtt 5.0: session qos 2: the handshake completes" {
+    let s = start5()
+    let pending = send_exactly_once5(mut s)
+    // 0x10 (no matching subscribers) is a success.
+    match pubrec(move pending, mut s, 1u16, 0x10u8) {
+        Pubrecked.Release { wire, pending } => {
+            assert std.bytes.eq(wire, [0x62u8, 2u8, 0u8, 1u8])
+            completed(move pending, mut s)
+        }
+        Pubrecked.Rejected { message } => assert false,
+        Pubrecked.NotMine { pending } => {
+            let _message = abandon_publish(move pending, mut s)
+            assert false
+        }
+    }
+    assert s.ids.count == 0u64
+    discard(move s)
+}
+
+test "mqtt 5.0: session qos 2: a refusing PUBREC frees the id and returns the message" {
+    let s = start5()
+    let pending = send_exactly_once5(mut s)
+    match pubrec(move pending, mut s, 1u16, 0x87u8) {
+        Pubrecked.Rejected { message } => {
+            assert message.topic == "t" && message.properties.len() == 1u64
+        }
+        Pubrecked.Release { wire, pending } => {
+            abandon_release(move pending, mut s)
+            assert false
+        }
+        Pubrecked.NotMine { pending } => {
+            let _message = abandon_publish(move pending, mut s)
+            assert false
+        }
+    }
+    assert s.ids.count == 0u64
+    discard(move s)
+}
+
+test "mqtt 5.0: session qos 2: inbound dedup, and an unknown PUBREL is not found" {
+    let s = start5()
+    let results = try {
+        let first = match receive_exactly_once(mut s, 9u16)? {
+            Arrival.New { wire } => std.bytes.eq(wire, [0x50u8, 2u8, 0u8, 9u8]),
+            Arrival.Duplicate { wire } => false,
+        }
+        let again = match receive_exactly_once(mut s, 9u16)? {
+            Arrival.New { wire } => false,
+            Arrival.Duplicate { wire } => true,
+        }
+        assert std.bytes.eq(release_received(mut s, 9u16)?, [0x70u8, 2u8, 0u8, 9u8])
+        assert std.bytes.eq(release_received(mut s, 9u16)?, [0x70u8, 3u8, 0u8, 9u8, 0x92u8])
+        first && again
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => false,
+    }
+    assert results
+    discard(move s)
+}
+
+test "mqtt 5.0: session resume: a QoS 2 publish keeps its version and properties" {
+    let s = start5()
+    let pending = send_exactly_once5(mut s)
+    let connect = blood_mqtt.codec.Connect {
+        client_id: "five",
+        clean_session: false,
+        keep_alive: 60u16,
+        will: .None,
+        username: .None,
+        password: .None,
+    }
+    match resume_session(connect, suspend_session(move s)) {
+        Resumed.Ready { session, wire } => {
+            // Protocol level 5 again.
+            assert wire[8u64] == 5u8
+            match resend_publish(move pending, mut session) {
+                PublishRetried.Resend { wire, pending } => {
+                    assert std.bytes.eq(wire, [0x3Cu8, 9u8, 0u8, 1u8, 0x74u8, 0u8, 1u8, 2u8, 0x01u8, 1u8, 0x68u8])
+                    let message = abandon_publish(move pending, mut session)
+                    assert message.properties.len() == 1u64
+                }
+                PublishRetried.GaveUp { message } => assert false,
+                PublishRetried.WrongSession { pending } => {
+                    let _message = abandon_publish(move pending, mut session)
+                    assert false
+                }
+            }
+            discard(move session)
+        }
+        Resumed.Refused { saved } => {
+            discard_suspended(move saved)
+            let other = start5()
+            let _message = abandon_publish(move pending, mut other)
+            discard(move other)
+            assert false
+        }
+    }
+}

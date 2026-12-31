@@ -316,3 +316,75 @@ pub fn release_received(mut s: MqttSession, packet_id: u16) -> Vec<u8>
     release_id(mut s.received, packet_id)
     wire
 }
+
+// ---- packet id ----
+//
+// The packet ids of publishes in flight: one bit per id, so claiming, releasing
+// and testing an id cost the same however many are in use.
+
+/// Words of 64 bits covering every `u16`.
+const ID_WORDS: u64 = 1024u64
+/// Ids 1 to 65535. Packet id 0 is not allowed on the wire.
+const ID_COUNT: u64 = 65535u64
+const FULL_WORD: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+struct PacketIds {
+    /// Bit `id % 64` of word `id / 64` is set while `id` is in use. Empty until
+    /// the first claim, so a session that never tracks an id allocates nothing.
+    used: Vec<u64>,
+    count: u64,
+    /// Where the search for the next free id starts.
+    next: u16,
+}
+
+fn no_ids() -> PacketIds {
+    PacketIds { used: Vec.new(), count: 0u64, next: 1u16 }
+}
+
+fn id_after(id: u16) -> u16 {
+    if id == 65535u16 { 1u16 } else { id + 1u16 }
+}
+
+fn bit_of(id: u16) -> u64 {
+    1u64 << (id.to_u64() % 64u64)
+}
+
+fn is_in_use(ids: PacketIds, id: u16) -> bool {
+    if ids.used.is_empty() { return false }
+    (ids.used[id.to_u64() / 64u64] & bit_of(id)) != 0u64
+}
+
+/// The free id `claim` should take next. Claims nothing, so a publish that fails
+/// to encode leaves no trace.
+fn peek_id(ids: PacketIds) -> u16 fails { SessionError } {
+    if ids.count >= ID_COUNT { fail SessionError { fault: SessionFault.NoFreePacketId } }
+    let id = ids.next
+    if ids.used.is_empty() { return id }
+    loop {
+        if ids.used[id.to_u64() / 64u64] == FULL_WORD {
+            // Nothing free in this word: go on from its last id.
+            id = id | 63u16
+        } else if !is_in_use(ids, id) {
+            break
+        }
+        id = id_after(id)
+    }
+    id
+}
+
+/// Marks a free id as in use. The next search starts after it.
+fn claim_id(mut ids: PacketIds, id: u16) {
+    if ids.used.is_empty() { ids.used = Vec.filled(ID_WORDS, 0u64) }
+    let word = id.to_u64() / 64u64
+    ids.used[word] = ids.used[word] | bit_of(id)
+    ids.count = ids.count + 1u64
+    ids.next = id_after(id)
+}
+
+/// Frees `id`. Does nothing if it is not in use.
+fn release_id(mut ids: PacketIds, id: u16) {
+    if !is_in_use(ids, id) { return }
+    let word = id.to_u64() / 64u64
+    ids.used[word] = ids.used[word] ^ bit_of(id)
+    ids.count = ids.count - 1u64
+}

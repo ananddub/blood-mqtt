@@ -446,3 +446,70 @@ fn say_goodbye(
         finish(End.Stopped, link, stop)
     }
 }
+
+// ---- batch ----
+//
+// Packets the writer has ready, gathered so that they go out in one `send`.
+
+/// The most bytes gathered before they are sent.
+const BATCH_BYTES: u64 = 65_536u64
+
+/// Call `flush` before waiting for anything.
+struct Batch {
+    bytes: std.bytes.Bytes,
+    /// Something in here is waited for: send it without gathering more.
+    urgent: bool,
+}
+
+fn Batch.new() -> Batch {
+    Batch { bytes: std.bytes.Bytes.new(), urgent: false }
+}
+
+/// Queues one encoded packet, sending first what it would not fit behind.
+fn Batch.add(mut batch: Batch, wire: [u8]) -> Option<End> needs { blood_mqtt.transport.Transport } {
+    if batch.bytes.len() + wire.len() > BATCH_BYTES {
+        if Batch.flush(mut batch) is .Some(why) { return .Some(why) }
+        // Too big to be worth copying.
+        if wire.len() > BATCH_BYTES { return send_wire(wire) }
+    }
+    batch.bytes.push_bytes(wire)
+    .None
+}
+
+/// Sends what is queued. It is dropped if that fails: the session ends then.
+fn Batch.flush(mut batch: Batch) -> Option<End> needs { blood_mqtt.transport.Transport } {
+    batch.urgent = false
+    if batch.bytes.is_empty() { return .None }
+    let problem = send_wire(batch.bytes.view_of())
+    batch.bytes.clear()
+    problem
+}
+
+// ---- feeder ----
+//
+// An idle writer sleeps on its signal channel, so that a PUBACK or PINGREQ goes
+// out at once. It cannot wait on `outbox` as well; the feeder does that for it.
+
+/// Each time the writer asks, takes one command from `outbox` and passes it on.
+/// Ends once the writer is done.
+fn feed_loop(outbox: std.sync.Channel<Command>, link: Link) {
+    let asked = false
+    while !link.written.is_cancelled() {
+        if !asked {
+            asked = link.wanted.recv_timeout(IDLE_SLICE_NS) is .Ok(_)
+            continue
+        }
+        match outbox.recv_timeout(IDLE_SLICE_NS) {
+            .Ok(command) => {
+                let _passed = link.signals.send(Signal.Queued { command })
+                asked = false
+            }
+            .Err(error) => {
+                if error is .Closed {
+                    let _passed = link.signals.send(Signal.OutboxClosed)
+                    asked = false
+                }
+            }
+        }
+    }
+}
