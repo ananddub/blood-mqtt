@@ -1,0 +1,234 @@
+// A read-only view of the broker for management tools. Nothing here is kept up
+// to date as the broker runs: it is all gathered when asked for.
+namespace blood_mqtt.broker
+
+/// A filter a session holds, with the most QoS it asked for on it.
+pub struct AdminSubscription {
+    pub filter: str,
+    pub qos: u8,
+}
+
+/// One open connection. What it says about the session is empty while enhanced
+/// authentication is still under way.
+pub struct AdminConnection {
+    /// The number `Broker.disconnect` and `Broker.drop_connection` take.
+    pub conn: u64,
+    pub client_id: str,
+    /// The name the client gave. Unverified where the broker checks no
+    /// credentials.
+    pub username: Option<str>,
+    pub version: blood_mqtt.codec.Version,
+    pub peer: Option<std.sys.SocketAddr>,
+    /// Seconds, as the CONNECT asked; 0 is none.
+    pub keep_alive: u16,
+    /// The CONNECT flag (5.0: Clean Start).
+    pub clean_session: bool,
+    /// QoS 1 and 2 messages waiting behind the window.
+    pub queued: u64,
+    /// QoS 1 and 2 messages sent and not yet acknowledged.
+    pub inflight: u64,
+    pub subscriptions: Vec<AdminSubscription>,
+}
+
+/// One session, connected or stored.
+pub struct AdminSession {
+    pub client_id: str,
+    pub username: Option<str>,
+    /// Of its latest connection.
+    pub version: blood_mqtt.codec.Version,
+    pub connected: bool,
+    pub subscriptions: Vec<AdminSubscription>,
+    /// As in `AdminConnection`.
+    pub inflight: u64,
+    pub queued: u64,
+    /// Weight of the messages in `inflight` and `queued`.
+    pub bytes: u64,
+}
+
+/// Most characters of a payload shown, and most bytes of a binary one.
+const PREVIEW_CHARS: u64 = 256u64
+const PREVIEW_HEX_BYTES: u64 = 128u64
+
+/// A QoS 1 or 2 message a session still holds.
+pub struct AdminClientMessage {
+    /// 0 while queued: an id is given when it enters the window.
+    pub packet_id: u16,
+    /// Empty, like the payload, for a QoS 2 message whose PUBREC has arrived:
+    /// only its id is kept until PUBCOMP.
+    pub topic: str,
+    pub qos: u8,
+    /// `queued` or `inflight`.
+    pub state: str,
+    pub payload_len: u64,
+    /// The start of the payload as text, or `binary: ` and the start of it in
+    /// hex where that is not UTF-8 or has a NUL.
+    pub payload_preview: str,
+}
+
+/// One client id: its session, and its connection while it has one.
+pub struct AdminClient {
+    pub session: AdminSession,
+    pub connection: Option<AdminConnection>,
+    /// Those in flight, then those queued, each in the order they will go.
+    pub messages: Vec<AdminClientMessage>,
+}
+
+/// A topic filter and how many sessions hold it.
+pub struct AdminTopic {
+    pub filter: str,
+    pub subscribers: u64,
+}
+
+pub struct AdminSnapshot {
+    pub connections: Vec<AdminConnection>,
+    pub sessions: Vec<AdminSession>,
+    pub topics: Vec<AdminTopic>,
+    pub retained_count: u64,
+    /// `PublishEvent`s lost because the sink was full or closed.
+    pub events_dropped: u64,
+    pub metrics: MetricsSnapshot,
+}
+
+fn admin_subscriptions(b: Broker, i: u64) -> Vec<AdminSubscription> {
+    let wanted = b.router.subscriptions_of(b.sessions[i].key)
+    let out: Vec<AdminSubscription> = Vec.new()
+    for n in 0u64..wanted.len() {
+        out.push(AdminSubscription { filter: wanted[n].filter.clone(), qos: wanted[n].qos })
+    }
+    out
+}
+
+fn admin_session(b: Broker, i: u64) -> AdminSession {
+    AdminSession {
+        client_id: b.sessions[i].client_id.clone(),
+        username: b.sessions[i].owner.clone(),
+        version: b.sessions[i].version,
+        connected: b.sessions[i].conn != 0u64,
+        subscriptions: admin_subscriptions(b, i),
+        inflight: b.sessions[i].inflight.len(),
+        queued: b.sessions[i].queued.len(),
+        bytes: b.sessions[i].bytes,
+    }
+}
+
+/// The connection at place `n` of `links`.
+fn admin_connection(b: Broker, n: u64) -> AdminConnection {
+    let conn = Vec.view_linear(b.links)[n].conn
+    let info = AdminConnection {
+        conn,
+        client_id: "",
+        username: .None,
+        version: Vec.view_linear(b.links)[n].version,
+        peer: Vec.view_linear(b.links)[n].peer,
+        keep_alive: Vec.view_linear(b.links)[n].keep_alive,
+        clean_session: Vec.view_linear(b.links)[n].clean_session,
+        queued: 0u64,
+        inflight: 0u64,
+        subscriptions: Vec.new(),
+    }
+    if session_on(b, conn) is .Some(i) {
+        info.client_id = b.sessions[i].client_id.clone()
+        info.username = b.sessions[i].owner.clone()
+        info.queued = b.sessions[i].queued.len()
+        info.inflight = b.sessions[i].inflight.len()
+        info.subscriptions = admin_subscriptions(b, i)
+    }
+    info
+}
+
+/// Looks no further into `payload` than the preview goes.
+fn payload_preview(payload: [u8]) -> str {
+    // 256 characters take 1024 bytes at most, so the next starts by then.
+    let end = std.num.min(payload.len(), PREVIEW_CHARS * 4u64 + 1u64)
+    let chars = 0u64
+    for i in 0u64..end {
+        // Every byte but a continuation byte starts a character.
+        if (payload[i] & 0xC0u8) == 0x80u8 { continue }
+        if chars == PREVIEW_CHARS {
+            end = i
+            break
+        }
+        chars = chars + 1u64
+    }
+    let text: Option<str> = try { Option.Some(std.text.from_utf8_slice(payload[0u64..end])?) } catch {
+        std.Malformed { at } => Option.None,
+    }
+    if move text is .Some(shown) {
+        if !shown.contains("\0") { return move shown }
+    }
+    let hex = std.enc.hex_str(payload[0u64..std.num.min(payload.len(), PREVIEW_HEX_BYTES)])
+    "binary: $hex"
+}
+
+fn admin_message(packet_id: u16, state: str, message: blood_mqtt.codec.Publish) -> AdminClientMessage {
+    AdminClientMessage {
+        packet_id,
+        topic: message.topic.clone(),
+        qos: message.qos,
+        state: state.clone(),
+        payload_len: message.payload.len(),
+        payload_preview: payload_preview(message.payload.view_of()),
+    }
+}
+
+fn admin_messages(b: Broker, i: u64) -> Vec<AdminClientMessage> {
+    let out: Vec<AdminClientMessage> = Vec.new()
+    for n in 0u64..b.sessions[i].inflight.len() {
+        let packet_id = b.sessions[i].inflight[n].packet_id
+        match b.sessions[i].inflight[n].packet {
+            blood_mqtt.codec.Packet.Publish { publish } => out.push(admin_message(packet_id, "inflight", publish)),
+            // A PUBREL: the message itself is gone.
+            _ => out.push(AdminClientMessage {
+                packet_id, topic: "", qos: 2u8, state: "inflight", payload_len: 0u64, payload_preview: "",
+            }),
+        }
+    }
+    for n in 0u64..b.sessions[i].queued.len() {
+        if b.sessions[i].queued.get(n) is .Some(kept) { out.push(admin_message(0u16, "queued", kept.message)) }
+    }
+    out
+}
+
+/// The client that goes by `client_id`, without copying out everyone else.
+/// `.None` when there is no session by that name; an empty name finds nothing.
+pub fn Broker.admin_client(b: Broker, client_id: str) -> Option<AdminClient> {
+    let .Some(i) = session_named(b, client_id) else { return .None }
+    let connection: Option<AdminConnection> = if link_of(b, b.sessions[i].conn) is .Some(n) {
+        .Some(admin_connection(b, n))
+    } else {
+        .None
+    }
+    .Some(AdminClient { session: admin_session(b, i), connection, messages: admin_messages(b, i) })
+}
+
+/// Copies out the state at this moment, and brings the metrics up to date. It
+/// costs time in proportion to connections, sessions and subscriptions, all
+/// under the broker's lock, so ask for it at a management pace.
+pub fn Broker.admin_snapshot(mut b: Broker) -> AdminSnapshot {
+    b.publish_metrics()
+    let connections: Vec<AdminConnection> = Vec.new()
+    for n in 0u64..Vec.len_linear(b.links) { connections.push(admin_connection(b, n)) }
+    let sessions: Vec<AdminSession> = Vec.new()
+    let held: std.Map<str, u64> = std.Map.new()
+    for i in 0u64..b.sessions.len() {
+        let session = admin_session(b, i)
+        for n in 0u64..session.subscriptions.len() {
+            let filter = session.subscriptions[n].filter
+            held.insert(filter.clone(), (held.lookup(filter) ?? 0u64) + 1u64)
+        }
+        sessions.push(move session)
+    }
+    let topics: Vec<AdminTopic> = Vec.new()
+    let filters = held.keys_view()
+    for n in 0u64..filters.len() {
+        topics.push(AdminTopic { filter: filters[n].clone(), subscribers: held.lookup(filters[n]) ?? 0u64 })
+    }
+    AdminSnapshot {
+        connections,
+        sessions,
+        topics,
+        retained_count: b.retained.len(),
+        events_dropped: b.events_dropped,
+        metrics: std.sync.Shared.with(b.metrics, { m => m.snapshot() }),
+    }
+}

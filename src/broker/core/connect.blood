@@ -35,7 +35,7 @@ priv fn admission(
     // Refused now, as there is no one to tell when the will is due.
     if b.config.acl is .Some(acl) {
         if connect.will is .Some(will) {
-            let user: Option<str> = if b.config.users.is_empty() { .None } else { connect.username.clone() }
+            let user: Option<str> = if b.config.checks_credentials() { connect.username.clone() } else { .None }
             if !acl.permits(user, connect.client_id, AclAccess.Write, will.topic) { return NOT_AUTHORIZED }
         }
     }
@@ -135,7 +135,9 @@ priv fn admit(
 fn attach(mut b: Broker, version: blood_mqtt.codec.Version, move sink: std.sync.Sink<Vec<u8>>) -> u64 {
     let conn = next_number(mut b)
     b.link_at.insert(conn, Vec.len_linear(b.links))
-    Vec.push_linear(mut b.links, Link { conn, version, sink, shard: b.joining, peer: .None })
+    Vec.push_linear(mut b.links, Link {
+        conn, version, sink, shard: b.joining, peer: .None, keep_alive: 0u16, clean_session: false,
+    })
     b.tally.opened = b.tally.opened + 1u64
     conn
 }
@@ -153,6 +155,10 @@ fn welcome(
     // keeps what it had, and `remove_session` sees to one that is dropped.
     let resumed = take_over(mut b, connect)
     let present = resumed.is_some()
+    if link_of(b, conn) is .Some(at) {
+        b.links[at].keep_alive = connect.keep_alive
+        b.links[at].clean_session = connect.clean_session
+    }
 
     let terms = terms_of(connect, version, b.config.max_session_expiry_s)
     let client_id = connect.client_id.clone()
@@ -306,8 +312,9 @@ fn resume_delivery(mut b: Broker, i: u64) {
 /// Removes a session for good, which publishes a will still waiting out its delay.
 fn end_session(mut b: Broker, i: u64) {
     let will = b.sessions[i].pending_will.clone()
+    let client_id = event_client(b, i)
     remove_session(mut b, i)
-    if will is .Some(w) { publish_will(mut b, w) }
+    if will is .Some(w) { publish_will(mut b, w, client_id) }
 }
 
 /// Frees the connection; a session that does not outlive it goes too.
@@ -349,7 +356,9 @@ pub fn Broker.disconnect(mut b: Broker, conn: u64) {
 pub fn Broker.drop_connection(mut b: Broker, conn: u64) {
     let will: Option<blood_mqtt.codec.Will> = .None
     let delay_s = 0u32
+    let client_id: str = ""
     if session_on(b, conn) is .Some(i) {
+        client_id = event_client(b, i)
         will = b.sessions[i].will.clone()
         if will is .Some(w) {
             for j in 0u64..w.properties.len() {
@@ -363,7 +372,7 @@ pub fn Broker.drop_connection(mut b: Broker, conn: u64) {
         }
     }
     end_connection(mut b, conn)
-    if will is .Some(w) { publish_will(mut b, w) }
+    if will is .Some(w) { publish_will(mut b, w, client_id) }
 }
 
 /// Files session `i`, which has no connection, for its expiry or delayed will,
@@ -394,8 +403,9 @@ fn lapse(mut b: Broker, i: u64, now_ns: u64) {
         let key = b.sessions[i].key
         let will = b.sessions[i].pending_will.clone()
         b.sessions[i].pending_will = .None
+        let client_id = event_client(b, i)
         journal_session(mut b, i)
-        if will is .Some(w) { publish_will(mut b, w) }
+        if will is .Some(w) { publish_will(mut b, w, client_id) }
         let .Some(at) = session_keyed(b, key) else { return }
         arm_away(mut b, at)
         return

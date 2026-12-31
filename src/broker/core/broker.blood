@@ -6,11 +6,15 @@
 //             connect.blood   CONNECT, takeover, disconnect, wills and expiry
 //             handle.blood    acting on the packets of a connected client
 //             metrics.blood   counters and gauges
+//             admin.blood     a snapshot for management tools
+//             events.blood    a feed of published messages
 //   routing/  router.blood    subscriptions, and who wants a name
 //             target_cache.blood  where the latest topics went
 //             publish.blood   routing a message to its subscribers, and retaining it
+//             run.blood       the fast path for a burst of QoS 0
 //             delivery.blood  queueing bytes for a connection, batching and QoS 1
-//   auth/     passwords, enhanced authentication, topic access and rate limits
+//   auth/     passwords, external and enhanced authentication, topic access and
+//             rate limits
 //   net/      the event loops and their listeners (see net/server.blood)
 //   persist.blood    snapshots and the log on disk
 //   cluster.blood    links to the other nodes of a mesh
@@ -127,6 +131,9 @@ linear struct Link {
     shard: u64,
     /// Where the client is connected from, when the event loop could tell.
     peer: Option<std.sys.SocketAddr>,
+    /// Of its CONNECT, for `admin.blood`; 0 and false until that is answered.
+    keep_alive: u16,
+    clean_session: bool,
 }
 
 pub linear struct Broker {
@@ -194,6 +201,11 @@ pub linear struct Broker {
     priv enhanced: Enhanced,
     /// Wrong passwords by address (`auth/login.blood`).
     priv auth_failures: FlapGuard,
+    /// The event sink, when one is set (`events.blood`): none or one.
+    priv events: Vec<std.sync.Sink<PublishEvent>>,
+    priv events_dropped: u64,
+    /// The QoS 0 burst being gathered (`run.blood`).
+    priv run: Run,
 }
 
 /// What happened to one published message.
@@ -299,19 +311,23 @@ pub fn Broker.new(move config: Config) -> Broker {
         gossip: Gossip.new(),
         enhanced: Enhanced.new(),
         auth_failures: move auth_failures,
+        events: Vec.new_linear(),
+        events_dropped: 0u64,
+        run: Run.new(),
     }
 }
 
 /// Releases every connection's sink.
 pub fn Broker.close(move b: Broker) {
     b.publish_metrics()
-    let Broker { config, sessions, links, link_at, session_at, key_on, name_at, router, targets, retained, retained_at, retained_bytes, qos1_bytes, last_number, batching, pending, pending_index, watched, outbound, joining, held, flaps, tally, held_total, metrics, chunk_hint, timers, stalled, changed, generation, journal, cluster, interest, interest_version, links_in, from_peer, gossip, enhanced, auth_failures } = move b
+    let Broker { config, sessions, links, link_at, session_at, key_on, name_at, router, targets, retained, retained_at, retained_bytes, qos1_bytes, last_number, batching, pending, pending_index, watched, outbound, joining, held, flaps, tally, held_total, metrics, chunk_hint, timers, stalled, changed, generation, journal, cluster, interest, interest_version, links_in, from_peer, gossip, enhanced, auth_failures, events, events_dropped, run } = move b
     Vec.drain_with(move links) { move link => release_link(move link) }
+    release_event_sinks(move events)
     std.sync.Shared.release(move metrics)
 }
 
 fn release_link(move link: Link) {
-    let Link { conn, version, sink, shard, peer } = move link
+    let Link { conn, version, sink, shard, peer, keep_alive, clean_session } = move link
     std.sync.Sink.release(move sink)
 }
 

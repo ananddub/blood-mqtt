@@ -1,0 +1,54 @@
+// Verifying a password with code of your own, such as a token or JWT check.
+// Set `Config.external_auth`, and provide a layer around `serve_wires_with_auth`
+// or `serve_sharded_wires_with_auth`:
+//
+//     layer Tokens(key: Vec<u8>): ExternalAuth {
+//         fn verify(username: str, secret: [u8]) -> AuthVerdict { .. }
+//     }
+//     provide { Tokens(key) } { serve_wires_with_auth(..) }
+namespace blood_mqtt.broker
+
+@derive(Copy)
+pub enum AuthVerdict {
+    Accept,
+    /// Refused, without looking at `Config.users`.
+    Reject,
+    /// Not this hook's to judge: `Config.users` decides.
+    Abstain,
+}
+
+/// Asked by those two about every username and password, if
+/// `Config.external_auth` is set. `secret` is the CONNECT password, often a
+/// token.
+///
+/// The username is the identity: it owns the session and is what access rules
+/// match. So `verify` must refuse a token that was not issued to `username`, or
+/// any holder of a token could pass as anyone.
+///
+/// It runs outside the broker's lock, on several event loops at once, and a
+/// loop serves no one else meanwhile, so it should not be slow. A CONNECT
+/// without a username is anonymous and never reaches it, and 5.0 enhanced
+/// authentication checks against `Config.users` only, as do the other `serve*`
+/// functions and `Broker.connect_as`. A login is not looked at again when its
+/// token later expires; `Broker.drop_connection` ends one.
+pub shareable service ExternalAuth {
+    fn verify(username: str, secret: [u8]) -> AuthVerdict;
+}
+
+/// Leaves every login to `Config.users`.
+pub layer NoExternalAuth: ExternalAuth {
+    fn verify(username: str, secret: [u8]) -> AuthVerdict { .Abstain }
+}
+
+/// Whether the password is right, asking `ExternalAuth` first where
+/// `Config.external_auth` is set. Like `PasswordCheck.run`, it touches no broker.
+pub fn PasswordCheck.verify(check: PasswordCheck) -> bool needs { ExternalAuth } {
+    if check.external {
+        match ExternalAuth.verify(check.username, check.secret.view_of()) {
+            AuthVerdict.Accept => return true,
+            AuthVerdict.Reject => return false,
+            AuthVerdict.Abstain => {}
+        }
+    }
+    check.run()
+}

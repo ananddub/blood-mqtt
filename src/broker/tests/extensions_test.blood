@@ -1,0 +1,172 @@
+// The extension points: admin snapshot, event feed and external authentication.
+// Run: blood test -k "extensions"
+namespace blood_mqtt.broker
+
+layer Tokens: ExternalAuth {
+    fn verify(username: str, secret: [u8]) -> AuthVerdict {
+        if username == "local" { return .Abstain }
+        if username == "ann" && secret.len() == 3u64 { .Accept } else { .Reject }
+    }
+}
+
+/// Whether `b` would let `username` in with `password`, asking `Tokens`.
+fn admits(mut b: Broker, client_id: str, username: str, password: str) -> bool {
+    let connect = connecting(client_id, true)
+    connect.username = .Some(username.clone())
+    connect.password = .Some(std.bytes.of_str(password))
+    let check = b.password_check(connect, blood_mqtt.codec.Version.V311, .None)
+    let verified = provide { Tokens } { check is .Some(work) && work.verify() }
+    let outbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let conn = b.connect_checked(connect, blood_mqtt.codec.Version.V311, .None, verified, outbox.sink())
+    std.sync.Channel.release(move outbox)
+    conn.is_some()
+}
+
+test "extensions: a snapshot lists connections, sessions, topics and retained" {
+    let out: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let broker = Broker.new(Config {})
+    let a = broker.connect(connecting("a", false), out.sink()) ?? 0u64
+    let b = broker.connect(connecting("b", true), out.sink()) ?? 0u64
+    let _a = broker.subscribe(a, 1u16, wanting("t/+", 1u8))
+    let _b = broker.subscribe(b, 1u16, wanting("t/+", 0u8))
+    let _sent = try broker.publish(publication("kept", [1u8], 0u8, true))
+    broker.disconnect(a)
+
+    let seen = broker.admin_snapshot()
+    assert seen.connections.len() == 1u64 && seen.connections[0u64].conn == b
+    assert seen.connections[0u64].client_id == "b"
+    assert seen.sessions.len() == 2u64
+    assert seen.topics.len() == 1u64 && seen.topics[0u64].filter == "t/+" && seen.topics[0u64].subscribers == 2u64
+    assert seen.retained_count == 1u64
+    assert seen.metrics.active_connections == 1u64
+    Broker.close(move broker)
+    std.sync.Channel.release(move out)
+}
+
+test "extensions: a client is described, connected and after it has gone" {
+    let out: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let broker = Broker.new(Config { max_inflight: 1u64 })
+    let asking = connecting("a", false)
+    asking.keep_alive = 30u16
+    let conn = broker.connect(asking, out.sink()) ?? 0u64
+    let _codes = broker.subscribe(conn, 1u16, wanting("t", 1u8))
+    for _ in 0u64..3u64 { let _sent = try broker.publish(publication("t", [1u8], 1u8, false)) }
+
+    let .Some(client) = broker.admin_client("a") else { assert false }
+    let .Some(link) = client.connection else { assert false }
+    assert link.conn == conn && link.keep_alive == 30u16 && !link.clean_session
+    assert link.inflight == 1u64 && link.queued == 2u64
+    assert link.subscriptions.len() == 1u64
+    assert link.subscriptions[0u64].filter == "t" && link.subscriptions[0u64].qos == 1u8
+    let seen = broker.admin_snapshot()
+    assert seen.connections[0u64].keep_alive == 30u16 && seen.connections[0u64].queued == 2u64
+
+    broker.disconnect(conn)
+    let .Some(gone) = broker.admin_client("a") else { assert false }
+    assert gone.connection.is_none() && !gone.session.connected
+    assert gone.session.inflight + gone.session.queued == 3u64 && gone.session.subscriptions.len() == 1u64
+    assert broker.admin_client("nobody").is_none() && broker.admin_client("").is_none()
+    Broker.close(move broker)
+    std.sync.Channel.release(move out)
+}
+
+test "extensions: a client's held messages are listed, in flight then queued" {
+    let out: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let broker = Broker.new(Config { max_inflight: 1u64 })
+    let conn = broker.connect(connecting("a", false), out.sink()) ?? 0u64
+    let _codes = broker.subscribe(conn, 1u16, wanting("t", 2u8))
+    // 300 two-byte characters.
+    let long: Vec<u8> = Vec.new()
+    for _ in 0u64..300u64 {
+        long.push(0xC3u8)
+        long.push(0xA9u8)
+    }
+    let _first = try broker.publish(publication("t", [104u8, 105u8], 2u8, false))
+    let _second = try broker.publish(publication("t", [0xFFu8, 0u8], 1u8, false))
+    let third = publication("t", [], 1u8, false)
+    third.payload = move long
+    let _third = try broker.publish(third)
+
+    let .Some(client) = broker.admin_client("a") else { assert false }
+    assert client.messages.len() == 3u64
+    assert client.messages[0u64].state == "inflight" && client.messages[0u64].packet_id != 0u16
+    assert client.messages[0u64].topic == "t" && client.messages[0u64].qos == 2u8
+    assert client.messages[0u64].payload_len == 2u64 && client.messages[0u64].payload_preview == "hi"
+    assert client.messages[1u64].state == "queued" && client.messages[1u64].packet_id == 0u16
+    assert client.messages[1u64].payload_preview == "binary: ff00" && client.messages[1u64].qos == 1u8
+    assert client.messages[2u64].payload_len == 600u64
+    assert client.messages[2u64].payload_preview.len() == 512u64
+
+    // After PUBREC only the id is left.
+    let packet_id = client.messages[0u64].packet_id
+    let _next = broker.handle(conn, blood_mqtt.codec.Packet.Pubrec { packet_id })
+    let .Some(after) = broker.admin_client("a") else { assert false }
+    assert after.messages[0u64].packet_id == packet_id && after.messages[0u64].state == "inflight"
+    assert after.messages[0u64].topic.is_empty() && after.messages[0u64].payload_len == 0u64
+    Broker.close(move broker)
+    std.sync.Channel.release(move out)
+}
+
+test "extensions: the event feed reports publishes and wills, and drops when full" {
+    let out: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let events = std.sync.Channel.new<PublishEvent>(2u64)
+    let broker = Broker.new(Config {})
+    let asking = connecting("dev", true)
+    asking.will = .Some(blood_mqtt.codec.Will {
+        topic: "gone", message: [9u8], qos: 1u8, retain: false, properties: Vec.new(),
+    })
+    let conn = broker.connect(asking, out.sink()) ?? 0u64
+
+    // Nothing is reported before a sink is set.
+    let _before = try broker.publish(publication("early", [1u8], 0u8, false))
+    broker.set_event_sink(events.sink())
+    let _next = broker.handle(conn, blood_mqtt.codec.Packet.Publish { publish: publication("up", [7u8], 1u8, false) })
+    broker.drop_connection(conn)
+
+    let .Ok(first) = events.try_recv() else { assert false }
+    assert first.topic == "up" && first.client_id == "dev" && first.qos == 1u8
+    assert first.payload.len() == 1u64 && first.payload[0u64] == 7u8
+    let .Ok(will) = events.try_recv() else { assert false }
+    assert will.topic == "gone" && will.client_id == "dev"
+    assert events.try_recv().is_err()
+
+    // What a peer forwards was reported by the node it was published to.
+    publish_from_peer(mut broker, publication("far", [1u8], 0u8, false))
+    assert events.try_recv().is_err()
+
+    for _ in 0u64..3u64 { let _sent = try broker.publish(publication("api", [1u8], 0u8, false)) }
+    assert broker.admin_snapshot().events_dropped == 1u64
+    let .Ok(api) = events.try_recv() else { assert false }
+    assert api.client_id.is_empty()
+
+    broker.clear_event_sink()
+    let _last = events.try_recv()
+    let _after = try broker.publish(publication("late", [1u8], 0u8, false))
+    assert events.try_recv().is_err()
+    Broker.close(move broker)
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move out)
+}
+
+test "extensions: external auth accepts, rejects or leaves it to the users" {
+    let users = try { parse_users("local:pw\nbob:pw")? } catch { std.Malformed { at } => Vec.new() }
+    let broker = Broker.new(Config { users, external_auth: true })
+    assert admits(mut broker, "1", "ann", "jwt")
+    assert !admits(mut broker, "2", "ann", "wrong-token")
+    // Refused by the hook, though the password is in the users.
+    assert !admits(mut broker, "3", "bob", "pw")
+    assert admits(mut broker, "4", "local", "pw")
+    assert !admits(mut broker, "5", "local", "no")
+    Broker.close(move broker)
+}
+
+test "extensions: external auth with no users is not an open broker" {
+    let out: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let broker = Broker.new(Config { external_auth: true })
+    assert broker.connect(connecting("anon", true), out.sink()).is_none()
+    assert admits(mut broker, "1", "ann", "jwt")
+    // Nobody to fall back on.
+    assert !admits(mut broker, "2", "local", "pw")
+    Broker.close(move broker)
+    std.sync.Channel.release(move out)
+}

@@ -118,7 +118,7 @@ fn greet(
     broker: std.sync.Mutex<Broker>,
     i: u64,
     received: blood_mqtt.transport.Received,
-) -> bool {
+) -> bool needs { ExternalAuth } {
     match received.packet {
         blood_mqtt.codec.Packet.Connect { connect } => {
             let outboxes = Vec.view_linear(l.outboxes)
@@ -126,7 +126,7 @@ fn greet(
             let peer = l.clients[i].peer
             // The password hash is slow, so it runs between two holds of the lock.
             let check = broker.with { b => b.password_check(connect, received.version, peer) }
-            let verified = check is .Some(work) && work.run()
+            let verified = check is .Some(work) && work.verify()
             let accepted = broker.with { mut b =>
                 join_on(mut b, shard)
                 let conn = b.connect_checked(connect, received.version, peer, verified, outboxes[i].sink())
@@ -197,7 +197,7 @@ fn read_bytes(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) -> bool needs
 /// Takes the CONNECT that must come first; it says which version the rest of
 /// the connection speaks.
 fn handle_connect(mut l: Loop, broker: std.sync.Mutex<Broker>, options: ServerOptions, i: u64) -> Step
-    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, Edge }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, Edge, ExternalAuth }
 {
     let first: Vec<blood_mqtt.transport.Received> = Vec.new()
     let bad = try {
@@ -238,6 +238,56 @@ fn report_drained(mut b: Broker, drained: [Drained]) {
     for i in 0u64..drained.len() { b.drained(drained[i].conn, drained[i].size) }
 }
 
+/// `handle_packets` for a run of QoS 0 publishes to one topic, which are sent on
+/// without being decoded. False if the next packets are not that, or need to be.
+fn handle_burst(mut l: Loop, broker: std.sync.Mutex<Broker>, options: ServerOptions, i: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, Edge }
+{
+    let burst = scan_burst(l.clients[i].inbox.waiting(), options.max_packet)
+    // One alone costs no more the ordinary way.
+    if burst.count < 2u64 { return false }
+    let topic: str = ""
+    try {
+        let data = l.clients[i].inbox.waiting()[0u64..burst.first]
+        match blood_mqtt.codec.decode_as(data, options.max_packet, blood_mqtt.codec.Version.V311)? {
+            blood_mqtt.codec.Framed.Complete { packet, extras, version, used } => {
+                if packet is .Publish { publish } { topic = publish.topic.clone() }
+            }
+            blood_mqtt.codec.Framed.NeedMore => {}
+        }
+    } catch {
+        // The ordinary path says what is wrong with it.
+        blood_mqtt.codec.CodecError { fault } => return false,
+    }
+    if topic.is_empty() { return false }
+    let conn = l.clients[i].conn
+    let shard = l.shard
+    let writes = std.num.max(options.queue / 4u64, 1u64)
+    let packets: Vec<u8> = l.clients[i].inbox.waiting()[0u64..burst.length].to_vec()
+    let handled = broker.with { mut b =>
+        report_drained(mut b, l.drained.view_of())
+        b.begin_batch()
+        let taken = publish_burst(mut b, conn, topic, packets.view_of(), burst)
+        b.end_batch()
+        take_wakes(mut b, shard, mut l.wake)
+        Burnt { taken, filling: filling(b, shard, writes) }
+    }
+    l.drained.clear()
+    l.filling = handled.filling
+    if !handled.taken { return false }
+    l.clients[i].inbox.skip(burst.length)
+    l.clients[i].last_packet_ns = std.perf.now_ns()
+    deliver_backlog(mut l, broker)
+    true
+}
+
+/// What `handle_burst` brought back.
+@derive(Copy)
+struct Burnt {
+    taken: bool,
+    filling: bool,
+}
+
 /// Hands the broker one batch of the packets that follow CONNECT.
 fn handle_packets(
     mut l: Loop,
@@ -249,6 +299,7 @@ fn handle_packets(
     batch.clear()
     let conn = l.clients[i].conn
     let version = l.clients[i].version
+    if !l.clients[i].pending && !version.is_v5() && handle_burst(mut l, broker, options, i) { return Step.More }
     let answers = std.num.max(options.queue / 4u64, 1u64)
     let pending = l.clients[i].pending
     let limit: u64 = if pending { std.num.min(options.max_packet, PRE_CONNECT_BYTES) } else { options.max_packet }
@@ -306,7 +357,7 @@ fn read_client(
     broker: std.sync.Mutex<Broker>,
     options: ServerOptions,
     id: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, Edge } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, Edge, ExternalAuth } {
     let .Some(i) = l.at.lookup(id) else { return }
     if l.clients[i].closing_ns != 0u64 { return }
     if !read_bytes(mut l, broker, i) { return }

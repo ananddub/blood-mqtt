@@ -398,7 +398,7 @@ fn begin_enhanced(
     move sink: std.sync.Sink<Vec<u8>>,
 ) -> Option<u64> {
     let version = blood_mqtt.codec.Version.V5
-    if b.config.users.is_empty() || !supported(b, method) {
+    if !b.config.checks_credentials() || !supported(b, method) {
         refuse(move sink, version, BAD_METHOD)
         return .None
     }

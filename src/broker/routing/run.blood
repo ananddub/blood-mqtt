@@ -1,0 +1,222 @@
+// The fast path for a burst of QoS 0: while one publisher keeps to one topic
+// within a batch, who gets it is worked out once, each message is encoded once,
+// and every subscriber is given the lot in one copy.
+//
+// A run is what has been published and not yet handed to the subscribers'
+// batches. So that nothing overtakes it, it is flushed before anything else is
+// queued for a connection (`deliver`, `flush`), before subscriptions change, and
+// at the end of the batch. Who is in it stays right for as long, as whatever
+// connects, leaves or subscribes does one of those.
+//
+// It is taken only where every subscriber gets the same bytes, or one of two
+// forms (3.1.1 and 5.0): no mesh, no shared subscriptions, no subscription
+// identifiers, and a message with no retain flag or properties.
+namespace blood_mqtt.broker
+
+/// Past this a run is handed on, and carries on empty.
+const RUN_BYTES: u64 = 16_384u64
+/// Most a QoS 0 PUBLISH without properties takes besides its topic and payload:
+/// the type, four bytes of length, two of topic length and 5.0's empty list.
+const RUN_OVERHEAD: u64 = 8u64
+
+struct Run {
+    active: bool,
+    /// The session key publishing, and the topic.
+    publisher: u64,
+    topic: str,
+    /// The connections that get it, by the version they speak.
+    v311: Vec<u64>,
+    v5: Vec<u64>,
+    /// The messages not yet handed on, in each form that has subscribers.
+    bytes311: std.bytes.Bytes,
+    bytes5: std.bytes.Bytes,
+    /// How many messages those hold.
+    count: u64,
+    /// The least Maximum Packet Size among the subscribers.
+    max_packet: u64,
+}
+
+fn Run.new() -> Run {
+    Run {
+        active: false, publisher: 0u64, topic: "", v311: Vec.new(), v5: Vec.new(),
+        bytes311: std.bytes.Bytes.new(), bytes5: std.bytes.Bytes.new(), count: 0u64, max_packet: std.u64.MAX,
+    }
+}
+
+/// Whether `message` could be part of a run at all.
+fn runnable(b: Broker, message: blood_mqtt.codec.Publish) -> bool {
+    b.batching && !b.cluster && message.qos == 0u8 && !message.retain && message.properties.is_empty()
+        && b.router.group_at.len() == 0u64 && b.router.identified.len() == 0u64
+}
+
+/// Whole QoS 0 PUBLISH packets at the front of what a connection has sent, all
+/// with the same topic, found without decoding them.
+@derive(Copy)
+struct Burst {
+    /// The bytes and the number of those packets.
+    length: u64,
+    count: u64,
+    /// The first packet's length, and the longest.
+    first: u64,
+    largest: u64,
+}
+
+/// The `Burst` at the front of `data`, looking no further than `RUN_BYTES` on
+/// and at no packet over `max_packet`. Only 3.1.1 packets with neither DUP nor
+/// RETAIN set and a minimal length are taken: those a broker sends on as they
+/// came. Whether the topic is one is for the decoder to say, of the first.
+fn scan_burst(data: [u8], max_packet: u64) -> Burst {
+    let burst = Burst { length: 0u64, count: 0u64, first: 0u64, largest: 0u64 }
+    // Where the first packet's topic field (its length and text) is.
+    let topic_at = 0u64
+    let topic_end = 0u64
+    let at = 0u64
+    while at < RUN_BYTES && at + 1u64 < data.len() && data[at] == 0x30u8 {
+        let remaining = 0u64
+        let scale = 1u64
+        let header = 1u64
+        let whole = false
+        while header <= 4u64 && at + header < data.len() {
+            let byte = data[at + header]
+            remaining = remaining + (byte & 0x7Fu8).to_u64() * scale
+            header = header + 1u64
+            scale = scale * 128u64
+            if (byte & 0x80u8) == 0u8 {
+                // A last byte of 0 says nothing: a longer way to write less.
+                whole = byte != 0u8 || header == 2u64
+                break
+            }
+        }
+        let total = header + remaining
+        if !whole || remaining < 2u64 || total > max_packet || at + total > data.len() { break }
+        let name = data[at + header].to_u64() * 256u64 + data[at + header + 1u64].to_u64()
+        if name + 2u64 > remaining { break }
+        let field = at + header
+        if burst.count == 0u64 {
+            topic_at = field
+            topic_end = field + name + 2u64
+            burst.first = total
+        } else if !std.bytes.eq(data[field..field + name + 2u64], data[topic_at..topic_end]) {
+            break
+        }
+        burst.count = burst.count + 1u64
+        burst.largest = std.num.max(burst.largest, total)
+        at = at + total
+        burst.length = at
+    }
+    burst
+}
+
+/// Publishes a `Burst` from connection `conn`, sending the packets on as they
+/// are. False, with nothing done, if anything needs them decoded: a subscriber
+/// or publisher on 5.0, a rate limit, an event sink, a refusal, or whatever
+/// rules out a run. `topic` is that of the first packet, decoded.
+fn publish_burst(mut b: Broker, conn: u64, topic: str, packets: [u8], burst: Burst) -> bool {
+    if !b.batching || b.cluster || b.router.group_at.len() != 0u64 || b.router.identified.len() != 0u64 { return false }
+    if b.config.publish_rate != 0u64 || Vec.len_linear(b.events) != 0u64 { return false }
+    let .Some(i) = session_on(b, conn) else { return false }
+    if b.sessions[i].version.is_v5() || !blood_mqtt.codec.is_valid_topic_name(topic) { return false }
+    if !may_publish(mut b, i, topic) { return false }
+    let publisher = b.sessions[i].key
+    if !b.run.active || b.run.publisher != publisher || b.run.topic != topic {
+        flush_run(mut b)
+        begin_run(mut b, publisher, topic)
+    }
+    if !b.run.v5.is_empty() || burst.largest > b.run.max_packet {
+        flush_run(mut b)
+        return false
+    }
+    b.tally.messages_in = b.tally.messages_in + burst.count
+    if !b.run.v311.is_empty() {
+        b.run.bytes311.push_bytes(packets)
+        b.run.count = b.run.count + burst.count
+        if b.run.bytes311.len() >= RUN_BYTES { spill_run(mut b) }
+    }
+    true
+}
+
+/// Publishes a QoS 0 message by way of a run, and says how many get it. `.None`
+/// if it has to be routed the long way, with any run already flushed.
+fn run_publish(mut b: Broker, publisher: u64, message: blood_mqtt.codec.Publish) -> Option<u64> {
+    if !runnable(b, message) {
+        flush_run(mut b)
+        return .None
+    }
+    let size = message.topic.len() + message.payload.len() + RUN_OVERHEAD
+    if !b.run.active || b.run.publisher != publisher || b.run.topic != message.topic {
+        flush_run(mut b)
+        begin_run(mut b, publisher, message.topic)
+    }
+    // Some subscriber would not take it: each is checked the long way.
+    if size > b.run.max_packet {
+        flush_run(mut b)
+        return .None
+    }
+    if !b.run.v311.is_empty() {
+        append_publish(mut b.run.bytes311, message, blood_mqtt.codec.Version.V311)
+    }
+    if !b.run.v5.is_empty() {
+        append_publish(mut b.run.bytes5, message, blood_mqtt.codec.Version.V5)
+    }
+    b.run.count = b.run.count + 1u64
+    let reached = b.run.v311.len() + b.run.v5.len()
+    if b.run.bytes311.len() >= RUN_BYTES || b.run.bytes5.len() >= RUN_BYTES { spill_run(mut b) }
+    .Some(reached)
+}
+
+/// The topic was validated on the way in (`publish_from`), and there are no
+/// properties, so only an over-long topic or payload could fail, which a packet
+/// that was decoded or has passed the size check cannot be.
+fn append_publish(mut out: std.bytes.Bytes, message: blood_mqtt.codec.Publish, version: blood_mqtt.codec.Version) {
+    let none: Vec<blood_mqtt.codec.Property> = Vec.new()
+    let _added = try blood_mqtt.codec.push_publish_qos0(
+        mut out, message.topic, message.payload.view_of(), false, version, none.view_of(), std.u64.MAX,
+    )
+}
+
+fn begin_run(mut b: Broker, publisher: u64, topic: str) {
+    let resolved = take_targets(mut b, publisher, topic)
+    b.run.active = true
+    b.run.publisher = publisher
+    b.run.topic = topic.clone()
+    b.run.max_packet = std.u64.MAX
+    for n in 0u64..resolved.targets.len() {
+        let i = resolved.targets[n].session
+        let conn = b.sessions[i].conn
+        // QoS 0 for a client that is away is not kept.
+        if conn == 0u64 { continue }
+        b.run.max_packet = std.num.min(b.run.max_packet, b.sessions[i].max_packet)
+        if b.sessions[i].version.is_v5() { b.run.v5.push(conn) } else { b.run.v311.push(conn) }
+    }
+    keep_targets(mut b, move resolved)
+}
+
+/// Adds what the run holds to each subscriber's batch.
+fn spill_run(mut b: Broker) {
+    let count = b.run.count
+    if count == 0u64 { return }
+    b.run.count = 0u64
+    for n in 0u64..b.run.v311.len() {
+        let at = pending_of(mut b, b.run.v311[n])
+        b.pending[at].bytes.push_bytes(b.run.bytes311.view_of())
+        b.pending[at].count = b.pending[at].count + count
+        if b.pending[at].bytes.len() >= BATCH_BYTES { flush_at(mut b, at) }
+    }
+    for n in 0u64..b.run.v5.len() {
+        let at = pending_of(mut b, b.run.v5[n])
+        b.pending[at].bytes.push_bytes(b.run.bytes5.view_of())
+        b.pending[at].count = b.pending[at].count + count
+        if b.pending[at].bytes.len() >= BATCH_BYTES { flush_at(mut b, at) }
+    }
+    b.run.bytes311.clear()
+    b.run.bytes5.clear()
+}
+
+/// Hands on what the run holds and ends it.
+fn flush_run(mut b: Broker) {
+    if !b.run.active { return }
+    spill_run(mut b)
+    b.run.active = false
+    b.run.v311.clear()
+    b.run.v5.clear()
+}

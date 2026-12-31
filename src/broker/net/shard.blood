@@ -104,7 +104,7 @@ fn shard_loop(
     stop: std.tasks.CancelSource,
     wakers: [std.sys.Waker],
     own: u64,
-) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Fs, Edge } {
+) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Fs, Edge, ExternalAuth } {
     let events: Vec<std.sys.PollEvent> = Vec.new()
     let redeliver_ns = options.redeliver_every_ms * 1_000_000u64
     let checked_at = std.perf.now_ns()
@@ -172,7 +172,7 @@ fn run_shard(
     wakers: [std.sys.Waker],
     own: u64,
     addresses: std.sync.Shared<std.sync.Mutex<PerAddress>>,
-) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Fs, Edge } {
+) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Fs, Edge, ExternalAuth } {
     let journaling = broker.with { mut b => b.journaling() }
     let l = new_loop(move poller, own, ws_origins, journaling, std.sync.Shared.share(addresses))
     resume_listening(mut l, first, rest, options)
@@ -205,7 +205,9 @@ pub fn serve_sharded(
     let wires: Vec<Wire> = [Wire.Tcp]
     let origins: Vec<str> = Vec.new()
     provide { BareEdge } {
-        run_shards(listeners, wires.view_of(), Vec.view_linear(no_tls), origins.view_of(), broker, config, stop)
+        provide { NoExternalAuth } {
+            run_shards(listeners, wires.view_of(), Vec.view_linear(no_tls), origins.view_of(), broker, config, stop)
+        }
     }
     assert Vec.len_linear(no_tls) == 0u64
     Vec.drain_with(move no_tls) { move context => drop_unused(move context) }
@@ -226,7 +228,9 @@ pub fn serve_sharded_wires(
     for n in 0u64..wires.len() { assert !wires[n].is_tls() || !tls.is_empty() }
     provide { NoLog } {
         provide { SystemEdge } {
-            run_shards(listeners, wires, tls, ws_origins, broker, config, stop)
+            provide { NoExternalAuth } {
+                run_shards(listeners, wires, tls, ws_origins, broker, config, stop)
+            }
         }
     }
 }
@@ -244,12 +248,33 @@ pub fn serve_sharded_wires_logged(
     for n in 0u64..wires.len() { assert !wires[n].is_tls() || !tls.is_empty() }
     provide { StderrLog } {
         provide { SystemEdge } {
+            provide { NoExternalAuth } {
+                run_shards(listeners, wires, tls, ws_origins, broker, config, stop)
+            }
+        }
+    }
+}
+
+/// `serve_sharded_wires_logged`, asking the caller's `ExternalAuth` about logins
+/// when `Config.external_auth` is set.
+pub fn serve_sharded_wires_with_auth(
+    listeners: [std.os.Fd],
+    wires: [Wire],
+    tls: [blood_mqtt.transport.TlsContext],
+    ws_origins: [str],
+    broker: std.sync.Mutex<Broker>,
+    config: ShardConfig,
+    stop: std.tasks.CancelSource,
+) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, blood_mqtt.transport.OpenSsl, Sockets, ExternalAuth } {
+    for n in 0u64..wires.len() { assert !wires[n].is_tls() || !tls.is_empty() }
+    provide { StderrLog } {
+        provide { SystemEdge } {
             run_shards(listeners, wires, tls, ws_origins, broker, config, stop)
         }
     }
 }
 
-/// The shards of `serve_sharded` and `serve_sharded_wires`.
+/// The shards of all of them.
 fn run_shards(
     listeners: [std.os.Fd],
     wires: [Wire],
@@ -258,7 +283,7 @@ fn run_shards(
     broker: std.sync.Mutex<Broker>,
     config: ShardConfig,
     stop: std.tasks.CancelSource,
-) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs, Edge } {
+) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs, Edge, ExternalAuth } {
     let each = wires.len()
     assert each > 0u64 && each <= MAX_LISTENERS && listeners.len() % each == 0u64
     let shards = listeners.len() / each

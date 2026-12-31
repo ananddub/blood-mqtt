@@ -4,9 +4,9 @@ namespace blood_mqtt.broker
 /// Whether the access rules let session `i` read or write `topic`.
 fn may(b: Broker, i: u64, access: AclAccess, topic: str) -> bool {
     let .Some(acl) = b.config.acl else { return true }
-    // With no users configured any name is taken at its word, so it counts as
+    // Where no credentials are checked any name is taken at its word, so it counts as
     // none. The owner is passed where it is: a copy would be made per message.
-    if b.config.users.is_empty() {
+    if !b.config.checks_credentials() {
         acl.permits(.None, b.sessions[i].client_id, access, topic)
     } else {
         acl.permits(b.sessions[i].owner, b.sessions[i].client_id, access, topic)
@@ -33,7 +33,7 @@ fn may_publish(mut b: Broker, i: u64, topic: str) -> bool {
 
 fn may_subscribe(b: Broker, i: u64, filter: str) -> bool {
     let .Some(acl) = b.config.acl else { return true }
-    if b.config.users.is_empty() {
+    if !b.config.checks_credentials() {
         acl.permits_filter(.None, b.sessions[i].client_id, filter)
     } else {
         acl.permits_filter(b.sessions[i].owner, b.sessions[i].client_id, filter)
@@ -70,6 +70,8 @@ pub fn Broker.subscribe_as(
     extras: blood_mqtt.codec.Extras,
 ) -> Option<Vec<u8>> {
     let .Some(i) = session_on(b, conn) else { return .None }
+    // A run was gathered for the subscriptions as they were.
+    flush_run(mut b)
     let key = b.sessions[i].key
     let v5 = b.sessions[i].version.is_v5()
     // It names every filter of this SUBSCRIBE.
@@ -139,6 +141,7 @@ pub fn Broker.subscribe_as(
 pub fn Broker.unsubscribe(mut b: Broker, conn: u64, packet_id: u16, filters: [str]) -> bool {
     let .Some(i) = session_on(b, conn) else { return false }
     let key = b.sessions[i].key
+    flush_run(mut b)
     let reason_codes: Vec<u8> = Vec.new()
     for n in 0u64..filters.len() {
         let existed = b.router.unsubscribe(key, filters[n])

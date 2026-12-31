@@ -104,6 +104,16 @@ pub fn Inbox.fill_from(mut inbox: Inbox, fd: std.os.Fd, max_bytes: u64, limit: u
     }
 }
 
+/// The bytes read and not yet decoded.
+pub fn Inbox.waiting(inbox: Inbox) -> [u8] {
+    inbox.bytes.view_of()[inbox.start..inbox.bytes.len()]
+}
+
+/// Takes the first `n` of `waiting` as dealt with.
+pub fn Inbox.skip(mut inbox: Inbox, n: u64) {
+    inbox.start = inbox.start + std.num.min(n, inbox.bytes.len() - inbox.start)
+}
+
 /// Gives back a buffer that grew large, once everything in it is decoded.
 /// One of up to 128 KiB that just held more than 16 KiB is kept, so that a busy
 /// connection does not allocate on every read; the next small read frees it.

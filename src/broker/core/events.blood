@@ -1,0 +1,61 @@
+// A feed of the messages published to this broker, for bridges, rule engines and
+// audit trails:
+//
+//     let events = std.sync.Channel.new<PublishEvent>(1024u64)
+//     broker.with { mut b => b.set_event_sink(events.sink()) }
+//     // ... receive from `events` on another task
+//
+// With no sink set, publishing costs one test more and copies nothing.
+namespace blood_mqtt.broker
+
+/// One message as it was published, after topic aliases are resolved.
+pub struct PublishEvent {
+    pub topic: str,
+    pub payload: Vec<u8>,
+    /// The publisher's QoS, not what any subscriber gets.
+    pub qos: u8,
+    /// Empty for a message from `Broker.publish`.
+    pub client_id: str,
+}
+
+/// Sends every message published from now on to `sink`, replacing any earlier
+/// one. That is what clients publish (if the access rules let them), wills, and
+/// `Broker.publish`. In a mesh a message is reported only by the node it was
+/// published to.
+///
+/// The broker never waits: an event the sink has no room for is dropped and
+/// counted in `AdminSnapshot.events_dropped`. Give the channel a bound.
+pub fn Broker.set_event_sink(mut b: Broker, move sink: std.sync.Sink<PublishEvent>) {
+    b.clear_event_sink()
+    Vec.push_linear(mut b.events, move sink)
+}
+
+/// Stops the feed and releases the sink, if one is set.
+pub fn Broker.clear_event_sink(mut b: Broker) {
+    let old = std.mem.replace(mut b.events, Vec.new_linear())
+    release_event_sinks(move old)
+}
+
+fn release_event_sinks(move sinks: Vec<std.sync.Sink<PublishEvent>>) {
+    Vec.drain_with(move sinks) { move sink => std.sync.Sink.release(move sink) }
+}
+
+/// The client id of session `i`, copied only when someone is listening.
+fn event_client(b: Broker, i: u64) -> str {
+    if Vec.len_linear(b.events) == 0u64 { return "" }
+    b.sessions[i].client_id.clone()
+}
+
+/// Reports `message` if a sink is set, unless a peer forwarded it.
+fn emit_publish(mut b: Broker, client_id: str, message: blood_mqtt.codec.Publish) {
+    if Vec.len_linear(b.events) == 0u64 || b.from_peer { return }
+    let event = PublishEvent {
+        topic: message.topic.clone(),
+        payload: message.payload.clone(),
+        qos: message.qos,
+        client_id: client_id.clone(),
+    }
+    if std.sync.Sink.try_send(Vec.view_linear(b.events)[0u64], move event).is_err() {
+        b.events_dropped = b.events_dropped + 1u64
+    }
+}

@@ -1,0 +1,270 @@
+// The fast paths for a burst of QoS 0: what subscribers get must be byte for
+// byte what routing each message alone would give them.
+// Run: blood test -k "run"
+namespace blood_mqtt.broker
+
+/// A 3.1.1 (or, with `v5`, an empty-property 5.0) QoS 0 PUBLISH of under 126 bytes.
+fn frame(topic: str, payload: u8, v5: bool) -> Vec<u8> {
+    let name = std.bytes.of_str(topic)
+    let out: Vec<u8> = Vec.new()
+    out.push(0x30u8)
+    out.push((name.len() + 3u64 + (if v5 { 1u64 } else { 0u64 })).to_u8())
+    out.push(0u8)
+    out.push(name.len().to_u8())
+    for i in 0u64..name.len() { out.push(name[i]) }
+    if v5 { out.push(0u8) }
+    out.push(payload)
+    out
+}
+
+fn append(mut out: Vec<u8>, more: [u8]) {
+    for i in 0u64..more.len() { out.push(more[i]) }
+}
+
+/// Everything queued for a client, as the bytes it would be sent.
+fn drain(inbox: std.sync.Channel<Vec<u8>>) -> Vec<u8> {
+    let all: Vec<u8> = Vec.new()
+    loop {
+        match inbox.try_recv() {
+            .Ok(wire) => append(mut all, wire.view_of()),
+            .Err(e) => break,
+        }
+    }
+    all
+}
+
+/// A connected subscriber to `filter`, its CONNACK and SUBACK taken off.
+fn listening(
+    mut b: Broker,
+    client_id: str,
+    filter: str,
+    version: blood_mqtt.codec.Version,
+    inbox: std.sync.Channel<Vec<u8>>,
+) -> u64 {
+    let conn = b.connect_as(connecting(client_id, true), version, inbox.sink()) ?? 0u64
+    assert conn != 0u64
+    let _suback = b.subscribe(conn, 1u16, wanting(filter, 0u8))
+    let _sent = drain(inbox)
+    conn
+}
+
+fn put_one(mut b: Broker, topic: str, payload: u8) {
+    let _sent = try b.publish(publication(topic, [payload], 0u8, false))
+}
+
+test "run: a scan stops where a packet differs" {
+    let data: Vec<u8> = Vec.new()
+    let one = frame("t/1", 1u8, false)
+    append(mut data, one.view_of())
+    append(mut data, frame("t/1", 2u8, false).view_of())
+    let same = scan_burst(data.view_of(), 4096u64)
+    assert same.count == 2u64 && same.length == data.len() && same.first == one.len() && same.largest == one.len()
+    // Another topic, a set flag, a part of a packet, and one over the limit.
+    let other = data.view_of().to_vec()
+    append(mut other, frame("t/2", 3u8, false).view_of())
+    assert scan_burst(other.view_of(), 4096u64).count == 2u64
+    let retained = data.view_of().to_vec()
+    append(mut retained, frame("t/1", 3u8, false).view_of())
+    retained[data.len()] = 0x31u8
+    assert scan_burst(retained.view_of(), 4096u64).count == 2u64
+    assert scan_burst(data[0u64..data.len() - 1u64], 4096u64).count == 1u64
+    assert scan_burst(data.view_of(), one.len() - 1u64).count == 0u64
+    // A length written longer than it need be.
+    let padded: Vec<u8> = [0x30u8, 0x86u8, 0u8, 0u8, 3u8, 116u8, 47u8, 49u8, 1u8]
+    assert scan_burst(padded.view_of(), 4096u64).count == 0u64
+    // A topic said to be longer than its packet.
+    let short: Vec<u8> = [0x30u8, 3u8, 0u8, 9u8, 116u8]
+    assert scan_burst(short.view_of(), 4096u64).count == 0u64
+    let nothing: Vec<u8> = Vec.new()
+    assert scan_burst(nothing.view_of(), 4096u64).count == 0u64
+}
+
+test "run: a batch keeps the order across topics, versions and subscription changes" {
+    let old: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let new: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let late: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let broker = Broker.new(Config {})
+    let _a = listening(mut broker, "old", "t/+", blood_mqtt.codec.Version.V311, old)
+    let _b = listening(mut broker, "new", "t/+", blood_mqtt.codec.Version.V5, new)
+    let c = broker.connect(connecting("late", true), late.sink()) ?? 0u64
+    let _connack = drain(late)
+
+    broker.begin_batch()
+    put_one(mut broker, "t/a", 1u8)
+    put_one(mut broker, "t/a", 2u8)
+    put_one(mut broker, "t/b", 3u8)
+    put_one(mut broker, "t/a", 4u8)
+    let _suback = broker.subscribe(c, 2u16, wanting("t/a", 0u8))
+    put_one(mut broker, "t/a", 5u8)
+    broker.end_batch()
+
+    let want311: Vec<u8> = Vec.new()
+    let want5: Vec<u8> = Vec.new()
+    let names = ["t/a", "t/a", "t/b", "t/a", "t/a"]
+    for n in 0u64..5u64 {
+        append(mut want311, frame(names[n], (n + 1u64).to_u8(), false).view_of())
+        append(mut want5, frame(names[n], (n + 1u64).to_u8(), true).view_of())
+    }
+    assert std.bytes.eq(drain(old).view_of(), want311.view_of())
+    assert std.bytes.eq(drain(new).view_of(), want5.view_of())
+    // The newcomer gets its SUBACK and then only what came after it.
+    let got = drain(late)
+    let after = frame("t/a", 5u8, false)
+    assert got.len() >= after.len() && std.bytes.eq(got[got.len() - after.len()..got.len()], after.view_of())
+    assert got[0u64] == 0x90u8 && got.len() == 2u64 + got[1u64].to_u64() + after.len()
+
+    std.sync.Channel.release(move old)
+    std.sync.Channel.release(move new)
+    std.sync.Channel.release(move late)
+    Broker.close(move broker)
+}
+
+test "run: a long run is handed on whole and in order" {
+    let first: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let second: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let broker = Broker.new(Config {})
+    let _a = listening(mut broker, "first", "t", blood_mqtt.codec.Version.V311, first)
+    let _b = listening(mut broker, "second", "t", blood_mqtt.codec.Version.V311, second)
+    let want: Vec<u8> = Vec.new()
+    broker.begin_batch()
+    for n in 0u64..20_000u64 {
+        put_one(mut broker, "t", (n % 256u64).to_u8())
+        append(mut want, frame("t", (n % 256u64).to_u8(), false).view_of())
+    }
+    broker.end_batch()
+    assert std.bytes.eq(drain(first).view_of(), want.view_of())
+    assert std.bytes.eq(drain(second).view_of(), want.view_of())
+    std.sync.Channel.release(move first)
+    std.sync.Channel.release(move second)
+    Broker.close(move broker)
+}
+
+test "run: a burst goes on as it came, and is refused where it must be decoded" {
+    let sub: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let out: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let five: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let broker = Broker.new(Config {})
+    let _s = listening(mut broker, "sub", "t", blood_mqtt.codec.Version.V311, sub)
+    let p = broker.connect(connecting("pub", true), out.sink()) ?? 0u64
+    let data: Vec<u8> = Vec.new()
+    append(mut data, frame("t", 1u8, false).view_of())
+    append(mut data, frame("t", 2u8, false).view_of())
+    let burst = scan_burst(data.view_of(), 4096u64)
+    assert burst.count == 2u64
+
+    // Outside a batch there is nothing to hold it.
+    assert !publish_burst(mut broker, p, "t", data.view_of(), burst)
+    broker.begin_batch()
+    assert publish_burst(mut broker, p, "t", data.view_of(), burst)
+    broker.end_batch()
+    assert std.bytes.eq(drain(sub).view_of(), data.view_of())
+
+    // A wildcard is no topic name, and no session is no publisher.
+    broker.begin_batch()
+    assert !publish_burst(mut broker, p, "t/#", data.view_of(), burst)
+    assert !publish_burst(mut broker, 999u64, "t", data.view_of(), burst)
+    broker.end_batch()
+    assert drain(sub).is_empty()
+
+    // A 5.0 subscriber needs another form.
+    let _f = listening(mut broker, "five", "t", blood_mqtt.codec.Version.V5, five)
+    broker.begin_batch()
+    assert !publish_burst(mut broker, p, "t", data.view_of(), burst)
+    broker.end_batch()
+    assert drain(sub).is_empty() && drain(five).is_empty()
+
+    std.sync.Channel.release(move sub)
+    std.sync.Channel.release(move out)
+    std.sync.Channel.release(move five)
+    Broker.close(move broker)
+}
+
+/// Whether a broker set up as `config` takes a burst as it came.
+fn takes_bursts(move config: Config) -> bool {
+    let sub: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let out: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let broker = Broker.new(move config)
+    let _s = listening(mut broker, "sub", "t", blood_mqtt.codec.Version.V311, sub)
+    let p = broker.connect(connecting("pub", true), out.sink()) ?? 0u64
+    let data = frame("t", 1u8, false)
+    broker.begin_batch()
+    let taken = publish_burst(mut broker, p, "t", data.view_of(), scan_burst(data.view_of(), 4096u64))
+    broker.end_batch()
+    std.sync.Channel.release(move sub)
+    std.sync.Channel.release(move out)
+    Broker.close(move broker)
+    taken
+}
+
+test "run: a rate limit or a refusing ACL takes the long way" {
+    assert takes_bursts(Config {})
+    let limited = Config {}
+    limited.publish_rate = 1000u64
+    assert !takes_bursts(move limited)
+    let guarded = Config {}
+    guarded.acl = .Some(Acl.new(AclEffect.Deny))
+    assert !takes_bursts(move guarded)
+}
+
+/// Reads until `n` bytes are in, or the connection ends.
+fn take_in(fd: std.os.Fd, mut into: std.bytes.Bytes, n: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    while into.len() < n {
+        if std.sys.Net.recv_upto(fd, mut into, n - into.len())? == 0u64 { break }
+    }
+}
+
+/// A CONNECT for a one-letter client id.
+fn greeting(id: u8) -> Vec<u8> {
+    [0x10u8, 13u8, 0u8, 4u8, 77u8, 81u8, 84u8, 84u8, 4u8, 2u8, 0u8, 60u8, 0u8, 1u8, id]
+}
+
+/// Whether a subscriber to "a/+" gets, unchanged and in order, a stream that a
+/// publisher writes all at once, mostly to one topic.
+fn relays(port: u16) -> bool needs { std.sys.Net } {
+    try {
+        let host = std.sys.SocketAddr.localhost(port)
+        let sub = std.sys.Net.connect(host, .None)?
+        defer std.sys.Net.close_quiet(move sub)
+        std.sys.Net.send(sub, greeting(115u8).view_of())?
+        std.sys.Net.send(sub, [0x82u8, 8u8, 0u8, 1u8, 0u8, 3u8, 97u8, 47u8, 43u8, 0u8])?
+        let answers = std.bytes.Bytes.new()
+        take_in(sub, mut answers, 9u64)?
+
+        let stream: Vec<u8> = Vec.new()
+        for n in 0u64..3000u64 {
+            let topic: str = if n % 97u64 == 96u64 { "a/y" } else { "a/x" }
+            append(mut stream, frame(topic, (n % 256u64).to_u8(), false).view_of())
+        }
+        let publisher = std.sys.Net.connect(host, .None)?
+        defer std.sys.Net.close_quiet(move publisher)
+        std.sys.Net.send(publisher, greeting(112u8).view_of())?
+        let connack = std.bytes.Bytes.new()
+        take_in(publisher, mut connack, 4u64)?
+        std.sys.Net.send(publisher, stream.view_of())?
+        let got = std.bytes.Bytes.new()
+        take_in(sub, mut got, stream.len())?
+        std.bytes.eq(got.view_of(), stream.view_of())
+    } catch {
+        std.sys.IoError { path, kind } => false,
+    }
+}
+
+@timeout(ms: 30000)
+test "run: tcp relays a burst unchanged and in order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let broker = std.sync.Mutex.new(Broker.new(Config {}))
+        let stop = std.tasks.CancelSource.new()
+        scope {
+            let server = fork { serve(listener, broker, ServerOptions {}, stop) }
+            let same = relays(port)
+            std.tasks.CancelSource.cancel(stop)
+            std.tasks.Task.join_ok(move server)
+            assert same
+        }
+        std.tasks.CancelSource.close(move stop)
+        Broker.close(std.sync.Mutex.into_inner(move broker))
+    }
+}

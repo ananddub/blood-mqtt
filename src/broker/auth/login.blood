@@ -16,6 +16,9 @@ pub struct PasswordCheck {
     /// timing does not list the users.
     records: Vec<Vec<u8>>,
     known: bool,
+    username: str,
+    /// `ExternalAuth` is to be asked first.
+    external: bool,
 }
 
 /// Runs the hash: whether the password is right. It touches no broker.
@@ -35,7 +38,8 @@ fn check_of(config: Config, name: str, secret: [u8]) -> PasswordCheck {
     }
     let known = !records.is_empty()
     if !known && !config.users.is_empty() { records.push(config.users[0u64].password.clone()) }
-    PasswordCheck { secret: secret.to_vec(), records, known }
+    let username: str = if config.external_auth { name.clone() } else { "" }
+    PasswordCheck { secret: secret.to_vec(), records, known, username, external: config.external_auth }
 }
 
 /// The check `connect` needs before `connect_checked`: `.None` when it brings no
@@ -49,7 +53,7 @@ pub fn Broker.password_check(
     if version.is_v5() && blood_mqtt.codec.authentication_method(connect.properties.view_of()) is .Some(_) {
         return .None
     }
-    if b.config.users.is_empty() || held_back(b, peer) { return .None }
+    if !b.config.checks_credentials() || held_back(b, peer) { return .None }
     let .Some(name) = connect.username else { return .None }
     let .Some(secret) = connect.password else { return .None }
     .Some(check_of(b.config, name, secret.view_of()))

@@ -12,8 +12,9 @@ pub struct User {
 }
 
 pub struct Config {
-    /// With no users and `allow_anonymous` false, the broker is open. Once
-    /// there is a user, a CONNECT must name one unless `allow_anonymous`.
+    /// With no users, no `external_auth` and `allow_anonymous` false, the
+    /// broker is open. Once there is a user or `external_auth`, a CONNECT must log in
+    /// unless `allow_anonymous`.
     users: Vec<User> = Vec.new(),
     allow_anonymous: bool = false,
     /// How long a QoS 1 message waits for PUBACK before it is sent again.
@@ -71,6 +72,14 @@ pub struct Config {
     auth_timeout_ns: u64 = 10_000_000_000u64,
     /// The least time between two re-authentications of one connection.
     min_reauth_ns: u64 = 1_000_000_000u64,
+    /// The server asks `ExternalAuth` about usernames and passwords
+    /// (`auth/external.blood`), so they are checked even with no users.
+    external_auth: bool = false,
+}
+
+/// Whether a client has to prove who it says it is.
+fn Config.checks_credentials(config: Config) -> bool {
+    !config.users.is_empty() || config.external_auth
 }
 
 const ACCEPTED: u8 = 0u8
@@ -169,7 +178,7 @@ fn credentials_match(config: Config, name: str, secret: [u8]) -> bool {
 /// The CONNACK return code the credentials of `connect` earn. `verified` is what
 /// its `PasswordCheck` found.
 fn authenticate(config: Config, connect: blood_mqtt.codec.Connect, verified: bool) -> u8 {
-    if config.users.is_empty() { return ACCEPTED }
+    if !config.checks_credentials() { return ACCEPTED }
     if connect.username is .Some(_) {
         return if connect.password is .Some(_) && verified { ACCEPTED } else { BAD_CREDENTIALS }
     }

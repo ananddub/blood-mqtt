@@ -2,6 +2,9 @@
 // back, and the QoS 1 window with its acknowledgements and resends.
 namespace blood_mqtt.broker
 
+/// Past this much waiting for all writers together, an event loop writes without
+/// waiting for any one of them to fill, so that a wide fan-out holds little.
+const FILL_TOTAL: u64 = 4_194_304u64
 /// Most bytes of a batch held back for one connection before they are queued.
 const BATCH_BYTES: u64 = 65_536u64
 
@@ -126,6 +129,7 @@ fn take_wakes(mut b: Broker, own: u64, mut out: Vec<u64>) {
 /// byte budget, since it was last taken.
 fn filling(b: Broker, shard: u64, writes: u64) -> bool {
     b.outbound[shard].backlog >= writes || b.outbound[shard].backlog_bytes >= b.config.max_held_bytes / 4u64
+        || (b.held_total >= FILL_TOTAL && !b.outbound[shard].ready.is_empty())
 }
 
 /// The most bytes any connection has been given since `take_ready`.
@@ -145,6 +149,7 @@ pub fn Broker.backlog(b: Broker) -> u64 {
 
 /// Queues what is held back for `conn`. A full queue loses it, as QoS 0 allows.
 fn flush(mut b: Broker, conn: u64) {
+    flush_run(mut b)
     if b.pending.is_empty() { return }
     let .Some(i) = b.pending_index.lookup(conn) else { return }
     flush_at(mut b, i)
@@ -185,6 +190,7 @@ pub fn Broker.begin_batch(mut b: Broker) {
 
 /// Queues what the batch gathered.
 pub fn Broker.end_batch(mut b: Broker) {
+    flush_run(mut b)
     b.batching = false
     for i in 0u64..b.pending.len() {
         flush_at(mut b, i)
@@ -275,7 +281,7 @@ fn deliver_qos0(
     let held = pending_of(mut b, conn)
     b.pending[held].bytes.push_bytes(shared.forms[at].view_of())
     b.pending[held].count = b.pending[held].count + 1u64
-    if b.pending[held].bytes.len() >= BATCH_BYTES { flush(mut b, conn) }
+    if b.pending[held].bytes.len() >= BATCH_BYTES { flush_at(mut b, held) }
     .Some(true)
 }
 
@@ -295,7 +301,7 @@ fn gather_qos0(mut b: Broker, i: u64, message: blood_mqtt.codec.Publish, retain:
         blood_mqtt.codec.CodecError { fault } => false,
     }
     if added { b.pending[held].count = b.pending[held].count + 1u64 }
-    if b.pending[held].bytes.len() >= BATCH_BYTES { flush(mut b, conn) }
+    if b.pending[held].bytes.len() >= BATCH_BYTES { flush_at(mut b, held) }
     added
 }
 
@@ -530,6 +536,8 @@ fn deliver(
     expires_ns: u64,
     mut shared: SharedQos0,
 ) -> Option<bool> {
+    // What a run holds goes first.
+    flush_run(mut b)
     if qos == 0u8 { return deliver_qos0(mut b, i, message, retain, expires_ns, mut shared) }
     if b.sessions[i].queued.len() >= b.config.max_queued { return .Some(false) }
     let size = weight(message)

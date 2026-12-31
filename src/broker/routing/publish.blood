@@ -158,6 +158,7 @@ fn route(mut b: Broker, publisher: u64, message: blood_mqtt.codec.Publish) -> Fa
 }
 
 fn fan_out(mut b: Broker, publisher: u64, copy: blood_mqtt.codec.Publish, expires_ns: u64) -> Fanout {
+    if run_publish(mut b, publisher, copy) is .Some(reached) { return Fanout { queued: reached, dropped: 0u64 } }
     let queued = 0u64
     let dropped = 0u64
     let shared = SharedQos0.new()
@@ -217,6 +218,10 @@ fn publish_from(mut b: Broker, publisher: u64, message: blood_mqtt.codec.Publish
     if !blood_mqtt.codec.is_valid_topic_name(message.topic) {
         fail blood_mqtt.codec.CodecError { fault: blood_mqtt.codec.Fault.Malformed }
     }
+    if Vec.len_linear(b.events) != 0u64 {
+        let client_id: str = if session_keyed(b, publisher) is .Some(i) { event_client(b, i) } else { "" }
+        emit_publish(mut b, client_id, message)
+    }
     route(mut b, publisher, message)
 }
 
@@ -226,7 +231,8 @@ pub fn Broker.publish(mut b: Broker, message: blood_mqtt.codec.Publish) -> Fanou
     publish_from(mut b, 0u64, message)?
 }
 
-fn publish_will(mut b: Broker, will: blood_mqtt.codec.Will) {
+/// `client_id` is for the event feed, as `event_client` gives it.
+fn publish_will(mut b: Broker, will: blood_mqtt.codec.Will, client_id: str) {
     let message = blood_mqtt.codec.Publish {
         topic: will.topic.clone(),
         payload: will.message.clone(),
@@ -236,5 +242,6 @@ fn publish_will(mut b: Broker, will: blood_mqtt.codec.Will) {
         packet_id: 0u16,
         properties: will.properties.clone(),
     }
+    emit_publish(mut b, client_id, message)
     let _sent = route(mut b, 0u64, message)
 }

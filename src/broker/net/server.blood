@@ -127,7 +127,7 @@ fn event_loop(
     broker: std.sync.Mutex<Broker>,
     options: ServerOptions,
     stop: std.tasks.CancelSource,
-) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Fs, Edge } {
+) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Fs, Edge, ExternalAuth } {
     let events: Vec<std.sys.PollEvent> = Vec.new()
     let redeliver_ns = options.redeliver_every_ms * 1_000_000u64
     let checked_at = std.perf.now_ns()
@@ -249,10 +249,12 @@ pub fn serve(
     let wires: Vec<Wire> = [Wire.Tcp]
     let origins: Vec<str> = Vec.new()
     provide { BareEdge } {
-        run_server(
-            listener, Vec.view_linear(none), wires.view_of(), Vec.view_linear(no_tls), origins.view_of(),
-            broker, options, stop,
-        )
+        provide { NoExternalAuth } {
+            run_server(
+                listener, Vec.view_linear(none), wires.view_of(), Vec.view_linear(no_tls), origins.view_of(),
+                broker, options, stop,
+            )
+        }
     }
     close_listeners(move none)
     assert Vec.len_linear(no_tls) == 0u64
@@ -277,7 +279,9 @@ pub fn serve_wires(
     for n in 0u64..wires.len() { assert !wires[n].is_tls() || !tls.is_empty() }
     provide { NoLog } {
         provide { SystemEdge } {
-            run_server(first, rest, wires, tls, ws_origins, broker, options, stop)
+            provide { NoExternalAuth } {
+                run_server(first, rest, wires, tls, ws_origins, broker, options, stop)
+            }
         }
     }
 }
@@ -298,12 +302,35 @@ pub fn serve_wires_logged(
     for n in 0u64..wires.len() { assert !wires[n].is_tls() || !tls.is_empty() }
     provide { StderrLog } {
         provide { SystemEdge } {
+            provide { NoExternalAuth } {
+                run_server(first, rest, wires, tls, ws_origins, broker, options, stop)
+            }
+        }
+    }
+}
+
+/// `serve_wires_logged`, asking the caller's `ExternalAuth` about logins when
+/// `Config.external_auth` is set.
+pub fn serve_wires_with_auth(
+    first: std.os.Fd,
+    rest: [std.os.Fd],
+    wires: [Wire],
+    tls: [blood_mqtt.transport.TlsContext],
+    ws_origins: [str],
+    broker: std.sync.Mutex<Broker>,
+    options: ServerOptions,
+    stop: std.tasks.CancelSource,
+) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, blood_mqtt.transport.OpenSsl, Sockets, ExternalAuth } {
+    assert wires.len() == rest.len() + 1u64 && wires.len() <= MAX_LISTENERS
+    for n in 0u64..wires.len() { assert !wires[n].is_tls() || !tls.is_empty() }
+    provide { StderrLog } {
+        provide { SystemEdge } {
             run_server(first, rest, wires, tls, ws_origins, broker, options, stop)
         }
     }
 }
 
-/// The one event loop of `serve` and `serve_wires`.
+/// The one event loop of all of them.
 fn run_server(
     first: std.os.Fd,
     rest: [std.os.Fd],
@@ -313,7 +340,7 @@ fn run_server(
     broker: std.sync.Mutex<Broker>,
     options: ServerOptions,
     stop: std.tasks.CancelSource,
-) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs, Edge } {
+) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs, Edge, ExternalAuth } {
     seed_from_system(broker)
     provide { std.sys.Poll.Live } {
         try {
