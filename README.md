@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>A small, fast MQTT 3.1.1 and 5.0 broker and client library written in Blood.</strong><br/>
-  1.2 MB binary · ~1.2 MiB idle in Docker · 3.1–3.8M msg/s fan-out on one core
+  1.2 MB binary · ~1.25 MiB idle in Docker · 2.89M msg/s fan-out in Docker (94 MiB peak RAM)
 </p>
 
 ---
@@ -27,10 +27,10 @@
 
 | Metric | Result |
 |---|---|
-| QoS 0 fan-out, 1 CPU core | 3.11M – 3.83M msg/s |
-| Idle memory in Docker (`docker stats`) | ~1.2 MiB |
-| Idle resident set (`VmRSS`) | ~4.7 MiB |
-| Peak memory under the benchmark load (`VmHWM`) | 135 – 141 MiB |
+| QoS 0 fan-out in Docker, 1 CPU core | **2.89M msg/s** (10M / 10M delivered) |
+| Idle memory in Docker (`docker stats`) | **1.25 MiB** |
+| Peak memory in Docker under 10M fan-out | **93.94 MiB** |
+| Idle resident set (`VmRSS`, native) | ~4.33 MiB |
 | Binary (`--release --lto full`) | 1.2 MB |
 | Container image | 15.5 MB |
 
@@ -40,12 +40,10 @@ pages.
 
 ### Benchmark method
 
-[`emqtt-bench`](https://github.com/emqx/emqtt-bench) over host networking, with
-the broker limited to 1 CPU core and 1 GB RAM: 200 subscribers, 20 publishers
-and 50,000 published QoS 0 messages (10 million deliveries). The throughput
-figure is the peak rate. Throughput and peak memory were measured before shared
-subscriptions, topic aliases and persistence were added. Results depend on
-hardware, payload and subscriber count.
+[`emqtt-bench`](https://github.com/emqx/emqtt-bench) against `dubeyanand/blood-mqtt:latest`
+over `--network host`, with the container limited to `--cpus=1 --memory=1g`:
+200 subscribers, 20 publishers, and 50,000 published QoS 0 messages (10,000,000
+deliveries, 100% delivered). Results depend on hardware, payload, and subscriber count.
 
 ## Requirements
 
