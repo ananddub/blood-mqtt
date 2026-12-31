@@ -1,6 +1,6 @@
 // MQTT 3.1.1 and 5.0 packet types and codec errors.
 //
-// Covers all MQTT 3.1.1 packets (what 5.0 adds is in v5.blood): CONNECT, CONNACK, PUBLISH (QoS 0, 1 and 2),
+// Covers all MQTT 3.1.1 packets (what 5.0 adds is further down, and in property.blood): CONNECT, CONNACK, PUBLISH (QoS 0, 1 and 2),
 // PUBACK, PUBREC, PUBREL, PUBCOMP, SUBSCRIBE, SUBACK, UNSUBSCRIBE, UNSUBACK,
 // PINGREQ, PINGRESP, DISCONNECT, and 5.0's AUTH.
 namespace blood_mqtt.codec
@@ -91,7 +91,7 @@ pub enum Packet {
 // ---- v5 ----
 //
 // MQTT 5.0 (protocol level 5): versions and what travels beside a packet.
-// Properties are in property.blood, reason codes in reason.blood.
+// Properties are in property.blood, reason codes further down.
 //
 // 5.0 puts a property list on almost every packet and a reason code on the
 // acknowledgements. CONNECT, PUBLISH and the will carry their properties in the

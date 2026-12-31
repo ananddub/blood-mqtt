@@ -438,18 +438,22 @@ only by tests here) and keeps the decoder's `Reader` move-only.
 ## Layout
 
     src/main.blood, demo.blood   the command line
-    src/broker/                  state, routing, delivery, event loops and their TLS
-                                 and WebSocket layers, the peer mesh,
-                                 persistence and the users and ACL files
+    src/broker/                  the peer mesh (cluster) and persistence (persist)
+      core/                      broker state, connect, packet handling, metrics
+      net/                       event loops, shards, connections, TLS and WebSocket
+      routing/                   topic router, publish and delivery
+      auth/                      users, enhanced authentication, ACL, rate limits
     src/client/                  one session (reader, writer, keep-alive) and reconnect
     src/session/                 the client's QoS bookkeeping
     src/codec/                   packets to bytes and back
     src/transport/               the byte stream: TCP, TLS, WebSocket or a mock
 
-Each file starts with a comment saying what it holds. Tests sit beside the code
-as `*_test.blood`. A file or test name with `mqtt311` / `mqtt 3.1.1` or `mqtt5`
+Each file starts with a comment saying what it holds. Tests are in the `tests/`
+folder of each module, as `*_test.blood`; the codec's benchmarks are in
+`src/codec/tests/`. A file or test name with `mqtt311` / `mqtt 3.1.1` or `mqtt5`
 / `mqtt 5.0` covers that protocol version; names without one are not about a
-version. `*_helpers_test.blood` holds shared test code.
+version. `*_helpers_test.blood` holds shared test code. A folder does not change
+a file's namespace: everything under `src/broker/` is `blood_mqtt.broker`.
 
 ## Defaults & Resource Limits
 

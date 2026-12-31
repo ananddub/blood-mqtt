@@ -22,11 +22,14 @@
 // A connection's channel holds what its socket is not ready for. When that is
 // full the broker drops QoS 0 messages and redelivers QoS 1 ones later.
 //
+// The files of `broker/net/`:
 //   server.blood       options, the event loop and its timers
+//   shard.blood        one event loop per core
 //   connections.blood  the connection table: accepting and closing
 //   client_io.blood    reading packets from a socket and writing to it
 //   stream.blood       the TLS and WebSocket layers
 //   edge.blood         the TLS engine and peer addresses, as a service
+//   timers.blood       deadline buckets
 namespace blood_mqtt.broker
 
 /// Most connections a server takes unless told otherwise, as EMQX does. A

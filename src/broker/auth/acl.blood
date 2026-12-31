@@ -163,7 +163,7 @@ fn filter_covers(pattern: [str], wanted: str, reserved: bool) -> bool {
 //
 // A rule is `allow|deny`, `read|write|readwrite`, `all|client:<id>`, then the
 // topic filter, which is the rest of the line. The first rule that matches
-// decides (see `acl.blood`); with none, `default` does, and without that line it
+// decides (see the top of this file); with none, `default` does, and without that line it
 // denies. There is no `user:<name>`: a broker with no users takes any name at its
 // word, so such a rule would never apply.
 

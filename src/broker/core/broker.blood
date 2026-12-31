@@ -1,14 +1,18 @@
 // The broker's state: sessions, subscriptions, retained messages, wills and
-// QoS 1 delivery. It does no I/O; `server.blood` puts it on TCP.
+// QoS 1 delivery. It does no I/O; `net/server.blood` puts it on TCP.
 //
-//   broker.blood     the state itself, and finding and dropping its entries
-//   router.blood     subscriptions; topic_tree.blood finds who wants a name
-//   target_cache.blood  where the latest topics went
-//   connect.blood    CONNECT, takeover, disconnect, wills and expiry
-//   publish.blood    routing a message to its subscribers, and retaining it
-//   persist.blood    snapshots and the log on disk; users_file.blood reads passwords
-//   delivery.blood   queueing bytes for a connection, batching and QoS 1
-//   handle.blood     acting on the packets of a connected client
+// The folders of `broker/`:
+//   core/     broker.blood    the state itself, and finding and dropping its entries
+//             connect.blood   CONNECT, takeover, disconnect, wills and expiry
+//             handle.blood    acting on the packets of a connected client
+//             metrics.blood   counters and gauges
+//   routing/  router.blood    subscriptions, and who wants a name
+//             target_cache.blood  where the latest topics went
+//             publish.blood   routing a message to its subscribers, and retaining it
+//             delivery.blood  queueing bytes for a connection, batching and QoS 1
+//   auth/     passwords, enhanced authentication, topic access and rate limits
+//   net/      the event loops and their listeners (see net/server.blood)
+//   persist.blood    snapshots and the log on disk
 //   cluster.blood    links to the other nodes of a mesh
 //
 // Each connection has a `std.sync.Channel<Vec<u8>>` of encoded packets. The
