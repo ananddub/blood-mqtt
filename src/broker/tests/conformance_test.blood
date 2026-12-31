@@ -1,0 +1,737 @@
+// MQTT 3.1.1 and 5.0 conformance, after the Eclipse Paho, EMQX, FlashMQ and
+// HiveMQ broker suites. Run: blood test -k "conformance"
+namespace blood_mqtt.broker
+
+/// A 3.1.1 connection, with its CONNACK read.
+fn attach_v3(mut b: Broker, move connect: blood_mqtt.codec.Connect, out: std.sync.Channel<Vec<u8>>) -> u64 {
+    let conn = b.connect(connect, out.sink()) ?? 0u64
+    assert conn != 0u64
+    skip(out)
+    conn
+}
+
+/// Subscribes one filter with 5.0 option bits, reading the SUBACK off `out`.
+fn listen(mut b: Broker, conn: u64, filter: str, qos: u8, options: u8, out: std.sync.Channel<Vec<u8>>) {
+    let extras = blood_mqtt.codec.Extras { options: [options] }
+    let codes = b.subscribe_as(conn, 1u16, wanting(filter, qos), extras) ?? Vec.new()
+    assert codes.len() == 1u64 && codes[0u64] == qos
+    skip(out)
+}
+
+fn forward(mut b: Broker, conn: u64, move publish: blood_mqtt.codec.Publish) {
+    assert b.handle(conn, blood_mqtt.codec.Packet.Publish { publish }) is .Continue
+}
+
+/// `publish_on` for a 3.1.1 connection.
+fn publish_v3(out: std.sync.Channel<Vec<u8>>) -> Option<blood_mqtt.codec.Publish> {
+    match take(out) {
+        .Some(packet) => match packet {
+            blood_mqtt.codec.Packet.Publish { publish } => .Some(publish.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// The topic of the next PUBLISH queued for a 3.1.1 connection is `topic`.
+fn next_topic_is(out: std.sync.Channel<Vec<u8>>, topic: str) -> bool {
+    match publish_v3(out) {
+        .Some(publish) => publish.topic == topic,
+        .None => false,
+    }
+}
+
+/// How many PUBLISHes a subscription to `filter` gets for one message on `topic`.
+fn hits(filter: str, topic: str) -> u64 {
+    let out = inbox()
+    let b = Broker.new(Config {})
+    let conn = attach_v3(mut b, connecting("s", true), out)
+    listen(mut b, conn, filter, 0u8, 0u8, out)
+    put(mut b, publication(topic, [1u8], 0u8, false))
+    let count = out.len()
+    b.close()
+    out.release()
+    count
+}
+
+// ---- topics and wildcards ----
+
+test "conformance: + matches exactly one level, empty ones included" {
+    assert hits("a/+/b", "a/x/b") == 1u64
+    assert hits("a/+/b", "a//b") == 1u64
+    assert hits("a/+/b", "a/b") == 0u64
+    assert hits("a/+/b", "a/x/y/b") == 0u64
+    assert hits("a/+", "a/") == 1u64
+    assert hits("a/+", "a") == 0u64
+    assert hits("+", "a") == 1u64
+    assert hits("+", "a/b") == 0u64
+}
+
+test "conformance: # matches its parent and every level below" {
+    assert hits("#", "a") == 1u64
+    assert hits("#", "a/b/c") == 1u64
+    assert hits("#", "/") == 1u64
+    assert hits("sport/#", "sport") == 1u64
+    assert hits("sport/#", "sport/tennis/p1") == 1u64
+    assert hits("sport/#", "sports") == 0u64
+    assert hits("+/tennis/#", "sport/tennis") == 1u64
+}
+
+test "conformance: leading and trailing / are levels of their own" {
+    assert hits("/finance", "/finance") == 1u64
+    assert hits("finance", "/finance") == 0u64
+    assert hits("+", "/finance") == 0u64
+    assert hits("+/+", "/finance") == 1u64
+    assert hits("/+", "/finance") == 1u64
+    assert hits("a/", "a") == 0u64
+    assert hits("a", "a/") == 0u64
+    assert hits("a/", "a/") == 1u64
+}
+
+test "conformance: $$ topics are hidden from filters that start with a wildcard" {
+    assert hits("#", "$$SYS/uptime") == 0u64
+    assert hits("+/uptime", "$$SYS/uptime") == 0u64
+    assert hits("+", "$$SYS") == 0u64
+    assert hits("$$SYS/#", "$$SYS/uptime") == 1u64
+    assert hits("$$SYS/+", "$$SYS/uptime") == 1u64
+    // Only the first level is special.
+    assert hits("a/+", "a/$$b") == 1u64
+
+    // The same holds for retained replay.
+    let out = inbox()
+    let b = Broker.new(Config {})
+    put(mut b, publication("$$SYS/kept", [1u8], 0u8, true))
+    put(mut b, publication("plain", [1u8], 0u8, true))
+    let conn = attach_v3(mut b, connecting("s", true), out)
+    listen(mut b, conn, "#", 0u8, 0u8, out)
+    assert next_topic_is(out, "plain") && out.len() == 0u64
+    listen(mut b, conn, "$$SYS/#", 0u8, 0u8, out)
+    assert next_topic_is(out, "$$SYS/kept") && out.len() == 0u64
+    b.close()
+    out.release()
+}
+
+test "conformance: misplaced wildcards are refused and do not subscribe" {
+    let out = inbox()
+    let b = Broker.new(Config {})
+    let conn = attach_v3(mut b, connecting("s", true), out)
+    for filter in ["a/#/b", "a#", "a/b+", "+a", ""] {
+        let codes = b.subscribe(conn, 1u16, wanting(filter, 0u8)) ?? Vec.new()
+        assert codes.len() == 1u64 && codes[0u64] == blood_mqtt.codec.SUBACK_FAILURE
+        skip(out)
+    }
+    put(mut b, publication("a/x/b", [1u8], 0u8, false))
+    assert out.len() == 0u64
+    // A topic name may hold no wildcard at all.
+    for topic in ["a/+", "a/#", ""] {
+        let bad = publication(topic, [1u8], 0u8, false)
+        assert b.handle(conn, blood_mqtt.codec.Packet.Publish { publish: bad }) is .Violation
+    }
+    b.close()
+    out.release()
+}
+
+// ---- session takeover ----
+
+test "conformance: a second connection takes over with 0x8E and the old will fires" {
+    let watch = inbox()
+    let old = inbox()
+    let new = inbox()
+    let b = Broker.new(Config {})
+    let watcher = attach_v3(mut b, connecting("watch", true), watch)
+    listen(mut b, watcher, "will/#", 0u8, 0u8, watch)
+    let first = join(mut b, with_will("same", "will/first", false), old)
+    let second = join(mut b, connecting("same", true), new)
+
+    let .Some(told) = take5(old) else { assert false }
+    assert told.packet is .Disconnect
+    assert told.extras.reason_code == blood_mqtt.codec.REASON_SESSION_TAKEN_OVER
+    assert next_topic_is(watch, "will/first")
+    assert b.connection_count() == 2u64 && b.session_count() == 2u64
+    // The old connection number is dead; the new one works.
+    assert b.handle(first, blood_mqtt.codec.Packet.Pingreq) is .Violation
+    assert b.handle(second, blood_mqtt.codec.Packet.Pingreq) is .Continue
+    b.drop_connection(first)
+    assert b.connection_count() == 2u64
+    b.close()
+    watch.release()
+    old.release()
+    new.release()
+}
+
+test "conformance: takeover without clean start keeps the subscriptions" {
+    let old = inbox()
+    let new = inbox()
+    let b = Broker.new(Config {})
+    let first = attach_v3(mut b, connecting("same", false), old)
+    listen(mut b, first, "t", 1u8, 0u8, old)
+    assert b.connect(connecting("same", false), new.sink()).is_some()
+    assert connack_is(new, true, 0u8)
+    // 3.1.1 has no server DISCONNECT.
+    assert old.len() == 0u64
+    put(mut b, publication("t", [1u8], 1u8, false))
+    assert publish_is(new, "t", 1u8, false, false).is_some()
+    b.close()
+    old.release()
+    new.release()
+}
+
+// ---- retained ----
+
+test "conformance: a retained message is set, overwritten and deleted by an empty one" {
+    let live = inbox()
+    let late = inbox()
+    let b = Broker.new(Config {})
+    let early = attach_v3(mut b, connecting("early", true), live)
+    listen(mut b, early, "r/t", 0u8, 0u8, live)
+    put(mut b, publication("r/t", [1u8], 0u8, true))
+    put(mut b, publication("r/t", [2u8], 0u8, true))
+    // An existing subscription sees them as ordinary messages.
+    for n in [1u8, 2u8] {
+        let .Some(got) = publish_v3(live) else { assert false }
+        assert !got.retain && got.payload[0u64] == n
+    }
+
+    let first = attach_v3(mut b, connecting("first", true), late)
+    listen(mut b, first, "r/t", 0u8, 0u8, late)
+    let .Some(kept) = publish_v3(late) else { assert false }
+    assert kept.retain && kept.payload[0u64] == 2u8 && late.len() == 0u64
+
+    let none: Vec<u8> = Vec.new()
+    put(mut b, publication("r/t", none.view_of(), 0u8, true))
+    // The deleting message is still delivered to who is subscribed.
+    let .Some(gone) = publish_v3(live) else { assert false }
+    assert gone.payload.is_empty() && !gone.retain
+    skip(late)
+    listen(mut b, first, "r/t", 0u8, 0u8, late)
+    assert late.len() == 0u64
+    b.close()
+    live.release()
+    late.release()
+}
+
+test "conformance: a wildcard subscription replays every matching retained message once" {
+    let out = inbox()
+    let b = Broker.new(Config {})
+    for topic in ["w/a", "w/b", "w/a/deep", "other"] {
+        put(mut b, publication(topic, [1u8], 1u8, true))
+    }
+    let conn = attach_v3(mut b, connecting("s", true), out)
+    listen(mut b, conn, "w/+", 0u8, 0u8, out)
+    let a = false
+    let bee = false
+    for _ in 0u64..2u64 {
+        let .Some(got) = publish_v3(out) else { assert false }
+        // Delivered at the lower of the two QoS levels, marked as retained.
+        assert got.retain && got.qos == 0u8
+        if got.topic == "w/a" { a = true }
+        if got.topic == "w/b" { bee = true }
+    }
+    assert a && bee && out.len() == 0u64
+    listen(mut b, conn, "w/#", 0u8, 0u8, out)
+    assert out.len() == 3u64
+    b.close()
+    out.release()
+}
+
+// ---- 5.0 subscription options and properties ----
+
+test "conformance: No Local withholds only the client's own publications" {
+    let mine = inbox()
+    let theirs = inbox()
+    let b = Broker.new(Config {})
+    let me = join(mut b, connecting("me", true), mine)
+    let other = join(mut b, connecting("other", true), theirs)
+    listen(mut b, me, "t", 0u8, blood_mqtt.codec.NO_LOCAL, mine)
+    listen(mut b, other, "t", 0u8, 0u8, theirs)
+    forward(mut b, me, publication("t", [1u8], 0u8, false))
+    assert mine.len() == 0u64
+    let .Some(seen) = publish_on(theirs) else { assert false }
+    assert seen.topic == "t"
+    forward(mut b, other, publication("t", [1u8], 0u8, false))
+    let .Some(own) = publish_on(mine) else { assert false }
+    assert own.topic == "t"
+    b.close()
+    mine.release()
+    theirs.release()
+}
+
+test "conformance: Retain As Published keeps the publisher's retain flag" {
+    let keeps = inbox()
+    let clears = inbox()
+    let b = Broker.new(Config {})
+    let a = join(mut b, connecting("keeps", true), keeps)
+    let c = join(mut b, connecting("clears", true), clears)
+    listen(mut b, a, "t", 0u8, blood_mqtt.codec.RETAIN_AS_PUBLISHED, keeps)
+    listen(mut b, c, "t", 0u8, 0u8, clears)
+    for retain in [true, false] {
+        put(mut b, publication("t", [1u8], 0u8, retain))
+        let .Some(kept) = publish_on(keeps) else { assert false }
+        let .Some(cleared) = publish_on(clears) else { assert false }
+        assert kept.retain == retain && !cleared.retain
+    }
+    b.close()
+    keeps.release()
+    clears.release()
+}
+
+test "conformance: Retain Handling 0 always replays, 1 only when new, 2 never" {
+    let b = Broker.new(Config {})
+    put(mut b, publication("t", [1u8], 0u8, true))
+    // Options byte, and the replays for the first and the repeated SUBSCRIBE.
+    let cases: Vec<(u8, u64, u64)> = [
+        (0u8, 1u64, 1u64),
+        (blood_mqtt.codec.RETAIN_IF_NEW, 1u64, 0u64),
+        (blood_mqtt.codec.RETAIN_NEVER, 0u64, 0u64),
+    ]
+    for n in 0u64..cases.len() {
+        let (options, first, again) = cases[n]
+        let out = inbox()
+        let conn = join(mut b, connecting("h-$n", true), out)
+        listen(mut b, conn, "t", 0u8, options, out)
+        assert out.len() == first
+        for _ in 0u64..first { skip(out) }
+        listen(mut b, conn, "t", 0u8, options, out)
+        assert out.len() == again
+        b.disconnect(conn)
+        out.release()
+    }
+    b.close()
+}
+
+test "conformance: a request and its reply carry ResponseTopic and CorrelationData" {
+    let asker = inbox()
+    let replier = inbox()
+    let b = Broker.new(Config {})
+    let a = join(mut b, connecting("asker", true), asker)
+    let r = join(mut b, connecting("replier", true), replier)
+    listen(mut b, a, "reply/asker", 1u8, 0u8, asker)
+    listen(mut b, r, "request", 1u8, 0u8, replier)
+
+    let request = message("request", [
+        blood_mqtt.codec.Property.ResponseTopic { value: "reply/asker" },
+        blood_mqtt.codec.Property.CorrelationData { value: [0u8, 0xFFu8, 7u8] },
+    ])
+    forward(mut b, a, move request)
+    skip(asker) // PUBACK
+    let .Some(got) = publish_on(replier) else { assert false }
+    assert got.properties.len() == 2u64
+    let reply_to = ""
+    let tag: Vec<u8> = Vec.new()
+    for i in 0u64..got.properties.len() {
+        match got.properties[i] {
+            blood_mqtt.codec.Property.ResponseTopic { value } => { reply_to = value.clone() }
+            blood_mqtt.codec.Property.CorrelationData { value } => { tag = value.clone() }
+            _ => assert false,
+        }
+    }
+    assert reply_to == "reply/asker" && tag.len() == 3u64 && tag[1u64] == 0xFFu8
+
+    let reply = message(reply_to, [blood_mqtt.codec.Property.CorrelationData { value: tag.clone() }])
+    forward(mut b, r, move reply)
+    let .Some(answer) = publish_on(asker) else { assert false }
+    assert answer.topic == "reply/asker" && answer.properties.len() == 1u64
+    match answer.properties[0u64] {
+        blood_mqtt.codec.Property.CorrelationData { value } => assert value.len() == 3u64 && value[2u64] == 7u8,
+        _ => assert false,
+    }
+    b.close()
+    asker.release()
+    replier.release()
+}
+
+fn pause_ms(ms: u64) needs { std.tasks.Tasks } {
+    let never = std.tasks.CancelSource.new()
+    let _waited = std.tasks.CancelToken.wait_timeout(std.tasks.CancelSource.token(never), ms * 1_000_000u64)
+    std.tasks.CancelSource.close(move never)
+}
+
+fn expiry_left(publish: blood_mqtt.codec.Publish) -> u32 {
+    for i in 0u64..publish.properties.len() {
+        if publish.properties[i] is .MessageExpiry(seconds) { return seconds }
+    }
+    0u32
+}
+
+test "conformance: Message Expiry counts down while queued and retained" {
+    provide { std.tasks.PoolTasks } {
+        let first = inbox()
+        let back = inbox()
+        let late = inbox()
+        let b = Broker.new(Config {})
+        let asking = connecting("away", false)
+        asking.properties = [blood_mqtt.codec.Property.SessionExpiry { seconds: 100u32 }]
+        let away = join(mut b, asking, first)
+        listen(mut b, away, "q/#", 1u8, 0u8, first)
+        b.disconnect(away)
+
+        let long = message("q/long", [blood_mqtt.codec.Property.MessageExpiry { seconds: 100u32 }])
+        long.retain = true
+        put(mut b, long)
+        put(mut b, message("q/short", [blood_mqtt.codec.Property.MessageExpiry { seconds: 1u32 }]))
+        pause_ms(1_100u64)
+
+        let _again = join(mut b, asking, back)
+        let .Some(queued) = publish_on(back) else { assert false }
+        assert queued.topic == "q/long"
+        assert expiry_left(queued) > 90u32 && expiry_left(queued) < 100u32
+        // The one that ran out is never sent.
+        assert back.len() == 0u64
+
+        let other = join(mut b, connecting("late", true), late)
+        listen(mut b, other, "q/#", 1u8, 0u8, late)
+        let .Some(kept) = publish_on(late) else { assert false }
+        assert kept.retain && expiry_left(kept) > 90u32 && expiry_left(kept) < 100u32
+        b.close()
+        first.release()
+        back.release()
+        late.release()
+    }
+}
+
+// ---- QoS 2 ----
+
+/// The next packet is a PUBREC or PUBCOMP (`done`) for `id`.
+fn exchange_is(out: std.sync.Channel<Vec<u8>>, done: bool, id: u16) -> bool {
+    match take(out) {
+        .Some(packet) => match packet {
+            blood_mqtt.codec.Packet.Pubrec { packet_id } => !done && packet_id == id,
+            blood_mqtt.codec.Packet.Pubcomp { packet_id } => done && packet_id == id,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+fn exactly_once(topic: str, dup: bool) -> blood_mqtt.codec.Packet {
+    let publish = publication(topic, [9u8], 2u8, false)
+    publish.packet_id = 77u16
+    publish.dup = dup
+    blood_mqtt.codec.Packet.Publish { publish }
+}
+
+test "conformance: a QoS 2 PUBLISH resent with DUP before PUBREL is delivered once" {
+    let from = inbox()
+    let again = inbox()
+    let to = inbox()
+    let b = Broker.new(Config {})
+    let sub = attach_v3(mut b, connecting("sub", true), to)
+    listen(mut b, sub, "t", 2u8, 0u8, to)
+    let publisher = attach_v3(mut b, connecting("pub", false), from)
+
+    assert b.handle(publisher, exactly_once("t", false)) is .Continue
+    assert exchange_is(from, false, 77u16)
+    assert b.handle(publisher, exactly_once("t", true)) is .Continue
+    assert exchange_is(from, false, 77u16)
+    assert to.len() == 1u64
+
+    // Also across a reconnect that resumes the session.
+    b.drop_connection(publisher)
+    let resumed = attach_v3(mut b, connecting("pub", false), again)
+    assert b.handle(resumed, exactly_once("t", true)) is .Continue
+    assert exchange_is(again, false, 77u16)
+    assert to.len() == 1u64
+
+    assert b.handle(resumed, blood_mqtt.codec.Packet.Pubrel { packet_id: 77u16 }) is .Continue
+    assert exchange_is(again, true, 77u16)
+    // The id is free again, so this is a new message.
+    assert b.handle(resumed, exactly_once("t", false)) is .Continue
+    assert to.len() == 2u64
+    b.close()
+    from.release()
+    again.release()
+    to.release()
+}
+
+// ---- malformed and oversized packets ----
+
+/// The fault of decoding `bytes`, or `.None` if they are accepted or incomplete.
+fn fault_of(bytes: [u8], version: blood_mqtt.codec.Version) -> Option<blood_mqtt.codec.Fault> {
+    try {
+        let _framed = blood_mqtt.codec.decode_as(bytes, 1024u64, version)?
+        Option.None
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => Option.Some(fault),
+    }
+}
+
+test "conformance: malformed packets are rejected by both versions" {
+    let bad: Vec<Vec<u8>> = [
+        [0x00u8, 0x00u8],                                     // reserved type 0
+        [0x36u8, 5u8, 0u8, 1u8, 116u8, 0u8, 1u8],             // QoS 3
+        [0x38u8, 3u8, 0u8, 1u8, 116u8],                       // DUP at QoS 0
+        [0x32u8, 5u8, 0u8, 1u8, 116u8, 0u8, 0u8],             // packet id 0
+        [0x30u8, 3u8, 0u8, 1u8, 0u8],                         // NUL in a topic
+        [0x30u8, 3u8, 0u8, 1u8, 0xC0u8],                      // topic is not UTF-8
+        [0x30u8, 3u8, 0u8, 9u8, 116u8],                       // topic overruns the packet
+        [0x60u8, 2u8, 0u8, 1u8],                              // PUBREL flags 0000
+        [0x80u8, 6u8, 0u8, 1u8, 0u8, 1u8, 116u8, 0u8],        // SUBSCRIBE flags 0000
+        [0x82u8, 2u8, 0u8, 1u8],                              // SUBSCRIBE with no filter
+        [0xC1u8, 0u8],                                        // PINGREQ with a flag
+        [0xC0u8, 1u8, 0u8],                                   // PINGREQ with a body
+        [0x30u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8],     // 5-byte remaining length
+        // CONNECT with the reserved connect flag set.
+        [0x10u8, 12u8, 0u8, 4u8, 77u8, 81u8, 84u8, 84u8, 4u8, 3u8, 0u8, 60u8, 0u8, 0u8],
+    ]
+    for version in [blood_mqtt.codec.Version.V311, blood_mqtt.codec.Version.V5] {
+        for n in 0u64..bad.len() {
+            assert fault_of(bad[n].view_of(), version) is .Some(_)
+        }
+    }
+}
+
+test "conformance: a packet over the size limit is refused from its header" {
+    // 2000 bytes announced, none sent.
+    let header: [u8; 3] = [0x30u8, 0xD0u8, 0x0Fu8]
+    for version in [blood_mqtt.codec.Version.V311, blood_mqtt.codec.Version.V5] {
+        assert fault_of(header, version) is .Some(.TooLarge)
+    }
+}
+
+// ---- over TCP: keep-alive, wills, and closing on bad input ----
+
+const MAX_PACKET: u64 = 1024u64
+
+/// Sends one packet as `version`.
+fn transmit(fd: std.os.Fd, packet: blood_mqtt.codec.Packet, version: blood_mqtt.codec.Version)
+    needs { std.sys.Net }
+{
+    let sent = try {
+        let wire = blood_mqtt.codec.encode_as(packet, version, blood_mqtt.codec.Extras {})?
+        std.sys.Net.send(fd, wire.view_of())?
+        true
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => false,
+        std.sys.IoError { path, kind } => false,
+    }
+    assert sent
+}
+
+/// The next packet, or `.None` once the server has closed the connection.
+fn arrival(fd: std.os.Fd, mut unread: blood_mqtt.transport.Inbox, version: blood_mqtt.codec.Version)
+    -> Option<blood_mqtt.transport.Received>
+    needs { std.sys.Net }
+{
+    try {
+        loop {
+            if blood_mqtt.transport.buffered_as(mut unread, 4096u64, version)? is .Some(received) {
+                return .Some(received)
+            }
+            let chunk = std.bytes.Bytes.new()
+            if std.sys.Net.recv_upto(fd, mut chunk, 4096u64)? == 0u64 { return .None }
+            unread.push(chunk.view_of())
+        }
+        Option.None
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => { assert false },
+        std.sys.IoError { path, kind } => Option.None,
+    }
+}
+
+/// The server closed without sending anything more.
+fn closed(fd: std.os.Fd, mut unread: blood_mqtt.transport.Inbox, version: blood_mqtt.codec.Version) -> bool
+    needs { std.sys.Net }
+{
+    arrival(fd, mut unread, version).is_none()
+}
+
+/// The server sent DISCONNECT with `reason`, then closed.
+fn cut_with(fd: std.os.Fd, mut unread: blood_mqtt.transport.Inbox, reason: u8) -> bool needs { std.sys.Net } {
+    let .Some(told) = arrival(fd, mut unread, blood_mqtt.codec.Version.V5) else { return false }
+    told.packet is .Disconnect && told.extras.reason_code == reason
+        && closed(fd, mut unread, blood_mqtt.codec.Version.V5)
+}
+
+/// Opens a connection and gets an accepting CONNACK on it.
+fn dial_in(
+    port: u16,
+    move connect: blood_mqtt.codec.Connect,
+    version: blood_mqtt.codec.Version,
+    mut unread: blood_mqtt.transport.Inbox,
+) -> std.os.Fd
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    transmit(fd, blood_mqtt.codec.Packet.Connect { connect }, version)
+    let .Some(answer) = arrival(fd, mut unread, version) else { assert false }
+    match answer.packet {
+        blood_mqtt.codec.Packet.Connack { session_present, return_code } => assert return_code == 0u8,
+        _ => assert false,
+    }
+    fd
+}
+
+fn mortal(client_id: str, keep_alive: u16) -> blood_mqtt.codec.Connect {
+    let connect = with_will(client_id, "will/$client_id", false)
+    connect.keep_alive = keep_alive
+    connect
+}
+
+/// The watcher's next message is the will of `client_id`.
+fn will_of(fd: std.os.Fd, mut unread: blood_mqtt.transport.Inbox, client_id: str) -> bool
+    needs { std.sys.Net }
+{
+    let .Some(got) = arrival(fd, mut unread, blood_mqtt.codec.Version.V311) else { return false }
+    match got.packet {
+        blood_mqtt.codec.Packet.Publish { publish } => {
+            if publish.qos > 0u8 {
+                transmit(fd, blood_mqtt.codec.Packet.Puback { packet_id: publish.packet_id }, blood_mqtt.codec.Version.V311)
+            }
+            publish.topic == "will/$client_id"
+        }
+        _ => false,
+    }
+}
+
+/// Subscribes to `will/#` with no keep-alive of its own.
+fn start_watching(port: u16, mut unread: blood_mqtt.transport.Inbox) -> std.os.Fd
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let v3 = blood_mqtt.codec.Version.V311
+    let connect = connecting("watcher", true)
+    connect.keep_alive = 0u16
+    let fd = dial_in(port, move connect, v3, mut unread)?
+    let subscriptions = wanting("will/#", 1u8)
+    transmit(fd, blood_mqtt.codec.Packet.Subscribe { packet_id: 1u16, subscriptions }, v3)
+    assert arrival(fd, mut unread, v3) is .Some(_) // SUBACK
+    fd
+}
+
+/// Keep-alive 1 s: silence is cut at 1.5 s, PINGREQ keeps a connection, and a
+/// will goes out for every end but a clean DISCONNECT.
+fn lifetimes(port: u16) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let v3 = blood_mqtt.codec.Version.V311
+    let v5 = blood_mqtt.codec.Version.V5
+    let seen = blood_mqtt.transport.Inbox.new()
+    let watcher = start_watching(port, mut seen)?
+    defer std.sys.Net.close_quiet(move watcher)
+
+    // Silent: told 0x8D, no sooner than one and a half keep-alives.
+    {
+        let unread = blood_mqtt.transport.Inbox.new()
+        let started = std.perf.now_ns()
+        let fd = dial_in(port, mortal("silent", 1u16), v5, mut unread)?
+        defer std.sys.Net.close_quiet(move fd)
+        assert cut_with(fd, mut unread, blood_mqtt.codec.REASON_KEEP_ALIVE_TIMEOUT)
+        let waited = std.perf.now_ns() - started
+        assert waited >= 1_500_000_000u64 && waited < 3_000_000_000u64
+        assert will_of(watcher, mut seen, "silent")
+    }
+    // Pinging: still there well past 1.5 s, and DISCONNECT discards the will.
+    {
+        let unread = blood_mqtt.transport.Inbox.new()
+        let fd = dial_in(port, mortal("polite", 1u16), v3, mut unread)?
+        defer std.sys.Net.close_quiet(move fd)
+        for _ in 0u64..3u64 {
+            pause_ms(700u64)
+            transmit(fd, blood_mqtt.codec.Packet.Pingreq, v3)
+            let .Some(pong) = arrival(fd, mut unread, v3) else { assert false }
+            assert pong.packet is .Pingresp
+        }
+        transmit(fd, blood_mqtt.codec.Packet.Disconnect, v3)
+        assert closed(fd, mut unread, v3)
+    }
+    // Dropped socket. Its will being next shows "polite" left none behind.
+    {
+        let unread = blood_mqtt.transport.Inbox.new()
+        let fd = dial_in(port, mortal("dropped", 60u16), v3, mut unread)?
+        std.sys.Net.close_quiet(move fd)
+        assert will_of(watcher, mut seen, "dropped")
+    }
+}
+
+/// Bad input ends the connection and publishes its will.
+fn offences(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let v3 = blood_mqtt.codec.Version.V311
+    let v5 = blood_mqtt.codec.Version.V5
+    let seen = blood_mqtt.transport.Inbox.new()
+    let watcher = start_watching(port, mut seen)?
+    defer std.sys.Net.close_quiet(move watcher)
+
+    // QoS 3, told 0x81.
+    {
+        let unread = blood_mqtt.transport.Inbox.new()
+        let fd = dial_in(port, mortal("garbled", 60u16), v5, mut unread)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, [0x36u8, 5u8, 0u8, 1u8, 116u8, 0u8, 1u8])?
+        assert cut_with(fd, mut unread, blood_mqtt.codec.REASON_MALFORMED)
+        assert will_of(watcher, mut seen, "garbled")
+    }
+    // A header announcing 2000 bytes against a 1024 limit, told 0x95.
+    {
+        let unread = blood_mqtt.transport.Inbox.new()
+        let fd = dial_in(port, mortal("huge", 60u16), v5, mut unread)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, [0x30u8, 0xD0u8, 0x0Fu8])?
+        assert cut_with(fd, mut unread, 0x95u8)
+        assert will_of(watcher, mut seen, "huge")
+    }
+    // The same from 3.1.1, which can only be closed.
+    {
+        let unread = blood_mqtt.transport.Inbox.new()
+        let fd = dial_in(port, mortal("huge3", 60u16), v3, mut unread)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, [0x30u8, 0xD0u8, 0x0Fu8])?
+        assert closed(fd, mut unread, v3)
+        assert will_of(watcher, mut seen, "huge3")
+    }
+    // A second CONNECT on one connection.
+    {
+        let unread = blood_mqtt.transport.Inbox.new()
+        let fd = dial_in(port, mortal("twice", 60u16), v3, mut unread)?
+        defer std.sys.Net.close_quiet(move fd)
+        transmit(fd, blood_mqtt.codec.Packet.Connect { connect: connecting("twice", true) }, v3)
+        assert closed(fd, mut unread, v3)
+        assert will_of(watcher, mut seen, "twice")
+    }
+}
+
+@derive(Copy)
+enum Trial {
+    Lifetimes,
+    Offences,
+}
+
+/// Runs `trial` against a server on a free loopback port.
+fn on_the_wire(trial: Trial) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs } {
+    try {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let broker = std.sync.Mutex.new(Broker.new(Config {}))
+        let stop = std.tasks.CancelSource.new()
+        scope {
+            let server = fork { serve(listener, broker, ServerOptions { max_packet: MAX_PACKET }, stop) }
+            let passed = try {
+                match trial {
+                    Trial.Lifetimes => lifetimes(port)?,
+                    Trial.Offences => offences(port)?,
+                }
+                true
+            } catch {
+                std.sys.IoError { path, kind } => false,
+            }
+            std.tasks.CancelSource.cancel(stop)
+            std.tasks.Task.join_ok(move server)
+            assert passed
+        }
+        std.tasks.CancelSource.close(move stop)
+        Broker.close(std.sync.Mutex.into_inner(move broker))
+    } catch {
+        std.sys.IoError { path, kind } => { assert false }
+    }
+}
+
+@timeout(ms: 30000)
+test "conformance: tcp: keep-alive 1.5x, and wills for all but a clean DISCONNECT" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
+        on_the_wire(Trial.Lifetimes)
+    }
+}
+
+@timeout(ms: 30000)
+test "conformance: tcp: malformed, oversized and repeated CONNECT end the connection" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
+        on_the_wire(Trial.Offences)
+    }
+}
