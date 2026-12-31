@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>A small, fast MQTT 3.1.1 and 5.0 broker and client library written in Blood.</strong><br/>
-  1.3 MB binary · ~1.25 MiB idle in Docker · 2.89M msg/s fan-out in Docker (94 MiB peak RAM)
+  1.5 MB binary · ~1.25 MiB idle in Docker · 2.89M msg/s fan-out in Docker (94 MiB peak RAM)
 </p>
 
 ---
@@ -36,8 +36,8 @@
 | Idle memory in Docker (`docker stats`) | **1.25 MiB** |
 | Peak memory in Docker under 10M fan-out | **93.94 MiB** |
 | Idle resident set (`VmRSS`, native) | ~4.33 MiB |
-| Binary (`--release --lto full`) | 1.3 MB |
-| Container image | 15.5 MB |
+| Binary (`--release --lto full`) | 1.5 MB |
+| Container image | 15.9 MB |
 
 Idle figures are for one event loop with no clients. `docker stats` counts the
 memory charged to the container; the resident set also includes shared library
