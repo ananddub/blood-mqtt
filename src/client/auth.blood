@@ -1,0 +1,136 @@
+// MQTT 5.0 enhanced authentication.
+//
+// Name the method in CONNECT (`Property.AuthenticationMethod` in
+// `Options.connect.properties`) and run the session with `run_authenticated` or
+// `run_reconnecting_authenticated`, providing an `Authenticator`:
+//
+//     provide { MyScram } {
+//         let report = blood_mqtt.client.run_authenticated(options, outbox, inbox, notices, stop)
+//     }
+//
+// The broker may challenge with AUTH 0x18 any number of times before CONNACK.
+// Later, `Command.Reauthenticate` on `outbox` sends AUTH 0x19 and the same
+// exchange follows, ending in AUTH 0x00, which `notices` also gets. A broker
+// that names another method, or sends AUTH out of turn, is a protocol error.
+namespace blood_mqtt.client
+
+/// The application's side of an authentication method. The reader and the writer
+/// call it, so an implementation with state must guard it, and it must not take
+/// long: nothing is read while it runs.
+pub shareable service Authenticator {
+    /// The data to open with, asked before every CONNECT and re-authentication.
+    /// `.None` leaves CONNECT's own, and sends none with a re-authentication.
+    fn start(method: str) -> Option<Vec<u8>>;
+    /// The answer to a challenge; `.None` gives up.
+    fn respond(method: str, data: [u8]) -> Option<Vec<u8>>;
+    /// Checks what the broker sent with its success, empty if it sent nothing.
+    fn verify(method: str, data: [u8]) -> bool;
+}
+
+/// For sessions run without an `Authenticator`: a method that needs no more than
+/// CONNECT's data succeeds, and any challenge ends the session.
+layer NoAuthenticator: Authenticator {
+    fn start(method: str) -> Option<Vec<u8>> {
+        .None
+    }
+
+    fn respond(method: str, data: [u8]) -> Option<Vec<u8>> {
+        .None
+    }
+
+    fn verify(method: str, data: [u8]) -> bool {
+        data.is_empty()
+    }
+}
+
+/// The method `options` authenticates with. 3.1.1 has none.
+fn method_of(options: Options) -> Option<str> {
+    if !options.version.is_v5() { return .None }
+    blood_mqtt.codec.authentication_method(options.connect.properties.view_of())
+}
+
+/// What an AUTH from the client carries.
+fn auth_extras(reason_code: u8, method: str, move data: Option<Vec<u8>>) -> blood_mqtt.codec.Extras {
+    let extras = blood_mqtt.codec.Extras { reason_code }
+    extras.properties.push(blood_mqtt.codec.Property.AuthenticationMethod { value: method.clone() })
+    if data is .Some(value) {
+        extras.properties.push(blood_mqtt.codec.Property.AuthenticationData { value: value.clone() })
+    }
+    extras
+}
+
+/// CONNECT as `options` has it, but with `data` to open the exchange.
+fn connect_with(options: Options, move data: Vec<u8>) -> blood_mqtt.codec.Connect {
+    let connect = options.connect.clone()
+    let kept: Vec<blood_mqtt.codec.Property> = Vec.new()
+    for i in 0u64..connect.properties.len() {
+        if !(connect.properties[i] is .AuthenticationData(_)) { kept.push(connect.properties[i].clone()) }
+    }
+    kept.push(blood_mqtt.codec.Property.AuthenticationData { value: data })
+    connect.properties = kept
+    connect
+}
+
+/// Whether the broker's packet is about the method this session uses.
+fn names_method(link: Link, properties: [blood_mqtt.codec.Property]) -> bool {
+    let .Some(method) = blood_mqtt.codec.authentication_method(properties) else { return false }
+    match link.auth_method {
+        .Some(ours) => method == ours,
+        .None => false,
+    }
+}
+
+/// Has the application answer a challenge, and the writer send the answer.
+fn challenged(link: Link, properties: [blood_mqtt.codec.Property]) -> Option<End> needs { Authenticator } {
+    let .Some(method) = blood_mqtt.codec.authentication_method(properties) else { return .Some(out_of_turn()) }
+    let data = blood_mqtt.codec.authentication_data(properties) ?? Vec.new()
+    let .Some(answer) = Authenticator.respond(method, data.view_of()) else { return .Some(End.AuthenticationFailed) }
+    let _queued = link.signals.send(Signal.Authenticate { data: answer })
+    .None
+}
+
+/// Whether the application accepts what came with the broker's success.
+fn verified(properties: [blood_mqtt.codec.Property]) -> bool needs { Authenticator } {
+    let .Some(method) = blood_mqtt.codec.authentication_method(properties) else { return false }
+    let data = blood_mqtt.codec.authentication_data(properties) ?? Vec.new()
+    Authenticator.verify(method, data.view_of())
+}
+
+fn out_of_turn() -> End {
+    End.Protocol { fault: blood_mqtt.codec.Fault.Malformed }
+}
+
+/// Takes an AUTH after CONNACK: a step of a re-authentication we asked for.
+fn reauth_step(
+    link: Link,
+    notices: std.sync.Channel<Notice>,
+    move extras: blood_mqtt.codec.Extras,
+) -> Option<End> needs { Authenticator } {
+    if link.reauthenticating.load(std.sync.Ordering.SeqCst) == 0u64 || !names_method(link, extras.properties.view_of()) {
+        return .Some(out_of_turn())
+    }
+    if extras.reason_code == blood_mqtt.codec.REASON_CONTINUE_AUTHENTICATION {
+        let problem = challenged(link, extras.properties.view_of())
+        notify(link, notices, blood_mqtt.codec.Packet.Auth, move extras)
+        return problem
+    }
+    if extras.reason_code != blood_mqtt.codec.REASON_SUCCESS { return .Some(out_of_turn()) }
+    if !verified(extras.properties.view_of()) { return .Some(End.AuthenticationFailed) }
+    link.reauthenticating.store(0u64, std.sync.Ordering.SeqCst)
+    notify(link, notices, blood_mqtt.codec.Packet.Auth, move extras)
+    .None
+}
+
+/// Starts a re-authentication. One runs at a time: asking again meanwhile does
+/// nothing. Without a method in CONNECT there is nothing to repeat.
+fn reauthenticate(mut w: Writer, link: Link) needs { blood_mqtt.transport.Transport, Authenticator } {
+    let .Some(method) = link.auth_method else {
+        w.problem = Option.Some(out_of_turn())
+        return
+    }
+    if link.reauthenticating.load(std.sync.Ordering.SeqCst) != 0u64 { return }
+    link.reauthenticating.store(1u64, std.sync.Ordering.SeqCst)
+    let extras = auth_extras(blood_mqtt.codec.REASON_RE_AUTHENTICATE, method, Authenticator.start(method))
+    w.batch.urgent = true
+    emit(mut w, link, blood_mqtt.codec.Packet.Auth, move extras)
+}

@@ -2,7 +2,7 @@
 //
 // Covers all MQTT 3.1.1 packets (what 5.0 adds is in v5.blood): CONNECT, CONNACK, PUBLISH (QoS 0, 1 and 2),
 // PUBACK, PUBREC, PUBREL, PUBCOMP, SUBSCRIBE, SUBACK, UNSUBSCRIBE, UNSUBACK,
-// PINGREQ, PINGRESP, DISCONNECT.
+// PINGREQ, PINGRESP, DISCONNECT, and 5.0's AUTH.
 namespace blood_mqtt.codec
 
 /// Largest value the "remaining length" field can hold (4 bytes of 7 bits).
@@ -83,4 +83,7 @@ pub enum Packet {
     Pingreq,
     Pingresp,
     Disconnect,
+    /// 5.0 only: one step of enhanced authentication. Its reason code, method
+    /// and data travel in `Extras`.
+    Auth,
 }

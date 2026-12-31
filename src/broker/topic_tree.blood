@@ -14,6 +14,8 @@ struct Subscribed {
     qos: u8,
     /// 5.0 subscription option bits (`NO_LOCAL`, `RETAIN_AS_PUBLISHED`, ...).
     options: u8,
+    /// The 5.0 Subscription Identifier given with it; 0 for none.
+    identifier: u32 = 0u32,
 }
 
 struct TopicNode {

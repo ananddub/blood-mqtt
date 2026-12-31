@@ -67,6 +67,8 @@ pub struct Router {
     priv filters: std.Map<u64, Vec<str>>,
     /// Clients that have asked for `NO_LOCAL` on some filter.
     priv no_local: std.Set<u64>,
+    /// Clients that have given a Subscription Identifier with some filter.
+    priv identified: std.Set<u64>,
     /// The shared groups by their inner filter; a "client" here is a place in
     /// `groups`.
     priv shared: TopicTree,
@@ -82,6 +84,7 @@ struct Member {
     client: u64,
     qos: u8,
     options: u8,
+    identifier: u32 = 0u32,
 }
 
 struct SharedGroup {
@@ -113,11 +116,12 @@ struct Wanted {
     filter: str,
     qos: u8,
     options: u8,
+    identifier: u32 = 0u32,
 }
 
 pub fn Router.new() -> Router {
     Router {
-        tree: TopicTree.new(), filters: std.Map.new(), no_local: std.Set.new(),
+        tree: TopicTree.new(), filters: std.Map.new(), no_local: std.Set.new(), identified: std.Set.new(),
         shared: TopicTree.new(), groups: Vec.new(), group_at: std.Map.new(), group_free: Vec.new(),
     }
 }
@@ -138,11 +142,19 @@ fn position_of(filters: [str], filter: str) -> Option<u64> {
 
 /// `subscribe` with 5.0 option bits. True if it replaced a subscription.
 pub fn Router.subscribe_with(mut r: Router, client: u64, filter: str, qos: u8, options: u8) -> bool {
+    r.subscribe_identified(client, filter, qos, options, 0u32)
+}
+
+/// `subscribe_with` and a Subscription Identifier, 0 for none.
+pub fn Router.subscribe_identified(
+    mut r: Router, client: u64, filter: str, qos: u8, options: u8, identifier: u32,
+) -> bool {
+    if identifier != 0u32 { let _new = r.identified.insert(client) }
     if share_name(filter) is .Some(share) {
-        join_group(mut r, filter, share.filter, Member { client, qos, options })
+        join_group(mut r, filter, share.filter, Member { client, qos, options, identifier })
     } else {
         if blood_mqtt.codec.is_valid_topic_filter(filter) {
-            r.tree.insert(filter, client, Subscribed { qos, options })
+            r.tree.insert(filter, client, Subscribed { qos, options, identifier })
         }
         if (options & blood_mqtt.codec.NO_LOCAL) != 0u8 { let _new = r.no_local.insert(client) }
     }
@@ -163,6 +175,7 @@ pub fn Router.unsubscribe(mut r: Router, client: u64, filter: str) -> bool {
     }
     if filters.is_empty() {
         let _was = r.no_local.remove(client)
+        let _named = r.identified.remove(client)
     } else {
         r.filters.insert(client, move filters)
     }
@@ -172,6 +185,7 @@ pub fn Router.unsubscribe(mut r: Router, client: u64, filter: str) -> bool {
 /// Drops every subscription of `client`.
 pub fn Router.remove_client(mut r: Router, client: u64) {
     let _was = r.no_local.remove(client)
+    let _named = r.identified.remove(client)
     let .Some(filters) = r.filters.remove(client) else { return }
     for i in 0u64..filters.len() { drop_filter(mut r, filters[i], client) }
 }
@@ -245,7 +259,9 @@ fn Router.subscriptions_of(r: Router, client: u64) -> Vec<Wanted> {
             let .Some(at) = r.group_at.lookup(filters[i]) else { continue }
             let .Some(m) = member_at(r.groups[at].members.view_of(), client) else { continue }
             let member = r.groups[at].members[m]
-            found.push(Wanted { filter: filters[i].clone(), qos: member.qos, options: member.options })
+            found.push(Wanted {
+                filter: filters[i].clone(), qos: member.qos, options: member.options, identifier: member.identifier,
+            })
             continue
         }
         let levels = filters[i].split("/")
@@ -256,7 +272,10 @@ fn Router.subscriptions_of(r: Router, client: u64) -> Vec<Wanted> {
         }
         if !known { continue }
         if r.tree.nodes[node].subscribers.lookup(client) is .Some(subscribed) {
-            found.push(Wanted { filter: filters[i].clone(), qos: subscribed.qos, options: subscribed.options })
+            found.push(Wanted {
+                filter: filters[i].clone(), qos: subscribed.qos, options: subscribed.options,
+                identifier: subscribed.identifier,
+            })
         }
     }
     found
@@ -269,6 +288,21 @@ fn Router.has_filters(r: Router, client: u64) -> bool {
 /// Whether `matches_from` for this publisher may differ from `matches`.
 fn Router.has_no_local(r: Router, client: u64) -> bool {
     r.no_local.contains(client)
+}
+
+/// The identifiers of the filters by which `client` gets `name` from
+/// `publisher`. Shared subscriptions are not among them.
+fn Router.identifiers_for(r: Router, client: u64, name: str, publisher: u64) -> Vec<u32> {
+    let found: Vec<u32> = Vec.new()
+    if !r.identified.contains(client) || !blood_mqtt.codec.is_valid_topic_name(name) { return found }
+    let nodes = r.tree.matching(name)
+    for n in 0u64..nodes.len() {
+        let .Some(subscribed) = r.tree.nodes[nodes[n]].subscribers.lookup(client) else { continue }
+        if subscribed.identifier == 0u32 { continue }
+        if client == publisher && (subscribed.options & blood_mqtt.codec.NO_LOCAL) != 0u8 { continue }
+        found.push(subscribed.identifier)
+    }
+    found
 }
 
 /// Each matching client appears once, however many of its filters match.

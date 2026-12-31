@@ -17,8 +17,10 @@
 // the same connection, and reports reason codes and properties on
 // the channel given to
 // `run_with_notices`. It does not use topic aliases (do not set Topic Alias
-// Maximum), enhanced authentication, or check the broker's Maximum
-// Packet Size.
+// Maximum) or check the broker's Maximum Packet Size. Enhanced authentication
+// is in auth.blood. A subscription identifier goes out with
+// `Options.subscription_identifier`, or in the extras of a SUBSCRIBE sent with
+// `Command.SendWith`, and comes back in the properties of each matching PUBLISH.
 //
 // QoS 2 takes four packets each way: PUBLISH, PUBREC, PUBREL, PUBCOMP. An
 // inbound message reaches `inbox` once, before its PUBREC is sent. Both halves
@@ -35,6 +37,7 @@
 //   flights.blood     QoS 1 and 2 publishes on their way out
 //   batch.blood       packets gathered into one send
 //   feeder.blood      wakes an idle writer when `outbox` gets a command
+//   auth.blood        enhanced authentication
 //   keepalive.blood, reconnect.blood
 namespace blood_mqtt.client
 
@@ -65,10 +68,13 @@ pub struct Options {
     /// of which is kept in memory. 0 counts as 1. A 5.0 session follows the
     /// broker's Receive Maximum instead.
     max_inflight: u64 = 1024u64,
+    /// 5.0 only: sent with the SUBSCRIBE for `subscriptions`, so that matching
+    /// messages carry it. From 1 to 268435455.
+    subscription_identifier: Option<u64> = .None,
 }
 
-/// A CONNACK, PUBACK, PUBREC, PUBREL, PUBCOMP, SUBACK, UNSUBACK or DISCONNECT
-/// from a 5.0 broker.
+/// A CONNACK, PUBACK, PUBREC, PUBREL, PUBCOMP, SUBACK, UNSUBACK, DISCONNECT or
+/// AUTH from a 5.0 broker.
 pub struct Notice {
     packet: blood_mqtt.codec.Packet,
     extras: blood_mqtt.codec.Extras,
@@ -86,6 +92,8 @@ pub enum Command {
     /// `Send` with 5.0 extras: subscription options and properties, or the
     /// reason code and properties of a DISCONNECT.
     SendWith { packet: blood_mqtt.codec.Packet, extras: blood_mqtt.codec.Extras },
+    /// 5.0 only: authenticate again with CONNECT's method. See auth.blood.
+    Reauthenticate,
 }
 
 /// What wakes the writer. PUBACK traffic has its own channel, so a backlog on
@@ -111,7 +119,9 @@ enum Signal {
     Queued { command: Command },
     /// The feeder found `outbox` closed.
     OutboxClosed,
-    /// `stop` was cancelled: look now.
+    /// Our answer to an authentication challenge.
+    Authenticate { data: Vec<u8> },
+    /// `stop` was cancelled or CONNACK arrived: look now.
     Wake,
 }
 
@@ -137,6 +147,8 @@ pub enum End {
     Undelivered,
     /// All 65535 packet ids are held by unfinished publishes.
     OutOfPacketIds,
+    /// The `Authenticator` gave up, or did not accept the broker's proof.
+    AuthenticationFailed,
 }
 
 pub struct Report {
@@ -152,6 +164,10 @@ pub struct Report {
 /// What the tasks of one session share.
 struct Link {
     version: blood_mqtt.codec.Version,
+    /// The enhanced authentication method CONNECT names.
+    auth_method: Option<str>,
+    /// 1 from our AUTH 0x19 until the broker's success.
+    reauthenticating: std.sync.Atomic<u64>,
     /// Keep-alive tick and how many publishes may be unacknowledged; a 5.0
     /// CONNACK can change both.
     tick: std.sync.Atomic<u64>,
@@ -215,6 +231,19 @@ pub fn run_with_notices(
     notices: std.sync.Channel<Notice>,
     stop: std.tasks.CancelSource,
 ) -> Report needs { blood_mqtt.transport.Transport, std.tasks.Tasks } {
+    provide { NoAuthenticator } {
+        run_authenticated(options, outbox, inbox, notices, stop)
+    }
+}
+
+/// `run_with_notices` for a broker that challenges. See auth.blood.
+pub fn run_authenticated(
+    options: Options,
+    outbox: std.sync.Channel<Command>,
+    inbox: std.sync.Channel<blood_mqtt.codec.Packet>,
+    notices: std.sync.Channel<Notice>,
+    stop: std.tasks.CancelSource,
+) -> Report needs { blood_mqtt.transport.Transport, std.tasks.Tasks, Authenticator } {
     let report = run_session(options, [], outbox, inbox, notices, stop, stop)
     outbox.close()
     inbox.close()
@@ -232,6 +261,8 @@ fn new_link(options: Options) -> Link {
     }
     Link {
         version: options.version,
+        auth_method: method_of(options),
+        reauthenticating: std.sync.Atomic.new(0u64),
         tick: std.sync.Atomic.new(tick_ns(options.connect.keep_alive)),
         receive_max: std.sync.Atomic.new(window),
         writes: std.sync.Atomic.new(0u64),
@@ -276,7 +307,7 @@ fn watch_session(options: Options, link: Link, stop: std.tasks.CancelSource, use
 /// Releases what the session's tasks shared and says how it ended.
 fn report_of(move link: Link, move unacked: Vec<blood_mqtt.codec.Publish>) -> Report {
     let Link {
-        version, tick, receive_max, writes, pongs, delivering, signals, verdicts, wanted, ended, connected, goodbye, written,
+        version, auth_method, reauthenticating, tick, receive_max, writes, pongs, delivering, signals, verdicts, wanted, ended, connected, goodbye, written,
     } = link
     let end = match ended.try_recv() {
         .Ok(reason) => reason,
@@ -304,7 +335,7 @@ fn run_session(
     notices: std.sync.Channel<Notice>,
     stop: std.tasks.CancelSource,
     user_stop: std.tasks.CancelSource,
-) -> Report needs { blood_mqtt.transport.Transport, std.tasks.Tasks } {
+) -> Report needs { blood_mqtt.transport.Transport, std.tasks.Tasks, Authenticator } {
     let link = new_link(options)
     let max_packet = options.max_packet
 

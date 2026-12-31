@@ -297,5 +297,11 @@ pub fn encode_as(packet: Packet, version: Version, extras: Extras) -> Vec<u8> fa
             if v5 { push_reason(mut body, IN_DISCONNECT, extras)? }
             frame(0xE0u8, body)?
         }
+        Packet.Auth => {
+            malformed_unless(v5)?
+            check_auth(extras)?
+            push_reason(mut body, IN_AUTH, extras)?
+            frame(0xF0u8, body)?
+        }
     }
 }

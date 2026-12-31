@@ -14,7 +14,8 @@
 ## Features
 
 - **Protocol:** MQTT 3.1.1 and 5.0 with QoS 0, 1 and 2, retained messages, wills,
-  session expiry, shared subscriptions and 5.0 topic aliases.
+  session expiry, shared subscriptions, and 5.0 topic aliases, subscription
+  identifiers and enhanced authentication (`SCRAM-SHA-256`, `PLAIN`).
 - **Persistence:** optional crash-safe storage of retained messages and sessions:
   a write-ahead log and atomic snapshots (`--data-dir`).
 - **Transports:** TCP, TLS, mutual TLS, WebSocket and secure WebSocket (`wss://`).
@@ -146,6 +147,34 @@ the broker alone. Plain passwords are accepted too and are hashed as they are
 loaded. A bad line or record, or a file naming nobody, stops the broker from
 starting. The file is read at start.
 
+### Enhanced authentication
+
+With `--users`, an MQTT 5.0 client may log in with `AUTH` packets instead of the
+`CONNECT` password, by naming a method in its `CONNECT`:
+
+| Method | Messages | Works with |
+|---|---|---|
+| `SCRAM-SHA-256` | `CONNECT`, `AUTH 0x18`, `AUTH 0x18`, `CONNACK` | plain passwords and `scram-sha-256$` records |
+| `PLAIN` | `CONNECT`, `CONNACK` (or one `AUTH 0x18` round, if `CONNECT` has no data) | every entry |
+
+SCRAM does not send the password, and the `CONNACK` proves that the broker knows
+it too. The keys it needs cannot be made from a `pbkdf2$` or `sha256$` record, so
+such a user can only use `PLAIN` or a `CONNECT` password. A SCRAM record is
+`scram-sha-256$<iterations>$<salt>$<stored key>$<server key>`, and also checks
+ordinary passwords:
+
+    python3 -c 'import getpass, hashlib, hmac, secrets; s = secrets.token_hex(16); p = hashlib.pbkdf2_hmac("sha256", getpass.getpass().encode(), s.encode(), 100000); c = hmac.digest(p, b"Client Key", "sha256"); k = hmac.digest(p, b"Server Key", "sha256"); print(f"scram-sha-256$100000${s}${hashlib.sha256(c).hexdigest()}${k.hex()}")'
+
+- A connected client may send `AUTH 0x19` to authenticate again with the method
+  it logged in with, at most once a second. It keeps working meanwhile, and is
+  disconnected if it fails or turns out to be another user.
+- Each step must be answered within 10 s (`Config.auth_timeout_ns`).
+- A `CONNECT` user name, if there is one, must be the one that authenticates.
+- No channel binding, `SASLprep` or separate authorization identity. `PLAIN`
+  sends the password as it is, so use TLS beyond a network you trust.
+- A program that drives `Broker` itself, not through `serve`, calls
+  `seed_auth` with random bytes before SCRAM is offered.
+
 ### Persistence
 
     ./blood_mqtt --data-dir ./data
@@ -206,6 +235,12 @@ An MQTT 5.0 publisher may set up to 16 topic aliases per connection
 Subscribers are always sent the full topic. The broker does not use aliases for
 what it sends.
 
+### Subscription identifiers
+
+A 5.0 `SUBSCRIBE` may carry a Subscription Identifier. Each `PUBLISH` then names
+those of all the client's matching subscriptions; a message picked for a shared
+subscription names that one's. Identifiers are saved with the session.
+
 ### Shutdown
 
 Ctrl+C or SIGTERM closes every connection, which publishes their wills, then
@@ -249,8 +284,14 @@ Write each origin as a browser does: scheme, host and any non-default port, with
 no path, trailing slash or wildcard. A request without `Origin` is admitted, as
 only browsers are bound to send it; the check is not a substitute for `--users`.
 
-TLS and WebSocket (`ws://` and `wss://`) clients are relayed to the plain listener over loopback, so
-each takes two more descriptors and the broker does not see their address.
+#### How TLS and WebSocket are served
+
+The event loops speak only plain TCP. TLS, `ws://` and `wss://` are ended by a
+front end in the same process (`serve_front`), which relays each client to the
+plain listener over loopback. So such a client takes three descriptors rather
+than one, the broker does not see its address, and the relay runs on one thread
+of its own, whatever `--shards` says. Everything above the transport, enhanced
+authentication included, works the same on every listener.
 
 With `--no-plain` that listener is still needed for the relay: it moves to
 `127.0.0.1` (`::1`) on a port the system picks, unreachable from other machines.
@@ -412,7 +453,8 @@ version. `*_helpers_test.blood` holds shared test code.
 
 ## Limits
 
-- No subscription identifiers or enhanced authentication.
+- TLS and WebSocket go through a relay, not straight into the event loops (see
+  [WebSocket](#websocket)).
 - Sessions and retained messages are held in memory; without `--data-dir` a
   restart forgets them.
 - Without `--users`, anyone who can reach the broker (127.0.0.1 unless `--bind`

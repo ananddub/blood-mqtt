@@ -21,6 +21,9 @@ struct Target {
     session: u64,
     qos: u8,
     retain_as_published: bool,
+    /// The Subscription Identifier of a shared pick. Those of the client's own
+    /// subscriptions are looked up as the message goes out.
+    identifier: u32 = 0u32,
 }
 
 struct TargetCache {

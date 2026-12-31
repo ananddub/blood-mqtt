@@ -26,7 +26,7 @@ pub fn is_retryable(end: End) -> bool {
         // CONNACK 3 is "server unavailable". 5.0 has more reasons that pass.
         End.Refused { return_code } => return_code == 3u8 || is_passing(return_code),
         End.ServerDisconnect { reason } => is_passing(reason),
-        End.Stopped | End.Protocol { .. } | End.OutOfPacketIds => false,
+        End.Stopped | End.Protocol { .. } | End.OutOfPacketIds | End.AuthenticationFailed => false,
     }
 }
 
@@ -56,7 +56,7 @@ fn connect_once(
     inbox: std.sync.Channel<blood_mqtt.codec.Packet>,
     notices: std.sync.Channel<Notice>,
     user_stop: std.tasks.CancelSource,
-) -> Report needs { std.sys.Net, std.tasks.Tasks } {
+) -> Report needs { std.sys.Net, std.tasks.Tasks, Authenticator } {
     // Every connection gets its own, because a session cancels it when it ends.
     let stop = std.tasks.CancelSource.new()
     let timeout = std.os.Timespec {
@@ -109,6 +109,21 @@ pub fn run_reconnecting_with_notices(
     notices: std.sync.Channel<Notice>,
     stop: std.tasks.CancelSource,
 ) -> Report needs { std.sys.Net, std.tasks.Tasks } {
+    provide { NoAuthenticator } {
+        run_reconnecting_authenticated(addr, options, reconnect, outbox, inbox, notices, stop)
+    }
+}
+
+/// `run_reconnecting_with_notices` for a broker that challenges. See auth.blood.
+pub fn run_reconnecting_authenticated(
+    addr: std.sys.SocketAddr,
+    options: Options,
+    reconnect: Reconnect,
+    outbox: std.sync.Channel<Command>,
+    inbox: std.sync.Channel<blood_mqtt.codec.Packet>,
+    notices: std.sync.Channel<Notice>,
+    stop: std.tasks.CancelSource,
+) -> Report needs { std.sys.Net, std.tasks.Tasks, Authenticator } {
     let unacked: Vec<blood_mqtt.codec.Publish> = Vec.new()
     let end = End.Stopped
     let connections = 0u64

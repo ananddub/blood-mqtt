@@ -1,0 +1,119 @@
+// AUTH and subscription identifiers. Run: blood test -k "mqtt 5.0: codec"
+namespace blood_mqtt.codec
+
+fn method_and_data() -> Vec<Property> {
+    [Property.AuthenticationMethod { value: "M" }, Property.AuthenticationData { value: [7u8] }]
+}
+
+fn auth_step(reason: u8) -> Extras {
+    Extras { reason_code: reason, properties: method_and_data() }
+}
+
+test "mqtt 5.0: codec: AUTH bytes and every reason code" {
+    let wire: Vec<u8> = [0xF0u8, 10u8, 0x18u8, 8u8, 0x15u8, 0u8, 1u8, 0x4Du8, 0x16u8, 0u8, 1u8, 7u8]
+    assert encodes_to(Packet.Auth, auth_step(REASON_CONTINUE_AUTHENTICATION), wire)
+    assert round_trips(Packet.Auth, auth_step(REASON_SUCCESS))
+    assert round_trips(Packet.Auth, auth_step(REASON_CONTINUE_AUTHENTICATION))
+    assert round_trips(Packet.Auth, auth_step(REASON_RE_AUTHENTICATE))
+    match decode_as(wire, LIMIT, Version.V5)? {
+        Framed.NeedMore => assert false,
+        Framed.Complete { packet, extras, version, used } => {
+            assert packet is .Auth
+            assert extras.reason_code == REASON_CONTINUE_AUTHENTICATION
+            let .Some(method) = authentication_method(extras.properties.view_of()) else {
+                assert false
+                return
+            }
+            let .Some(data) = authentication_data(extras.properties.view_of()) else {
+                assert false
+                return
+            }
+            assert method == "M" && same(data, [7u8])
+        }
+    }
+}
+
+test "mqtt 5.0: codec: an empty AUTH means success" {
+    assert encodes_to(Packet.Auth, Extras {}, [0xF0u8, 0u8])
+    assert round_trips(Packet.Auth, Extras {})
+    assert !refused5([0xF0u8, 1u8, 0u8])
+}
+
+test "mqtt 5.0: codec: AUTH is refused when it is wrong" {
+    // Flags, a reason without a method, an unknown reason, data without a method.
+    assert refused5([0xF1u8, 0u8])
+    assert refused5([0xF0u8, 1u8, 0x18u8])
+    assert refused5([0xF0u8, 6u8, 0x87u8, 4u8, 0x15u8, 0u8, 1u8, 0x4Du8])
+    assert refused5([0xF0u8, 6u8, 0x18u8, 4u8, 0x16u8, 0u8, 1u8, 7u8])
+    // A property that does not belong in AUTH.
+    assert refused5([0xF0u8, 9u8, 0x18u8, 7u8, 0x15u8, 0u8, 1u8, 0x4Du8, 0x21u8, 0u8, 1u8])
+    // Trailing bytes.
+    assert refused5([0xF0u8, 7u8, 0x18u8, 4u8, 0x15u8, 0u8, 1u8, 0x4Du8, 0u8])
+    assert unencodable(Packet.Auth, Version.V5, Extras { reason_code: REASON_CONTINUE_AUTHENTICATION })
+    assert unencodable(Packet.Auth, Version.V311, Extras {})
+    let refused_311 = try {
+        let _ignored = decode([0xF0u8, 0u8], LIMIT)?
+        false
+    } catch {
+        CodecError { fault } => true,
+    }
+    assert refused_311
+}
+
+test "mqtt 5.0: codec: CONNACK carries the authentication method and data" {
+    let extras = Extras { properties: method_and_data() }
+    assert round_trips(Packet.Connack { session_present: false, return_code: 0u8 }, extras)
+    let lone = Extras { properties: [Property.AuthenticationData { value: [7u8] }] }
+    assert unencodable(Packet.Connack { session_present: false, return_code: 0u8 }, Version.V5, lone)
+    let connect = Connect {
+        client_id: "c", clean_session: true, keep_alive: 0u16, will: .None, username: .None,
+        password: .None, properties: method_and_data(),
+    }
+    assert round_trips(Packet.Connect { connect }, Extras {})
+}
+
+fn identified(identifier: u64) -> Extras {
+    Extras { properties: [Property.SubscriptionIdentifier { value: identifier }] }
+}
+
+test "mqtt 5.0: codec: SUBSCRIBE subscription identifier, a variable byte integer" {
+    // 128 takes two bytes.
+    assert encodes_to(subscribing("t"), identified(128u64),
+        [0x82u8, 10u8, 0u8, 1u8, 3u8, 0x0Bu8, 0x80u8, 0x01u8, 0u8, 1u8, 0x74u8, 0u8])
+    let edges: Vec<u64> = [1u64, 127u64, 128u64, 16383u64, 16384u64, 2097151u64, 2097152u64, MAX_REMAINING_LENGTH]
+    for i in 0u64..edges.len() {
+        assert round_trips(subscribing("t"), identified(edges[i]))
+    }
+    assert unencodable(subscribing("t"), Version.V5, identified(0u64))
+    assert unencodable(subscribing("t"), Version.V5, identified(MAX_REMAINING_LENGTH + 1u64))
+    let twice = Extras {
+        properties: [
+            Property.SubscriptionIdentifier { value: 1u64 },
+            Property.SubscriptionIdentifier { value: 2u64 },
+        ],
+    }
+    assert unencodable(subscribing("t"), Version.V5, twice)
+}
+
+test "mqtt 5.0: codec: PUBLISH may carry several subscription identifiers" {
+    let publish = Publish {
+        topic: "t", payload: [], qos: 0u8, retain: false, dup: false, packet_id: 0u16,
+        properties: [
+            Property.SubscriptionIdentifier { value: 5u64 },
+            Property.SubscriptionIdentifier { value: 200u64 },
+        ],
+    }
+    let wire = encode_as(Packet.Publish { publish }, Version.V5, Extras {})?
+    assert same(wire, [0x30u8, 9u8, 0u8, 1u8, 0x74u8, 5u8, 0x0Bu8, 5u8, 0x0Bu8, 0xC8u8, 0x01u8])
+    match decode_as(wire, LIMIT, Version.V5)? {
+        Framed.NeedMore => assert false,
+        Framed.Complete { packet, extras, version, used } => {
+            let .Publish { publish: found } = packet else {
+                assert false
+                return
+            }
+            let identifiers = subscription_identifiers(found.properties.view_of())
+            assert identifiers.len() == 2u64 && identifiers[0u64] == 5u64 && identifiers[1u64] == 200u64
+        }
+    }
+}

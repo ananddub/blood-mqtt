@@ -162,6 +162,7 @@ pub fn serve(
     options: ServerOptions,
     stop: std.tasks.CancelSource,
 ) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs } {
+    seed_from_system(broker)
     provide { std.sys.Poll.Live } {
         try {
             std.sys.Net.set_nonblocking(listener, true)?
@@ -726,6 +727,10 @@ fn front_cut_off(mut f: Front, now_ns: u64) needs { std.sys.Net, std.sys.Poll, b
 /// Serves WebSocket clients on `listener`, or TLS ones when `tls` holds a server
 /// context, or WebSocket over TLS when it does and `wss` is set, relaying each to
 /// the broker serving at `upstream`, until `stop`.
+///
+/// The broker's event loops read and write plain sockets only, so TLS and
+/// WebSocket framing end here, on a thread of their own, and each client costs
+/// three descriptors. The MQTT bytes pass through untouched.
 pub fn serve_front(
     listener: std.os.Fd,
     upstream: std.sys.SocketAddr,

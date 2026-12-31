@@ -34,6 +34,10 @@ const WAL_HEADER_BYTES: u64 = 16u64
 /// snapshot's size.
 const WAL_LIMIT_BYTES: u64 = 8_388_608u64
 
+/// Set in a saved subscription's option byte, above every MQTT option, when
+/// its Subscription Identifier follows.
+const WITH_IDENTIFIER: u8 = 0x80u8
+
 // What a record in the log says.
 const LOG_RETAINED: u8 = 1u8
 const LOG_UNRETAINED: u8 = 2u8
@@ -144,7 +148,12 @@ fn push_session(mut out: std.bytes.Bytes, b: Broker, i: u64, at: Clocks) {
     for n in 0u64..wanted.len() {
         push_text(mut out, wanted[n].filter)
         out.push_byte(wanted[n].qos)
-        out.push_byte(wanted[n].options)
+        if wanted[n].identifier == 0u32 {
+            out.push_byte(wanted[n].options)
+        } else {
+            out.push_byte(wanted[n].options | WITH_IDENTIFIER)
+            out.push_u32_be(wanted[n].identifier)
+        }
     }
 
     let awaiting: Vec<u16> = Vec.new()
@@ -303,8 +312,10 @@ fn take_session(mut c: Cursor, data: [u8], at: Clocks, marked: bool) -> Saved fa
     for _ in 0u64..take_number(mut c, data, 4u64)? {
         let filter = take_text(mut c, data)?
         let qos = take_number(mut c, data, 1u64)?.to_u8()
-        let options = take_number(mut c, data, 1u64)?.to_u8()
-        wanted.push(Wanted { filter, qos, options })
+        let flags = take_number(mut c, data, 1u64)?.to_u8()
+        let identifier: u32 = 0u32
+        if (flags & WITH_IDENTIFIER) != 0u8 { identifier = take_number(mut c, data, 4u64)?.to_u32() }
+        wanted.push(Wanted { filter, qos, options: flags & (WITH_IDENTIFIER - 1u8), identifier })
     }
     let awaiting: Vec<u16> = Vec.new()
     for _ in 0u64..take_number(mut c, data, 4u64)? { awaiting.push(take_number(mut c, data, 2u64)?.to_u16()) }
@@ -378,7 +389,9 @@ fn adopt(mut b: Broker, saved: Saved, at: Clocks) {
     b.sessions[i].max_packet = saved.max_packet
     b.sessions[i].last_packet_id = saved.last_packet_id
     for n in 0u64..saved.wanted.len() {
-        let _existed = b.router.subscribe_with(key, saved.wanted[n].filter, saved.wanted[n].qos, saved.wanted[n].options)
+        let _existed = b.router.subscribe_identified(
+            key, saved.wanted[n].filter, saved.wanted[n].qos, saved.wanted[n].options, saved.wanted[n].identifier,
+        )
     }
     for n in 0u64..saved.awaiting.len() { b.sessions[i].awaiting_rel.insert(saved.awaiting[n]) }
     let held = 0u64

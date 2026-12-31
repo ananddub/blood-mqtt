@@ -1,0 +1,261 @@
+// Enhanced authentication. Run: blood test -k "enhanced auth"
+namespace blood_mqtt.broker
+
+const CONTINUE: u8 = blood_mqtt.codec.REASON_CONTINUE_AUTHENTICATION
+const AGAIN: u8 = blood_mqtt.codec.REASON_RE_AUTHENTICATE
+
+/// `ann` with a password given in the clear, `bob` with a PBKDF2 record only.
+fn with_logins(min_reauth_ns: u64) -> Broker {
+    let users = try { parse_users("ann:s3cret\n")? } catch { std.Malformed { at } => Vec.new() }
+    users.push(User { name: "bob", password: hash_password("NaCl", std.bytes.of_str("hunter2").view_of()) })
+    let broker = Broker.new(Config { users, min_reauth_ns })
+    broker.seed_auth([7u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8])
+    broker
+}
+
+fn asking(client_id: str, method: str, data: str) -> blood_mqtt.codec.Connect {
+    let connect = connecting(client_id, true)
+    connect.properties = auth_properties(method, std.bytes.of_str(data).view_of())
+    connect
+}
+
+fn answering(reason: u8, method: str, data: str) -> blood_mqtt.codec.Extras {
+    blood_mqtt.codec.Extras { reason_code: reason, properties: auth_properties(method, std.bytes.of_str(data).view_of()) }
+}
+
+/// `PLAIN`'s message for `name`, with no authorization identity.
+fn plain(name: str, password: str) -> Vec<u8> {
+    let data: Vec<u8> = [0u8]
+    let named = std.bytes.of_str(name)
+    for i in 0u64..named.len() { data.push(named[i]) }
+    data.push(0u8)
+    let secret = std.bytes.of_str(password)
+    for i in 0u64..secret.len() { data.push(secret[i]) }
+    data
+}
+
+fn auth_text(seen: Seen) -> str {
+    let data = blood_mqtt.codec.authentication_data(seen.extras.properties.view_of()) ?? Vec.new()
+    try { std.text.from_utf8_slice(data.view_of())? } catch { std.Malformed { at } => "?" }
+}
+
+/// What a SCRAM client sends last, and the server's answer to expect.
+struct Proof {
+    message: str,
+    verifier: str,
+}
+
+fn prove(password: str, header: str, bare: str, challenge: str) -> Proof {
+    let parts = challenge.split(",")
+    assert parts.len() == 3u64
+    let nonce = attribute(parts[0u64].clone(), "r") ?? ""
+    let encoded = attribute(parts[1u64].clone(), "s") ?? ""
+    let count = attribute(parts[2u64].clone(), "i") ?? ""
+    let salt = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(encoded).view_of(), std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => Vec.new(),
+    }
+    let text: str = ""
+    let decoded = try std.text.from_utf8_slice(salt.view_of())
+    if decoded is .Ok(read) { text = read.clone() }
+    let iterations = try { std.num.parse_u64(count)? } catch {
+        std.Malformed { at } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    let salted = unhex(digest_hex(iterations.to_u32(), text, std.bytes.of_str(password).view_of()))
+    let client_key = std.crypto.hmac_sha256(salted.view_of(), std.bytes.of_str("Client Key").view_of())
+    let stored = std.crypto.sha256(client_key)
+    let binding = std.enc.base64_str(std.bytes.of_str(header).view_of(), std.enc.Base64.Standard)
+    let unproven: str = "c=$binding,r=$nonce"
+    let message = std.bytes.of_str("$bare,$challenge,$unproven")
+    let signature = std.crypto.hmac_sha256(stored, message.view_of())
+    let proof: Vec<u8> = Vec.new()
+    for i in 0u64..32u64 { proof.push(client_key[i] ^ signature[i]) }
+    let server_key = std.crypto.hmac_sha256(salted.view_of(), std.bytes.of_str("Server Key").view_of())
+    let proven = std.crypto.hmac_sha256(server_key, message.view_of())
+    let encoded_proof = std.enc.base64_str(proof.view_of(), std.enc.Base64.Standard)
+    let verifier = std.enc.base64_str(proven, std.enc.Base64.Standard)
+    Proof { message: "$unproven,p=$encoded_proof", verifier: "v=$verifier" }
+}
+
+/// Runs SCRAM from CONNECT. The connection, and the CONNACK's code and data.
+fn scram_connect(mut b: Broker, name: str, password: str, inbox: std.sync.Channel<Vec<u8>>) -> (u64, u8, bool) {
+    let bare: str = "n=$name,r=abcdef"
+    let conn = b.connect_as(asking("c-$name", METHOD_SCRAM, "n,,$bare"), V5, inbox.sink()) ?? 0u64
+    assert conn != 0u64
+    let .Some(challenge) = take5(inbox) else { assert false }
+    assert challenge.packet is .Auth
+    assert challenge.extras.reason_code == CONTINUE
+    let proof = prove(password, "n,,", bare, auth_text(challenge))
+    let next = b.handle_as(conn, blood_mqtt.codec.Packet.Auth, answering(CONTINUE, METHOD_SCRAM, proof.message))
+    let .Some(answer) = take5(inbox) else { assert false }
+    let code: u8 = match answer.packet {
+        blood_mqtt.codec.Packet.Connack { session_present, return_code } => return_code,
+        _ => 255u8,
+    }
+    assert (code == 0u8) == (next is .Continue)
+    (conn, code, auth_text(answer) == proof.verifier)
+}
+
+test "enhanced auth: SCRAM-SHA-256 logs in and proves the server knows the password too" {
+    let broker = with_logins(0u64)
+    let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let (conn, code, verified) = scram_connect(mut broker, "ann", "s3cret", inbox)
+    assert code == 0u8 && verified
+    assert broker.session_count() == 1u64
+    assert broker.subscribe(conn, 1u16, wanting("t", 1u8)).is_some()
+    Broker.close(move broker)
+    std.sync.Channel.release(move inbox)
+}
+
+test "enhanced auth: SCRAM refuses a wrong password, an unknown name and a record it cannot use" {
+    let broker = with_logins(0u64)
+    for case in [("ann", "wrong"), ("eve", "s3cret"), ("bob", "hunter2")] {
+        let (name, password) = case
+        // Dropping a connection closes its channel.
+        let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+        let (conn, code, verified) = scram_connect(mut broker, name, password, inbox)
+        assert code == blood_mqtt.codec.REASON_BAD_CREDENTIALS && !verified
+        broker.drop_connection(conn)
+        std.sync.Channel.release(move inbox)
+    }
+    assert broker.session_count() == 0u64 && broker.connection_count() == 0u64
+    Broker.close(move broker)
+}
+
+test "enhanced auth: PLAIN in the CONNECT, or when asked for" {
+    let broker = with_logins(0u64)
+    let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let at_once = connecting("one", true)
+    let data = plain("bob", "hunter2")
+    at_once.properties = auth_properties(METHOD_PLAIN, data.view_of())
+    assert broker.connect_as(at_once, V5, inbox.sink()).is_some()
+    let .Some(connack) = take5(inbox) else { assert false }
+    assert connack.packet is .Connack
+    assert blood_mqtt.codec.authentication_method(connack.extras.properties.view_of()) == .Some("PLAIN")
+
+    let conn = broker.connect_as(asking("two", METHOD_PLAIN, ""), V5, inbox.sink()) ?? 0u64
+    let .Some(prompt) = take5(inbox) else { assert false }
+    assert prompt.packet is .Auth
+    let answer = plain("ann", "s3cret")
+    let extras = blood_mqtt.codec.Extras {
+        reason_code: CONTINUE, properties: auth_properties(METHOD_PLAIN, answer.view_of()),
+    }
+    assert broker.handle_as(conn, blood_mqtt.codec.Packet.Auth, extras) is .Continue
+    assert broker.session_count() == 2u64
+
+    let wrong = connecting("three", true)
+    let guess = plain("ann", "nope")
+    wrong.properties = auth_properties(METHOD_PLAIN, guess.view_of())
+    assert broker.connect_as(wrong, V5, inbox.sink()).is_none()
+    // A user name in the CONNECT must be the one that logs in.
+    let other = connecting("four", true)
+    other.username = .Some("bob")
+    other.properties = auth_properties(METHOD_PLAIN, answer.view_of())
+    assert broker.connect_as(other, V5, inbox.sink()).is_none()
+    Broker.close(move broker)
+    std.sync.Channel.release(move inbox)
+}
+
+test "enhanced auth: nothing but AUTH comes before the CONNACK, and silence runs out" {
+    let broker = with_logins(0u64)
+    let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let early = broker.connect_as(asking("early", METHOD_SCRAM, ""), V5, inbox.sink()) ?? 0u64
+    let _prompt = take5(inbox)
+    assert broker.handle(early, blood_mqtt.codec.Packet.Pingreq) is .Violation
+    let .Some(refusal) = take5(inbox) else { assert false }
+    assert refusal.packet is .Connack
+    broker.drop_connection(early)
+
+    let later: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    assert broker.connect_as(asking("slow", METHOD_SCRAM, ""), V5, later.sink()).is_some()
+    assert broker.connection_count() == 1u64
+    let _resent = broker.redeliver(std.perf.now_ns())
+    assert broker.connection_count() == 1u64
+    let _late = broker.redeliver(std.perf.now_ns() + 11u64 * SECOND_NS)
+    assert broker.connection_count() == 0u64 && broker.session_count() == 0u64
+    Broker.close(move broker)
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move later)
+}
+
+test "enhanced auth: re-authentication keeps the session, and only for the same user" {
+    let broker = with_logins(0u64)
+    let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let (conn, code, verified) = scram_connect(mut broker, "ann", "s3cret", inbox)
+    let bare = "n=ann,r=second"
+    assert broker.handle_as(conn, blood_mqtt.codec.Packet.Auth, answering(AGAIN, METHOD_SCRAM, "n,,n=ann,r=second"))
+        is .Continue
+    let .Some(challenge) = take5(inbox) else { assert false }
+    // The session goes on working meanwhile.
+    assert broker.handle(conn, blood_mqtt.codec.Packet.Pingreq) is .Continue
+    let _pong = take5(inbox)
+    let proof = prove("s3cret", "n,,", bare, auth_text(challenge))
+    assert broker.handle_as(conn, blood_mqtt.codec.Packet.Auth, answering(CONTINUE, METHOD_SCRAM, proof.message))
+        is .Continue
+    let .Some(done) = take5(inbox) else { assert false }
+    assert done.packet is .Auth
+    assert done.extras.reason_code == 0u8 && auth_text(done) == proof.verifier
+
+    // Another method than the one logged in with ends the connection.
+    assert broker.handle_as(conn, blood_mqtt.codec.Packet.Auth, answering(AGAIN, METHOD_PLAIN, "")) is .Violation
+    let .Some(goodbye) = take5(inbox) else { assert false }
+    assert goodbye.packet is .Disconnect
+
+    let other = connecting("plain", true)
+    let first = plain("ann", "s3cret")
+    other.properties = auth_properties(METHOD_PLAIN, first.view_of())
+    let second = join(mut broker, other, inbox)
+    let someone = plain("bob", "hunter2")
+    let extras = blood_mqtt.codec.Extras { reason_code: AGAIN, properties: auth_properties(METHOD_PLAIN, someone.view_of()) }
+    assert broker.handle_as(second, blood_mqtt.codec.Packet.Auth, extras) is .Violation
+    assert reason_of(inbox) == .Some(blood_mqtt.codec.REASON_NOT_AUTHORIZED)
+    Broker.close(move broker)
+    std.sync.Channel.release(move inbox)
+}
+
+test "enhanced auth: re-authentication is rationed, and needs a login by AUTH" {
+    let broker = with_logins(60u64 * SECOND_NS)
+    let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let (conn, code, verified) = scram_connect(mut broker, "ann", "s3cret", inbox)
+    let start = answering(AGAIN, METHOD_SCRAM, "")
+    assert broker.handle_as(conn, blood_mqtt.codec.Packet.Auth, start) is .Continue
+    let _prompt = take5(inbox)
+    let _first = broker.handle_as(conn, blood_mqtt.codec.Packet.Auth, answering(CONTINUE, METHOD_SCRAM, "junk"))
+    assert broker.handle_as(conn, blood_mqtt.codec.Packet.Auth, start) is .Violation
+
+    let ordinary = connecting("password", true)
+    ordinary.username = .Some("ann")
+    ordinary.password = .Some(std.bytes.of_str("s3cret"))
+    let _skipped = take5(inbox)
+    let _also = take5(inbox)
+    let plain_login = join(mut broker, ordinary, inbox)
+    assert broker.handle_as(plain_login, blood_mqtt.codec.Packet.Auth, start) is .Violation
+    Broker.close(move broker)
+    std.sync.Channel.release(move inbox)
+}
+
+test "enhanced auth: a users file may hold SCRAM records, which also check passwords" {
+    let record = scram_record("NaCl", std.bytes.of_str("s3cret").view_of())
+    let text: str = ""
+    let decoded = try std.text.from_utf8_slice(record.view_of())
+    if decoded is .Ok(read) { text = read.clone() }
+    assert text.starts_with("scram-sha-256$$100000$$NaCl$$")
+    let users = parse_users("ann:$text\n")?
+    assert password_matches(std.bytes.of_str("s3cret").view_of(), users[0u64].password.view_of())
+    assert !password_matches(std.bytes.of_str("other").view_of(), users[0u64].password.view_of())
+    // Knowing the record is not knowing the password.
+    assert !password_matches(record.view_of(), users[0u64].password.view_of())
+    let broker = Broker.new(Config { users })
+    broker.seed_auth([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+    let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let (conn, code, verified) = scram_connect(mut broker, "ann", "s3cret", inbox)
+    assert code == 0u8 && verified
+    let broken: u64 = try { let _users = parse_users("a:scram-sha-256$$1$$salt$$abc\n")?; 99u64 } catch {
+        std.Malformed { at } => at,
+    }
+    assert broken == 1u64
+    Broker.close(move broker)
+    std.sync.Channel.release(move inbox)
+}

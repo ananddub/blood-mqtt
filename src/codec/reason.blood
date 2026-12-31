@@ -2,6 +2,10 @@
 namespace blood_mqtt.codec
 
 pub const REASON_SUCCESS: u8 = 0x00u8
+/// AUTH: send the next step.
+pub const REASON_CONTINUE_AUTHENTICATION: u8 = 0x18u8
+/// AUTH: a connected client starts authentication again.
+pub const REASON_RE_AUTHENTICATE: u8 = 0x19u8
 pub const REASON_DISCONNECT_WITH_WILL: u8 = 0x04u8
 pub const REASON_NO_MATCHING_SUBSCRIBERS: u8 = 0x10u8
 pub const REASON_NO_SUBSCRIPTION_EXISTED: u8 = 0x11u8
@@ -55,6 +59,10 @@ pub fn is_valid_reason(packet_type: u8, code: u8) -> bool {
             0x00u8 | 0x04u8 | 0x80u8 | 0x81u8 | 0x82u8 | 0x83u8 | 0x87u8 | 0x89u8 | 0x8Bu8 | 0x8Du8
             | 0x8Eu8 | 0x8Fu8 | 0x90u8 | 0x93u8 | 0x94u8 | 0x95u8 | 0x96u8 | 0x97u8 | 0x98u8 | 0x99u8
             | 0x9Au8 | 0x9Bu8 | 0x9Cu8 | 0x9Du8 | 0x9Eu8 | 0x9Fu8 | 0xA0u8 | 0xA1u8 | 0xA2u8 => true,
+            _ => false,
+        },
+        15u8 => match code {
+            0x00u8 | 0x18u8 | 0x19u8 => true,
             _ => false,
         },
         _ => false,

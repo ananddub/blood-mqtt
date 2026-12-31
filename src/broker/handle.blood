@@ -46,11 +46,15 @@ pub fn Broker.subscribe(mut b: Broker, conn: u64, packet_id: u16, subscriptions:
 }
 
 /// Sends session `i` the retained message at `j`, unless it has expired.
-fn replay_retained(mut b: Broker, i: u64, j: u64, granted: u8) {
+fn replay_retained(mut b: Broker, i: u64, j: u64, granted: u8, identifier: u32) {
     let expires_ns = b.retained[j].expires_ns
     if expired(expires_ns) || !may(b, i, AclAccess.Read, b.retained[j].message.topic) { return }
     let message = b.retained[j].message.clone()
     let qos: u8 = if granted < message.qos { granted } else { message.qos }
+    if identifier != 0u32 {
+        let _accepted = deliver_identified(mut b, i, message, qos, true, expires_ns, [identifier])
+        return
+    }
     let shared = SharedQos0.new()
     let _accepted = deliver(mut b, i, message, qos, true, expires_ns, mut shared)
 }
@@ -68,18 +72,17 @@ pub fn Broker.subscribe_as(
     let .Some(i) = session_on(b, conn) else { return .None }
     let key = b.sessions[i].key
     let v5 = b.sessions[i].version.is_v5()
-    let with_identifier = false
+    // It names every filter of this SUBSCRIBE.
+    let identifier = 0u32
     for n in 0u64..extras.properties.len() {
-        if extras.properties[n] is .SubscriptionIdentifier(_) { with_identifier = true }
+        if extras.properties[n] is .SubscriptionIdentifier(value) && v5 { identifier = value.to_u32() }
     }
     let codes: Vec<u8> = Vec.new()
     // Whether retained messages go out for each filter.
     let replay: Vec<bool> = Vec.new()
     for n in 0u64..subscriptions.len() {
         let filter = subscriptions[n].filter
-        let refusal: Option<u8> = if v5 && with_identifier {
-            .Some(blood_mqtt.codec.REASON_SUBSCRIPTION_IDS_NOT_SUPPORTED)
-        } else if !blood_mqtt.codec.is_valid_topic_filter(filter)
+        let refusal: Option<u8> = if !blood_mqtt.codec.is_valid_topic_filter(filter)
             // A shared subscription must name its group, and cannot ask for No Local.
             || (filter.starts_with("$$share/") && (share_name(filter).is_none()
                 || (v5 && !extras.options.is_empty() && (extras.options[n] & blood_mqtt.codec.NO_LOCAL) != 0u8)))
@@ -99,7 +102,7 @@ pub fn Broker.subscribe_as(
         }
         let qos: u8 = if subscriptions[n].qos > 2u8 { 2u8 } else { subscriptions[n].qos }
         let options: u8 = if v5 && !extras.options.is_empty() { extras.options[n] } else { 0u8 }
-        let existed = b.router.subscribe_with(key, filter, qos, options)
+        let existed = b.router.subscribe_identified(key, filter, qos, options, identifier)
         subscription_changed(mut b, filter)
         if b.cluster && !existed { cluster_subscribed(mut b, i, filter) }
         codes.push(qos)
@@ -120,11 +123,11 @@ pub fn Broker.subscribe_as(
         let filter = subscriptions[n].filter
         // A filter without wildcards names the one topic it can match.
         if !filter.contains("+") && !filter.contains("#") {
-            if b.retained_at.lookup(filter) is .Some(j) { replay_retained(mut b, i, j, codes[n]) }
+            if b.retained_at.lookup(filter) is .Some(j) { replay_retained(mut b, i, j, codes[n], identifier) }
             continue
         }
         for j in 0u64..b.retained.len() {
-            if topic_matches(filter, b.retained[j].message.topic) { replay_retained(mut b, i, j, codes[n]) }
+            if topic_matches(filter, b.retained[j].message.topic) { replay_retained(mut b, i, j, codes[n], identifier) }
         }
     }
     .Some(codes)
@@ -211,9 +214,13 @@ fn accept_publish(mut b: Broker, conn: u64, i: u64, publish: blood_mqtt.codec.Pu
 
 /// Acts on one packet received after CONNECT.
 pub fn Broker.handle_as(mut b: Broker, conn: u64, packet: blood_mqtt.codec.Packet, extras: blood_mqtt.codec.Extras) -> Next {
-    let .Some(i) = session_on(b, conn) else { return Next.Violation }
+    let .Some(i) = session_on(b, conn) else {
+        if b.enhanced.pending.get_view(conn).is_some() { return continue_connect(mut b, conn, packet, extras) }
+        return Next.Violation
+    }
     let v5 = b.sessions[i].version.is_v5()
     match packet {
+        blood_mqtt.codec.Packet.Auth => reauthenticate(mut b, conn, i, extras),
         blood_mqtt.codec.Packet.Publish { publish } => match resolve_alias(mut b, i, publish) {
             Aliased.AsSent => accept_publish(mut b, conn, i, publish),
             Aliased.Named(topic) => {

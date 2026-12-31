@@ -14,6 +14,13 @@
 // The older `sha256$<salt>$<hex>`, the SHA-256 of the salt followed by the
 // password, is still read, but is far quicker to guess from.
 //
+// For MQTT 5.0 clients that log in with SCRAM-SHA-256 it may also hold
+// `scram-sha-256$<iterations>$<salt>$<stored key>$<server key>`:
+//
+//     python3 -c 'import getpass, hashlib, hmac, secrets; s = secrets.token_hex(16); p = hashlib.pbkdf2_hmac("sha256", getpass.getpass().encode(), s.encode(), 100000); c = hmac.digest(p, b"Client Key", "sha256"); k = hmac.digest(p, b"Server Key", "sha256"); print(f"scram-sha-256$100000${s}${hashlib.sha256(c).hexdigest()}${k.hex()}")'
+//
+// The `pbkdf2$` and `sha256$` records cannot do SCRAM; a plain password can.
+//
 // A plain password is hashed as it is loaded and only the hash is kept, but it
 // is still in the file, so keep the file readable by the broker alone.
 namespace blood_mqtt.broker
@@ -38,7 +45,11 @@ pub fn parse_users(text: str) -> Vec<User> fails { std.Malformed } {
         for i in 2u64..parts.len() { secret = "$secret:${parts[i]}" }
         if secret.is_empty() { fail std.Malformed { at: n + 1u64 } }
         let bytes = std.bytes.of_str(secret)
-        let password: Vec<u8> = if secret.starts_with(PBKDF2_PREFIX) || secret.starts_with(SHA256_PREFIX) {
+        let scram: Option<Vec<u8>> = .None
+        let password: Vec<u8> = if secret.starts_with(SCRAM_PREFIX) {
+            if parse_scram(bytes.view_of()).is_none() { fail std.Malformed { at: n + 1u64 } }
+            move bytes
+        } else if secret.starts_with(PBKDF2_PREFIX) || secret.starts_with(SHA256_PREFIX) {
             // A mistyped record is refused, not taken as a plain password.
             if parse_record(bytes.view_of()).is_none() { fail std.Malformed { at: n + 1u64 } }
             move bytes
@@ -46,10 +57,14 @@ pub fn parse_users(text: str) -> Vec<User> fails { std.Malformed } {
             // The salt comes from the name: loading has no source of randomness,
             // and this hash never leaves memory.
             let digest = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(name).view_of()))
-            hash_password(digest[0u64..32u64].clone(), bytes.view_of())
+            let hashed = hash_password(digest[0u64..32u64].clone(), bytes.view_of())
+            if parse_record(hashed.view_of()) is .Some(record) {
+                scram = .Some(record_from(record.iterations, record.salt, record.hex))
+            }
+            hashed
         }
         seen.insert(name.clone(), true)
-        users.push(User { name, password })
+        users.push(User { name, password, scram: move scram })
     }
     if users.is_empty() { fail std.Malformed { at: 0u64 } }
     users

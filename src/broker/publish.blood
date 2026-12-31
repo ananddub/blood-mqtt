@@ -83,7 +83,9 @@ fn pick_shared(mut b: Broker, topic: str, mut out: Vec<Target>) {
             let online = b.sessions[session].conn != 0u64
             if !online && chosen.is_some() { continue }
             let keeps = (member.options & blood_mqtt.codec.RETAIN_AS_PUBLISHED) != 0u8
-            chosen = .Some(Target { session, qos: member.qos, retain_as_published: keeps })
+            chosen = .Some(Target {
+                session, qos: member.qos, retain_as_published: keeps, identifier: member.identifier,
+            })
             after = m + 1u64
             if online { break }
         }
@@ -171,13 +173,43 @@ fn fan_out(mut b: Broker, publisher: u64, copy: blood_mqtt.codec.Publish, expire
         let qos: u8 = if found.qos < copy.qos { found.qos } else { copy.qos }
         // Otherwise only a new subscription gets a message marked as retained.
         let retain = found.retain_as_published && copy.retain
-        if deliver(mut b, found.session, copy, qos, retain, expires_ns, mut shared) is .Some(accepted) {
+        let identifiers: Vec<u32> = Vec.new()
+        if n >= cached {
+            if found.identifier != 0u32 { identifiers.push(found.identifier) }
+        } else {
+            identifiers = b.router.identifiers_for(b.sessions[found.session].key, copy.topic, publisher)
+        }
+        let outcome = if identifiers.is_empty() {
+            deliver(mut b, found.session, copy, qos, retain, expires_ns, mut shared)
+        } else {
+            deliver_identified(mut b, found.session, copy, qos, retain, expires_ns, identifiers.view_of())
+        }
+        if outcome is .Some(accepted) {
             if accepted { queued = queued + 1u64 } else { dropped = dropped + 1u64 }
         }
     }
     resolved.targets.truncate(cached)
     keep_targets(mut b, move resolved)
     Fanout { queued, dropped }
+}
+
+/// `deliver` with the Subscription Identifiers this client is owed, which no
+/// other client's copy carries.
+fn deliver_identified(
+    mut b: Broker,
+    i: u64,
+    message: blood_mqtt.codec.Publish,
+    qos: u8,
+    retain: bool,
+    expires_ns: u64,
+    identifiers: [u32],
+) -> Option<bool> {
+    let tagged = message.clone()
+    for n in 0u64..identifiers.len() {
+        tagged.properties.push(blood_mqtt.codec.Property.SubscriptionIdentifier { value: identifiers[n].to_u64() })
+    }
+    let own = SharedQos0.new()
+    deliver(mut b, i, tagged, qos, retain, expires_ns, mut own)
 }
 
 fn publish_from(mut b: Broker, publisher: u64, message: blood_mqtt.codec.Publish) -> Fanout fails { blood_mqtt.codec.CodecError } {

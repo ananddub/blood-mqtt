@@ -53,9 +53,14 @@ fn count_write(link: Link) {
 
 /// Opens the session and sends CONNECT. `.None` when CONNECT cannot be encoded.
 fn open_writer(options: Options, link: Link, stop: std.tasks.CancelSource) -> Option<Writer>
-    needs { blood_mqtt.transport.Transport }
+    needs { blood_mqtt.transport.Transport, Authenticator }
 {
-    let opened: Option<blood_mqtt.session.Opened> = try { Option.Some(blood_mqtt.session.open_as(options.connect, link.version)?) } catch {
+    let opening: Option<Vec<u8>> = match link.auth_method {
+        .Some(method) => Authenticator.start(method),
+        .None => .None,
+    }
+    let connect = if opening is .Some(data) { connect_with(options, data.clone()) } else { options.connect.clone() }
+    let opened: Option<blood_mqtt.session.Opened> = try { Option.Some(blood_mqtt.session.open_as(connect, link.version)?) } catch {
         blood_mqtt.codec.CodecError { fault } => {
             finish(End.Protocol { fault }, link, stop)
             Option.None
@@ -88,7 +93,7 @@ fn write_loop(
     link: Link,
     outbox: std.sync.Channel<Command>,
     stop: std.tasks.CancelSource,
-) -> Vec<blood_mqtt.codec.Publish> needs { blood_mqtt.transport.Transport, std.tasks.Tasks } {
+) -> Vec<blood_mqtt.codec.Publish> needs { blood_mqtt.transport.Transport, Authenticator } {
     let .Some(w) = open_writer(options, link, stop) else { return Vec.new() }
     while w.problem.is_none() && !std.tasks.scope_cancelled() {
         // Someone else recorded an error: no DISCONNECT, so the broker
@@ -101,7 +106,11 @@ fn write_loop(
         let ready = link.connected.is_cancelled()
         if closing && (!ready || std.perf.now_ns() >= w.drain_until) { break }
         if !ready {
-            let _woken = std.tasks.CancelToken.wait_timeout(std.tasks.CancelSource.token(link.connected), SLICE_NS)
+            // Authentication challenges are answered before CONNACK.
+            if link.signals.recv_timeout(SLICE_NS) is .Ok(signal) {
+                take_signal(mut w, move signal, link, stop, false)
+                if w.problem.is_none() { w.problem = Batch.flush(mut w.batch) }
+            }
             continue
         }
         // 5.0 forbids resending on the same connection.
@@ -174,6 +183,7 @@ fn keep_unsent(mut unacked: Vec<blood_mqtt.codec.Publish>, move command: Command
         }
         Command.Send { packet } => {}
         Command.SendWith { packet, extras } => {}
+        Command.Reauthenticate => {}
     }
 }
 
@@ -226,7 +236,7 @@ fn released(mut w: Writer, link: Link, packet_id: u16) needs { blood_mqtt.transp
 
 /// Acts on one signal from the reader, the keep-alive task or the feeder.
 fn take_signal(mut w: Writer, move signal: Signal, link: Link, stop: std.tasks.CancelSource, waiting: bool)
-    needs { blood_mqtt.transport.Transport }
+    needs { blood_mqtt.transport.Transport, Authenticator }
 {
     match move signal {
         Signal.Received { packet_id } => settle(mut w.session, mut w.flights, packet_id),
@@ -253,14 +263,21 @@ fn take_signal(mut w: Writer, move signal: Signal, link: Link, stop: std.tasks.C
         }
         // The next turn of the loop sees the closed `outbox` and stops.
         Signal.OutboxClosed => w.asked = false,
-        // The next turn of the loop sees `stop`.
+        Signal.Authenticate { data } => {
+            if link.auth_method is .Some(method) {
+                w.batch.urgent = true
+                let extras = auth_extras(blood_mqtt.codec.REASON_CONTINUE_AUTHENTICATION, method, .Some(move data))
+                emit(mut w, link, blood_mqtt.codec.Packet.Auth, move extras)
+            }
+        }
+        // The next turn of the loop sees what changed.
         Signal.Wake => {}
     }
 }
 
 /// Handles every signal already waiting.
 fn drain_signals(mut w: Writer, link: Link, stop: std.tasks.CancelSource, waiting: bool)
-    needs { blood_mqtt.transport.Transport }
+    needs { blood_mqtt.transport.Transport, Authenticator }
 {
     while w.problem.is_none() {
         let .Ok(signal) = link.signals.try_recv() else { break }
@@ -271,10 +288,14 @@ fn drain_signals(mut w: Writer, link: Link, stop: std.tasks.CancelSource, waitin
 /// Restores `Options.subscriptions` on this connection.
 fn resubscribe(mut w: Writer, options: Options, link: Link) needs { blood_mqtt.transport.Transport } {
     w.subscribed = true
+    let extras = blood_mqtt.codec.Extras {}
+    if options.subscription_identifier is .Some(value) {
+        extras.properties.push(blood_mqtt.codec.Property.SubscriptionIdentifier { value })
+    }
     emit(mut w, link, blood_mqtt.codec.Packet.Subscribe {
         packet_id: RESUBSCRIBE_ID,
         subscriptions: options.subscriptions.clone(),
-    }, blood_mqtt.codec.Extras {})
+    }, move extras)
 }
 
 /// Sends one publish that is older than anything on `outbox`, if the broker's
@@ -340,6 +361,8 @@ fn forward(
         }
         blood_mqtt.codec.Packet.Publish { publish } =>
             w.problem = Option.Some(End.Protocol { fault: blood_mqtt.codec.Fault.Malformed }),
+        // The client runs the exchange itself: `Command.Reauthenticate`.
+        blood_mqtt.codec.Packet.Auth => w.problem = Option.Some(out_of_turn()),
         _ => emit(mut w, link, packet, move extras),
     }
 }
@@ -351,7 +374,7 @@ fn take_command(
     link: Link,
     stop: std.tasks.CancelSource,
     waiting: bool,
-) needs { blood_mqtt.transport.Transport } {
+) needs { blood_mqtt.transport.Transport, Authenticator } {
     match move command {
         Command.Publish { topic, payload, qos, retain } =>
             publish_or_hold(mut w, move topic, move payload, qos, retain, Vec.new(), link, waiting),
@@ -359,6 +382,7 @@ fn take_command(
             publish_or_hold(mut w, move topic, move payload, qos, retain, move properties, link, waiting),
         Command.Send { packet } => forward(mut w, packet, blood_mqtt.codec.Extras {}, link, stop),
         Command.SendWith { packet, extras } => forward(mut w, packet, move extras, link, stop),
+        Command.Reauthenticate => reauthenticate(mut w, link),
     }
 }
 

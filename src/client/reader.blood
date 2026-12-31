@@ -51,7 +51,7 @@ fn dispatch(
     link: Link,
     inbox: std.sync.Channel<blood_mqtt.codec.Packet>,
     notices: std.sync.Channel<Notice>,
-) -> Option<End> {
+) -> Option<End> needs { Authenticator } {
     let ack: u16 = 0u16
     let exactly_once = false
     if !link.connected.is_cancelled() {
@@ -59,15 +59,32 @@ fn dispatch(
         match packet {
             blood_mqtt.codec.Packet.Connack { session_present, return_code } => {
                 apply_connack(link, extras.properties)
+                if return_code == 0u8 && link.auth_method.is_some() {
+                    if !names_method(link, extras.properties.view_of()) { return Option.Some(out_of_turn()) }
+                    if !verified(extras.properties.view_of()) { return Option.Some(End.AuthenticationFailed) }
+                }
                 notify(link, notices, packet, move extras)
                 if return_code != 0u8 { return Option.Some(End.Refused { return_code }) }
                 let _delivered = inbox.send(blood_mqtt.codec.Packet.Connack { session_present, return_code })
                 std.tasks.CancelSource.cancel(link.connected)
+                // The writer sleeps on its signals until now.
+                let _woken = link.signals.try_send(Signal.Wake)
                 return Option.None
+            }
+            blood_mqtt.codec.Packet.Auth => {
+                if extras.reason_code != blood_mqtt.codec.REASON_CONTINUE_AUTHENTICATION
+                    || !names_method(link, extras.properties.view_of())
+                {
+                    return Option.Some(out_of_turn())
+                }
+                let problem = challenged(link, extras.properties.view_of())
+                notify(link, notices, packet, move extras)
+                return problem
             }
             _ => return Option.Some(End.Protocol { fault: blood_mqtt.codec.Fault.Malformed }),
         }
     }
+    if packet is .Auth { return reauth_step(link, notices, move extras) }
     match packet {
         blood_mqtt.codec.Packet.Pingresp => {
             let _previous = link.pongs.fetch_add(1u64, std.sync.Ordering.SeqCst)
@@ -145,7 +162,7 @@ fn read_loop(
     inbox: std.sync.Channel<blood_mqtt.codec.Packet>,
     notices: std.sync.Channel<Notice>,
     stop: std.tasks.CancelSource,
-) needs { blood_mqtt.transport.Transport } {
+) needs { blood_mqtt.transport.Transport, Authenticator } {
     let received = blood_mqtt.transport.Inbox.new()
     let oversized = false
     loop {

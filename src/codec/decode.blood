@@ -208,6 +208,12 @@ fn decode_body(first: u8, body: [u8], wanted_version: Version, any_level: bool) 
             if v5 { decode_reason(mut r, body, kind, mut extras)? }
             Packet.Disconnect
         }
+        15u8 => {
+            malformed_unless(v5)?
+            decode_reason(mut r, body, kind, mut extras)?
+            check_auth(extras)?
+            Packet.Auth
+        }
         _ => fail CodecError { fault: Fault.Malformed },
     }
     // Extra bytes after the last field are an error.

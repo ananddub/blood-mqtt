@@ -1,0 +1,97 @@
+// 5.0 Subscription Identifiers. Run: blood test -k "subscription identifiers"
+namespace blood_mqtt.broker
+
+fn naming(identifier: u64) -> blood_mqtt.codec.Extras {
+    blood_mqtt.codec.Extras {
+        properties: [blood_mqtt.codec.Property.SubscriptionIdentifier { value: identifier }],
+    }
+}
+
+fn subscribed(mut b: Broker, conn: u64, filter: str, qos: u8, identifier: u64, inbox: std.sync.Channel<Vec<u8>>) {
+    let extras = if identifier == 0u64 { blood_mqtt.codec.Extras {} } else { naming(identifier) }
+    assert b.subscribe_as(conn, 1u16, wanting(filter, qos), extras).is_some()
+    let _suback = take5(inbox)
+}
+
+/// The identifiers on the next PUBLISH, smallest first.
+fn named(inbox: std.sync.Channel<Vec<u8>>) -> Vec<u64> {
+    let .Some(publish) = publish_on(inbox) else { assert false }
+    let found = blood_mqtt.codec.subscription_identifiers(publish.properties.view_of())
+    if found.len() == 2u64 && found[0u64] > found[1u64] { return [found[1u64], found[0u64]] }
+    found
+}
+
+test "subscription identifiers: each client gets those of its matching filters" {
+    let broker = Broker.new(Config {})
+    let a: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let b: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let one = join(mut broker, connecting("one", true), a)
+    let two = join(mut broker, connecting("two", true), b)
+    subscribed(mut broker, one, "t/#", 0u8, 7u64, a)
+    subscribed(mut broker, one, "t/x", 1u8, 300000u64, a)
+    subscribed(mut broker, two, "t/x", 0u8, 0u64, b)
+    put(mut broker, message("t/x", []))
+    let both = named(a)
+    assert both.len() == 2u64 && both[0u64] == 7u64 && both[1u64] == 300000u64
+    assert named(b).is_empty()
+    // Subscribing again without one takes it away.
+    subscribed(mut broker, one, "t/x", 1u8, 0u64, a)
+    put(mut broker, message("t/x", []))
+    let left = named(a)
+    assert left.len() == 1u64 && left[0u64] == 7u64
+    let _second = named(b)
+    Broker.close(move broker)
+    std.sync.Channel.release(move a)
+    std.sync.Channel.release(move b)
+}
+
+test "subscription identifiers: shared picks and retained replays carry their own" {
+    let broker = Broker.new(Config {})
+    let a: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let one = join(mut broker, connecting("one", true), a)
+    let kept = publication("r", [1u8], 0u8, true)
+    put(mut broker, kept)
+    subscribed(mut broker, one, "r", 0u8, 4u64, a)
+    let replayed = named(a)
+    assert replayed.len() == 1u64 && replayed[0u64] == 4u64
+    subscribed(mut broker, one, "$$share/g/s", 0u8, 9u64, a)
+    subscribed(mut broker, one, "s", 0u8, 2u64, a)
+    put(mut broker, message("s", []))
+    // One copy for each subscription kind, each with its own.
+    let first = named(a)
+    let second = named(a)
+    assert first.len() == 1u64 && second.len() == 1u64
+    assert first[0u64] + second[0u64] == 11u64
+    Broker.close(move broker)
+    std.sync.Channel.release(move a)
+}
+
+test "subscription identifiers: they survive a snapshot" {
+    let broker = Broker.new(Config {})
+    let a: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let lasting = connecting("keeper", false)
+    lasting.properties = [blood_mqtt.codec.Property.SessionExpiry { seconds: 600u32 }]
+    let conn = join(mut broker, lasting, a)
+    subscribed(mut broker, conn, "t", 1u8, 12u64, a)
+    subscribed(mut broker, conn, "u", 1u8, 0u64, a)
+    let now = std.perf.now_ns()
+    let saved = broker.snapshot(now, 1_000u64 * SECOND_NS)
+    Broker.close(move broker)
+    let again = Broker.new(Config {})
+    let restored = try { again.restore(saved.view_of(), now, 1_000u64 * SECOND_NS)?; true } catch {
+        std.Malformed { at } => false,
+    }
+    assert restored
+    let back: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let resumed = connecting("keeper", false)
+    resumed.properties = [blood_mqtt.codec.Property.SessionExpiry { seconds: 600u32 }]
+    let _conn = join(mut again, resumed, back)
+    put(mut again, message("t", []))
+    let found = named(back)
+    assert found.len() == 1u64 && found[0u64] == 12u64
+    put(mut again, message("u", []))
+    assert named(back).is_empty()
+    Broker.close(move again)
+    std.sync.Channel.release(move a)
+    std.sync.Channel.release(move back)
+}

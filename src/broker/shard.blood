@@ -210,6 +210,7 @@ pub fn serve_sharded(
 ) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs } {
     let shards = listeners.len()
     assert shards > 0u64 && shards <= std.num.max(config.options.max_connections, 1u64)
+    seed_from_system(broker)
     provide { std.sys.Poll.Live } {
         let seats = std.sync.Channel.new<Seat>(shards)
         let wakers: Vec<std.sys.Waker> = Vec.new_linear()

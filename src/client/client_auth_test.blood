@@ -1,0 +1,289 @@
+// Enhanced authentication and subscription identifiers over the mock transport.
+// Uses the helpers of the other client tests. Run: blood test -k "mqtt 5.0: client auth"
+namespace blood_mqtt.client
+
+/// Opens with [42], answers a challenge with it plus 1 ([0] is given up on), and
+/// accepts [9] from the broker.
+layer Scripted: Authenticator {
+    fn start(method: str) -> Option<Vec<u8>> {
+        .Some([42u8])
+    }
+
+    fn respond(method: str, data: [u8]) -> Option<Vec<u8>> {
+        if data.len() == 1u64 && data[0u64] == 0u8 { return .None }
+        let answer = data.to_vec()
+        answer.push(1u8)
+        .Some(answer)
+    }
+
+    fn verify(method: str, data: [u8]) -> bool {
+        data.len() == 1u64 && data[0u64] == 9u8
+    }
+}
+
+fn authenticating() -> Options {
+    let settings = options(0u16, 5_000u64, 5_000u64)
+    settings.version = blood_mqtt.codec.Version.V5
+    settings.connect.properties.push(blood_mqtt.codec.Property.AuthenticationMethod { value: "M" })
+    settings
+}
+
+fn carrying(reason_code: u8, method: str, move data: Vec<u8>) -> blood_mqtt.codec.Extras {
+    auth_extras(reason_code, method, .Some(move data))
+}
+
+fn feed5(packet: blood_mqtt.codec.Packet, extras: blood_mqtt.codec.Extras) needs { blood_mqtt.transport.MockControl } {
+    try {
+        blood_mqtt.transport.MockControl.feed(
+            blood_mqtt.codec.encode_as(packet, blood_mqtt.codec.Version.V5, extras)?.view_of(),
+        )
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => { assert false }
+    }
+}
+
+fn challenge(data: u8) needs { blood_mqtt.transport.MockControl } {
+    feed5(blood_mqtt.codec.Packet.Auth, carrying(blood_mqtt.codec.REASON_CONTINUE_AUTHENTICATION, "M", [data]))
+}
+
+fn accept(method: str, proof: u8) needs { blood_mqtt.transport.MockControl } {
+    feed5(
+        blood_mqtt.codec.Packet.Connack { session_present: false, return_code: 0u8 },
+        carrying(0u8, method, [proof]),
+    )
+}
+
+/// The client's packets, decoded as 5.0.
+fn sent5() -> Vec<blood_mqtt.transport.Received> needs { blood_mqtt.transport.MockControl } {
+    let pending = blood_mqtt.transport.Inbox.new()
+    pending.push(blood_mqtt.transport.MockControl.sent().view_of())
+    let found: Vec<blood_mqtt.transport.Received> = Vec.new()
+    try {
+        loop {
+            let next = blood_mqtt.transport.buffered_as(mut pending, 65536u64, blood_mqtt.codec.Version.V5)?
+            let .Some(received) = move next else { break }
+            found.push(move received)
+        }
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => { assert false }
+    }
+    found
+}
+
+fn await5(count: u64) -> bool needs { blood_mqtt.transport.MockControl, std.tasks.Tasks } {
+    for i in 0u64..5_000u64 {
+        if sent5().len() >= count { return true }
+        try { std.tasks.sleep(std.time.millis(1i64))? } catch {
+            std.tasks.Cancelled {} => return false,
+        }
+    }
+    false
+}
+
+/// Whether the client's packet `i` is an AUTH with this reason and data.
+fn sent_auth(i: u64, reason_code: u8, data: [u8]) -> bool needs { blood_mqtt.transport.MockControl } {
+    let sent = sent5()
+    if i >= sent.len() || !(sent[i].packet is .Auth) || sent[i].extras.reason_code != reason_code { return false }
+    let .Some(found) = blood_mqtt.codec.authentication_data(sent[i].extras.properties.view_of()) else { return false }
+    same_bytes(found.view_of(), data)
+}
+
+fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+test "mqtt 5.0: client auth: a challenge before CONNACK, then re-authentication" {
+    provide { blood_mqtt.transport.MockTransport, std.tasks.PoolTasks, Patient, Scripted } {
+        let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+        let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+        let notices: std.sync.Channel<Notice> = std.sync.Channel.unbounded()
+        let _queued = outbox.send(qos1("t"))
+        let stop = std.tasks.CancelSource.new()
+
+        let report = scope {
+            let served = fork {
+                if !await5(1u64) { false } else {
+                    let first = sent5()
+                    let opened = match first[0u64].packet {
+                        blood_mqtt.codec.Packet.Connect { connect } => {
+                            match blood_mqtt.codec.authentication_data(connect.properties.view_of()) {
+                                .Some(data) => same_bytes(data.view_of(), [42u8]),
+                                .None => false,
+                            }
+                        }
+                        _ => false,
+                    }
+                    challenge(5u8)
+                    let answered = await5(2u64) && sent_auth(1u64, 0x18u8, [5u8, 1u8])
+                    // Nothing else goes out until CONNACK.
+                    let waited = sent5().len() == 2u64
+                    accept("M", 9u8)
+                    let published = await5(3u64) && sent5()[2u64].packet is .Publish(_)
+                    feed5(blood_mqtt.codec.Packet.Puback { packet_id: 1u16 }, blood_mqtt.codec.Extras {})
+
+                    let again = true
+                    for round in 0u64..2u64 {
+                        let at = 3u64 + round * 2u64
+                        let _asked = outbox.send(Command.Reauthenticate)
+                        again = again && await5(at + 1u64) && sent_auth(at, 0x19u8, [42u8])
+                        challenge(7u8)
+                        again = again && await5(at + 2u64) && sent_auth(at + 1u64, 0x18u8, [7u8, 1u8])
+                        feed5(blood_mqtt.codec.Packet.Auth, carrying(0u8, "M", [9u8]))
+                        // Wait for the success notice before asking again.
+                        let succeeded = false
+                        while !succeeded {
+                            let .Ok(notice) = notices.recv_timeout(5_000_000_000u64) else { break }
+                            succeeded = notice.packet is .Auth && notice.extras.reason_code == 0u8
+                        }
+                        again = again && succeeded
+                    }
+                    outbox.close()
+                    opened && answered && waited && published && again
+                }
+            }
+            let report = run_authenticated(authenticating(), outbox, inbox, notices, stop)
+            assert std.tasks.Task.join_ok(move served)
+            report
+        }
+        assert report.end is .Stopped
+        assert report.connections == 1u64 && report.unacked.is_empty()
+
+        std.tasks.CancelSource.close(move stop)
+        std.sync.Channel.release(move outbox)
+        std.sync.Channel.release(move inbox)
+        std.sync.Channel.release(move notices)
+    }
+}
+
+/// What the broker does wrong.
+@derive(Copy)
+enum Wrong {
+    Challenge,
+    Proof,
+    Method,
+    UnaskedAuth,
+}
+
+/// Runs a session against a broker that misbehaves, and says why it ended.
+fn ending(wrong: Wrong) -> End
+    needs { blood_mqtt.transport.Transport, blood_mqtt.transport.MockControl, std.tasks.Tasks, Authenticator }
+{
+    let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+    let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+    let notices: std.sync.Channel<Notice> = std.sync.Channel.unbounded()
+    let stop = std.tasks.CancelSource.new()
+
+    let report = scope {
+        let served = fork {
+            if await5(1u64) {
+                match wrong {
+                    Wrong.Challenge => challenge(0u8),
+                    Wrong.Proof => accept("M", 8u8),
+                    Wrong.Method => accept("other", 9u8),
+                    Wrong.UnaskedAuth => {
+                        accept("M", 9u8)
+                        challenge(5u8)
+                    }
+                }
+            }
+        }
+        let report = run_authenticated(authenticating(), outbox, inbox, notices, stop)
+        std.tasks.Task.join_ok(move served)
+        report
+    }
+
+    std.tasks.CancelSource.close(move stop)
+    std.sync.Channel.release(move outbox)
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move notices)
+    report.end
+}
+
+test "mqtt 5.0: client auth: a failed or out-of-turn exchange ends the session" {
+    for wrong in [Wrong.Challenge, Wrong.Proof, Wrong.Method, Wrong.UnaskedAuth] {
+        provide { blood_mqtt.transport.MockTransport, std.tasks.PoolTasks, Patient, Scripted } {
+            let end = ending(wrong)
+            match wrong {
+                Wrong.Challenge | Wrong.Proof => assert end is .AuthenticationFailed,
+                Wrong.Method | Wrong.UnaskedAuth => assert end is .Protocol(_),
+            }
+        }
+    }
+    assert !is_retryable(End.AuthenticationFailed)
+}
+
+test "mqtt 5.0: client auth: without an Authenticator a challenge ends the session" {
+    provide { blood_mqtt.transport.MockTransport, std.tasks.PoolTasks, Patient } {
+        let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+        let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+        let stop = std.tasks.CancelSource.new()
+
+        let report = scope {
+            let served = fork {
+                if await5(1u64) { challenge(5u8) }
+            }
+            let report = run(authenticating(), outbox, inbox, stop)
+            std.tasks.Task.join_ok(move served)
+            report
+        }
+        assert report.end is .AuthenticationFailed
+
+        std.tasks.CancelSource.close(move stop)
+        std.sync.Channel.release(move outbox)
+        std.sync.Channel.release(move inbox)
+    }
+}
+
+test "mqtt 5.0: client auth: a subscription identifier goes out and comes back" {
+    provide { blood_mqtt.transport.MockTransport, std.tasks.PoolTasks, Patient } {
+        let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+        let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+        let stop = std.tasks.CancelSource.new()
+        let settings = options(0u16, 5_000u64, 5_000u64)
+        settings.version = blood_mqtt.codec.Version.V5
+        settings.subscriptions.push(blood_mqtt.codec.Subscription { filter: "a/+", qos: 0u8 })
+        settings.subscription_identifier = .Some(200u64)
+
+        let report = scope {
+            let served = fork {
+                if !await5(1u64) { false } else {
+                    feed5(blood_mqtt.codec.Packet.Connack { session_present: false, return_code: 0u8 }, blood_mqtt.codec.Extras {})
+                    let subscribed = await5(2u64)
+                    let sent = sent5()
+                    let identified = subscribed && sent[1u64].packet is .Subscribe { .. } && {
+                        let found = blood_mqtt.codec.subscription_identifiers(sent[1u64].extras.properties.view_of())
+                        found.len() == 1u64 && found[0u64] == 200u64
+                    }
+                    feed5(
+                        blood_mqtt.codec.Packet.Publish { publish: blood_mqtt.codec.Publish {
+                            topic: "a/b", payload: [1u8], qos: 0u8, retain: false, dup: false, packet_id: 0u16,
+                            properties: [blood_mqtt.codec.Property.SubscriptionIdentifier { value: 200u64 }],
+                        } },
+                        blood_mqtt.codec.Extras {},
+                    )
+                    let delivered = match next_message(inbox) {
+                        .Some(publish) => {
+                            let found = blood_mqtt.codec.subscription_identifiers(publish.properties.view_of())
+                            found.len() == 1u64 && found[0u64] == 200u64
+                        }
+                        .None => false,
+                    }
+                    outbox.close()
+                    identified && delivered
+                }
+            }
+            let report = run(settings, outbox, inbox, stop)
+            assert std.tasks.Task.join_ok(move served)
+            report
+        }
+        assert report.end is .Stopped
+
+        std.tasks.CancelSource.close(move stop)
+        std.sync.Channel.release(move outbox)
+        std.sync.Channel.release(move inbox)
+    }
+}

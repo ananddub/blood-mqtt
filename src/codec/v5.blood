@@ -4,7 +4,7 @@
 // 5.0 puts a property list on almost every packet and a reason code on the
 // acknowledgements. CONNECT, PUBLISH and the will carry their properties in the
 // packet structs; for the other packets they travel beside the packet, in
-// `Extras`. 3.1.1 ignores all of it. AUTH (packet type 15) is not implemented.
+// `Extras`. 3.1.1 ignores all of it, and has no AUTH (packet type 15).
 namespace blood_mqtt.codec
 
 @derive(Copy)
@@ -21,7 +21,7 @@ pub fn Version.is_v5(v: Version) -> bool {
 
 /// What 5.0 adds to a packet that has no room for it in `Packet`.
 pub struct Extras {
-    /// PUBACK, PUBREC, PUBREL, PUBCOMP and DISCONNECT. CONNACK uses the
+    /// PUBACK, PUBREC, PUBREL, PUBCOMP, DISCONNECT and AUTH. CONNACK uses the
     /// packet's `return_code`, and SUBACK its `return_codes`.
     reason_code: u8 = 0u8,
     properties: Vec<Property> = Vec.new(),

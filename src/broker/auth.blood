@@ -6,6 +6,9 @@ pub struct User {
     /// A `pbkdf2$<iterations>$<salt>$<hex>` record, as `hash_password` and
     /// `parse_users` make, or an older `sha256$<salt>$<hex>` one. Any other bytes are taken as the password itself.
     password: Vec<u8>,
+    /// A `scram-sha-256$` record of the same password, when `password` holds
+    /// another kind. `parse_users` makes one for a password given in the clear.
+    scram: Option<Vec<u8>> = Option.None,
 }
 
 pub struct Config {
@@ -53,6 +56,10 @@ pub struct Config {
     connect_ban_ns: u64 = 60_000_000_000u64,
     /// Topic aliases a 5.0 client may set on its connection; 0 offers none.
     max_topic_alias: u16 = 16u16,
+    /// How long a 5.0 client has to answer each step of enhanced authentication.
+    auth_timeout_ns: u64 = 10_000_000_000u64,
+    /// The least time between two re-authentications of one connection.
+    min_reauth_ns: u64 = 1_000_000_000u64,
 }
 
 const ACCEPTED: u8 = 0u8
@@ -132,6 +139,7 @@ fn parse_record(stored: [u8]) -> Option<HashRecord> {
 /// Compares digests of equal length in constant time, so the time taken does
 /// not tell how much of a password was right.
 fn password_matches(given: [u8], stored: [u8]) -> bool {
+    if parse_scram(stored) is .Some(record) { return scram_matches(given, record) }
     if parse_record(stored) is .Some(record) {
         let got = std.bytes.of_str(digest_hex(record.iterations, record.salt, given))
         let wanted = std.bytes.of_str(record.hex)
@@ -142,23 +150,25 @@ fn password_matches(given: [u8], stored: [u8]) -> bool {
     std.crypto.ct_eq(got, wanted)
 }
 
+/// Whether `secret` is user `name`'s password.
+fn credentials_match(config: Config, name: str, secret: [u8]) -> bool {
+    let known = false
+    for user in config.users {
+        if user.name != name { continue }
+        known = true
+        if password_matches(secret, user.password) { return true }
+    }
+    // An unknown name costs a check too, so timing does not list the users.
+    if !known && !config.users.is_empty() { let _ignored = password_matches(secret, config.users[0u64].password) }
+    false
+}
+
 /// The CONNACK return code the credentials of `connect` earn.
 fn authenticate(config: Config, connect: blood_mqtt.codec.Connect) -> u8 {
     if config.users.is_empty() { return ACCEPTED }
     if connect.username is .Some(name) {
-        for user in config.users {
-            if user.name != name { continue }
-            if connect.password is .Some(secret) {
-                if password_matches(secret, user.password) { return ACCEPTED }
-            }
-        }
-        // An unknown name costs a check too, so timing does not list the users.
         if connect.password is .Some(secret) {
-            let known = false
-            for user in config.users {
-                if user.name == name { known = true }
-            }
-            if !known { let _ignored = password_matches(secret, config.users[0u64].password) }
+            if credentials_match(config, name, secret) { return ACCEPTED }
         }
         return BAD_CREDENTIALS
     }

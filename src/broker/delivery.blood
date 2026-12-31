@@ -640,6 +640,7 @@ fn expire_waits(mut b: Broker, i: u64, now_ns: u64) -> u64 {
 /// connection. Returns how many were due again. It looks only at the sessions
 /// that have come due and those held up, however many there are.
 pub fn Broker.redeliver(mut b: Broker, now_ns: u64) -> u64 {
+    expire_exchanges(mut b, now_ns)
     let due: Vec<Due> = Vec.new()
     b.timers.take(now_ns, mut due)
     let resent = 0u64

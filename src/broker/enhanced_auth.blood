@@ -1,0 +1,541 @@
+// MQTT 5.0 enhanced authentication (section 4.12) against `Config.users`, with
+// the methods `SCRAM-SHA-256` (RFC 5802 and 7677, no channel binding) and
+// `PLAIN` (RFC 4616).
+//
+//     CONNECT (method, data) -> AUTH 0x18 ... -> CONNACK (method, data)
+//     AUTH 0x19 (method, data) -> AUTH 0x18 ... -> AUTH 0x00    re-authentication
+//
+// A PLAIN password can be checked against any user. SCRAM never sends one, so
+// the broker needs the keys it derives: a `scram-sha-256$` record, or a password
+// that was given in the clear. It also needs random bytes (`Broker.seed_auth`,
+// which `serve` sees to).
+namespace blood_mqtt.broker
+
+const METHOD_SCRAM: str = "SCRAM-SHA-256"
+const METHOD_PLAIN: str = "PLAIN"
+const SCRAM_PREFIX: str = "scram-sha-256$"
+/// "Bad authentication method".
+const BAD_METHOD: u8 = 0x8Cu8
+/// Longest SCRAM or PLAIN message read.
+const MAX_AUTH_BYTES: u64 = 4096u64
+const SEED_BYTES: u64 = 32u64
+
+/// What a server keeps of a password to check SCRAM with. Neither key is the
+/// password, and the stored one does not let its reader log in.
+struct ScramRecord {
+    iterations: u32,
+    salt: str,
+    stored: Vec<u8>,
+    server: Vec<u8>,
+}
+
+fn unhex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i in 0u64..text.len() / 2u64 {
+        let high = text.byte(2u64 * i)
+        let low = text.byte(2u64 * i + 1u64)
+        let high_value: u8 = if high >= 97u8 { high - 87u8 } else { high - 48u8 }
+        let low_value: u8 = if low >= 97u8 { low - 87u8 } else { low - 48u8 }
+        out.push(high_value * 16u8 + low_value)
+    }
+    out
+}
+
+/// `scram-sha-256$<iterations>$<salt>$<stored key>$<server key>`, the keys in
+/// lowercase hex.
+fn parse_scram(record: [u8]) -> Option<ScramRecord> {
+    let text: str = try { std.text.from_utf8(record.to_vec())? } catch { std.Malformed { at } => return .None }
+    if !text.starts_with(SCRAM_PREFIX) { return .None }
+    let parts = text.split("$")
+    if parts.len() != 5u64 { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(parts[1u64])
+    let .Some(count) = parsed else { return .None }
+    if count == 0u64 || count > PBKDF2_MAX_ITERATIONS { return .None }
+    let salt = parts[2u64].clone()
+    let stored = parts[3u64].clone()
+    let server = parts[4u64].clone()
+    if salt.is_empty() || salt.contains(",") || !is_digest(stored) || !is_digest(server) { return .None }
+    .Some(ScramRecord { iterations: count.to_u32(), salt, stored: unhex(stored), server: unhex(server) })
+}
+
+/// The record SCRAM checks against, from the PBKDF2 of the password.
+fn record_from(iterations: u32, salt: str, salted_hex: str) -> Vec<u8> {
+    let salted = unhex(salted_hex)
+    let client_key = std.crypto.hmac_sha256(salted.view_of(), std.bytes.of_str("Client Key").view_of())
+    let server_key = std.crypto.hmac_sha256(salted.view_of(), std.bytes.of_str("Server Key").view_of())
+    let stored = std.enc.hex_str(std.crypto.sha256(client_key))
+    let server = std.enc.hex_str(server_key)
+    std.bytes.of_str("$SCRAM_PREFIX$iterations$$$salt$$$stored$$$server")
+}
+
+/// A `scram-sha-256$` record for `Config.users` or a users file. `salt` is
+/// non-empty and has no `$` or `,`.
+pub fn scram_record(salt: str, password: [u8]) -> Vec<u8> {
+    record_from(PBKDF2_ITERATIONS, salt, digest_hex(PBKDF2_ITERATIONS, salt, password))
+}
+
+/// Whether `password` is the one `record` was made from.
+fn scram_matches(password: [u8], record: ScramRecord) -> bool {
+    let salted = unhex(digest_hex(record.iterations, record.salt, password))
+    let client_key = std.crypto.hmac_sha256(salted.view_of(), std.bytes.of_str("Client Key").view_of())
+    let got = std.crypto.sha256(client_key)
+    std.crypto.ct_eq(got, record.stored.view_of())
+}
+
+/// The salt made for a name where there is no source of randomness.
+fn name_salt(name: str) -> str {
+    let digest = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(name).view_of()))
+    digest[0u64..32u64].clone()
+}
+
+/// The record user `name` can do SCRAM with, if there is one.
+fn scram_of(config: Config, name: str) -> Option<ScramRecord> {
+    for user in config.users {
+        if user.name != name { continue }
+        if user.scram is .Some(record) { return parse_scram(record.view_of()) }
+        if parse_scram(user.password.view_of()) is .Some(record) { return .Some(record) }
+        // Another kind of hash record cannot be turned into SCRAM keys.
+        if parse_record(user.password.view_of()).is_some() { return .None }
+        return parse_scram(scram_record(name_salt(name), user.password.view_of()).view_of())
+    }
+    .None
+}
+
+// ---- what the broker keeps ----
+
+/// One exchange under way.
+struct Exchange {
+    method: str,
+    /// SCRAM: the server's first message has gone out.
+    challenged: bool,
+    user: str,
+    /// What the client's `c=` has to be.
+    binding: str,
+    /// The client's first message without its header, then the server's first.
+    opening: str,
+    nonce: str,
+    stored: Vec<u8>,
+    server: Vec<u8>,
+    /// False for a name that cannot log in, which is found out only at the end.
+    known: bool,
+}
+
+fn Exchange.new(method: str) -> Exchange {
+    Exchange {
+        method: method.clone(), challenged: false, user: "", binding: "", opening: "", nonce: "",
+        stored: Vec.new(), server: Vec.new(), known: false,
+    }
+}
+
+/// A connection in the middle of an exchange.
+struct Login {
+    exchange: Exchange,
+    /// The CONNECT still to be answered; `.None` when re-authenticating.
+    connect: Option<blood_mqtt.codec.Connect>,
+}
+
+struct Enhanced {
+    /// Secret random bytes for nonces; empty until `seed_auth`.
+    seed: Vec<u8>,
+    nonces: u64,
+    pending: std.Map<u64, Login>,
+    /// Connection to when its exchange is given up.
+    deadlines: std.Map<u64, u64>,
+    /// Connection to the method it logged in with.
+    methods: std.Map<u64, str>,
+    /// Connection to when it last started again.
+    restarted: std.Map<u64, u64>,
+}
+
+fn Enhanced.new() -> Enhanced {
+    Enhanced {
+        seed: Vec.new(), nonces: 0u64, pending: std.Map.new(), deadlines: std.Map.new(),
+        methods: std.Map.new(), restarted: std.Map.new(),
+    }
+}
+
+/// Gives the broker the secret random bytes SCRAM's nonces are made from; at
+/// least 16. `serve` and `serve_sharded` call it with the system's if nobody has.
+pub fn Broker.seed_auth(mut b: Broker, entropy: [u8]) {
+    if entropy.len() >= 16u64 { b.enhanced.seed = entropy.to_vec() }
+}
+
+/// `seed_auth` from the operating system. Without it SCRAM is refused.
+fn seed_from_system(broker: std.sync.Mutex<Broker>) needs { std.sys.Fs } {
+    let seeded = broker.with { b => !b.enhanced.seed.is_empty() }
+    if seeded { return }
+    let entropy = std.bytes.Bytes.new()
+    entropy.reserve(SEED_BYTES)
+    // A system without it leaves the seed empty, and so SCRAM off.
+    let opened = try std.sys.Fs.open("/dev/urandom", std.sys.OpenHow.Read)
+    if move opened is .Ok(fd) {
+        let _count = try std.sys.Fs.read_some(fd, mut entropy)
+        let _closed = try std.sys.Fs.close(move fd)
+    }
+    broker.with { mut b => b.seed_auth(entropy.view_of()) }
+}
+
+/// Drops all that is kept about connection `conn`'s authentication.
+fn forget_exchange(mut b: Broker, conn: u64) {
+    let _pending = b.enhanced.pending.remove(conn)
+    let _deadline = b.enhanced.deadlines.remove(conn)
+    let _method = b.enhanced.methods.remove(conn)
+    let _restarted = b.enhanced.restarted.remove(conn)
+}
+
+// ---- the messages ----
+
+/// What a message from the client leads to.
+enum Reply {
+    /// Send `data` and wait for the answer.
+    Challenge { data: Vec<u8>, exchange: Exchange },
+    /// Authenticated as `user`; `data` goes with the news.
+    Done { user: str, data: Vec<u8> },
+    /// The reason code.
+    Refused(u8),
+}
+
+fn supported(b: Broker, method: str) -> bool {
+    method == METHOD_PLAIN || (method == METHOD_SCRAM && !b.enhanced.seed.is_empty())
+}
+
+/// `[authzid] NUL authcid NUL password`.
+fn plain_reply(b: Broker, data: [u8]) -> Reply {
+    let first: Option<u64> = .None
+    let second: Option<u64> = .None
+    for i in 0u64..data.len() {
+        if data[i] != 0u8 { continue }
+        if first is .None {
+            first = .Some(i)
+        } else if second is .None {
+            second = .Some(i)
+        } else {
+            return .Refused(blood_mqtt.codec.REASON_BAD_CREDENTIALS)
+        }
+    }
+    let .Some(one) = first else { return .Refused(blood_mqtt.codec.REASON_BAD_CREDENTIALS) }
+    let .Some(two) = second else { return .Refused(blood_mqtt.codec.REASON_BAD_CREDENTIALS) }
+    let size = data.len()
+    let start = one + 1u64
+    let secret_at = two + 1u64
+    let identity: str = try { std.text.from_utf8_slice(data[0u64..one])? } catch {
+        std.Malformed { at } => return .Refused(blood_mqtt.codec.REASON_BAD_CREDENTIALS),
+    }
+    let name: str = try { std.text.from_utf8_slice(data[start..two])? } catch {
+        std.Malformed { at } => return .Refused(blood_mqtt.codec.REASON_BAD_CREDENTIALS),
+    }
+    // Acting as someone else is not offered.
+    if !identity.is_empty() && identity != name { return .Refused(blood_mqtt.codec.REASON_NOT_AUTHORIZED) }
+    let secret = data[secret_at..size].to_vec()
+    if !credentials_match(b.config, name, secret.view_of()) { return .Refused(blood_mqtt.codec.REASON_BAD_CREDENTIALS) }
+    .Done { user: move name, data: Vec.new() }
+}
+
+/// A SCRAM name with `=2C` and `=3D` read back.
+fn sasl_name(text: str) -> Option<str> {
+    let parts = text.split("=")
+    let out: str = parts[0u64].clone()
+    for i in 1u64..parts.len() {
+        let piece: str = parts[i].clone()
+        let mark: str = if piece.starts_with("2C") { "," } else if piece.starts_with("3D") { "=" } else { return .None }
+        let size = piece.len()
+        let rest: str = piece[2u64..size].clone()
+        out = "$out$mark$rest"
+    }
+    if out.is_empty() { return .None }
+    .Some(move out)
+}
+
+/// The part of an attribute after `<letter>=`.
+fn attribute(part: str, letter: str) -> Option<str> {
+    if !part.starts_with("$letter=") { return .None }
+    let size = part.len()
+    .Some(part[2u64..size].clone())
+}
+
+/// `gs2-header n=<user>,r=<nonce>[,extensions]`.
+fn scram_first(mut b: Broker, move given: Exchange, text: str) -> Reply {
+    let exchange = move given
+    let refused = blood_mqtt.codec.REASON_BAD_CREDENTIALS
+    let parts = text.split(",")
+    if parts.len() < 4u64 { return .Refused(refused) }
+    // "p=" asks for channel binding, which is not offered.
+    if parts[0u64] != "n" && parts[0u64] != "y" { return .Refused(refused) }
+    let .Some(user_part) = attribute(parts[2u64].clone(), "n") else { return .Refused(refused) }
+    let .Some(user) = sasl_name(user_part) else { return .Refused(refused) }
+    let .Some(client_nonce) = attribute(parts[3u64].clone(), "r") else { return .Refused(refused) }
+    if client_nonce.is_empty() { return .Refused(refused) }
+    if !parts[1u64].is_empty() {
+        let .Some(identity) = attribute(parts[1u64].clone(), "a") else { return .Refused(refused) }
+        if sasl_name(identity) != .Some(user.clone()) { return .Refused(blood_mqtt.codec.REASON_NOT_AUTHORIZED) }
+    }
+    let header: str = "${parts[0u64]},${parts[1u64]},"
+    let size = text.len()
+    let start = header.len()
+    let bare: str = text[start..size].clone()
+
+    b.enhanced.nonces = b.enhanced.nonces + 1u64
+    let count: str = "${b.enhanced.nonces}:${std.perf.now_ns()}"
+    let random = std.crypto.hmac_sha256(b.enhanced.seed.view_of(), std.bytes.of_str(count).view_of())
+    // 24 bytes of it; base64 has no comma.
+    let server_nonce = std.enc.base64_str(random, std.enc.Base64.Standard)
+    let nonce: str = "$client_nonce$server_nonce"
+
+    let salt: str = ""
+    let iterations = PBKDF2_ITERATIONS
+    if scram_of(b.config, user) is .Some(record) {
+        salt = record.salt.clone()
+        iterations = record.iterations
+        exchange.stored = record.stored.clone()
+        exchange.server = record.server.clone()
+        exchange.known = true
+    } else {
+        // An unknown name is answered like any other, and always alike.
+        let fake = std.crypto.hmac_sha256(b.enhanced.seed.view_of(), std.bytes.of_str("salt:$user").view_of())
+        let digits = std.enc.hex_str(fake)
+        salt = digits[0u64..32u64].clone()
+        exchange.stored = std.bytes.of_str("")
+        exchange.server = std.bytes.of_str("")
+    }
+    let encoded = std.enc.base64_str(std.bytes.of_str(salt).view_of(), std.enc.Base64.Standard)
+    let answer: str = "r=$nonce,s=$encoded,i=$iterations"
+    exchange.binding = std.enc.base64_str(std.bytes.of_str(header).view_of(), std.enc.Base64.Standard)
+    exchange.opening = "$bare,$answer"
+    exchange.nonce = move nonce
+    exchange.user = move user
+    exchange.challenged = true
+    .Challenge { data: std.bytes.of_str(answer), exchange: move exchange }
+}
+
+/// `c=<binding>,r=<nonce>[,extensions],p=<proof>`.
+fn scram_final(exchange: Exchange, text: str) -> Reply {
+    let refused = blood_mqtt.codec.REASON_BAD_CREDENTIALS
+    let halves = text.split(",p=")
+    if halves.len() != 2u64 { return .Refused(refused) }
+    let unproven: str = halves[0u64].clone()
+    let parts = unproven.split(",")
+    if parts.len() < 2u64 { return .Refused(refused) }
+    if attribute(parts[0u64].clone(), "c") != .Some(exchange.binding.clone()) { return .Refused(refused) }
+    if attribute(parts[1u64].clone(), "r") != .Some(exchange.nonce.clone()) { return .Refused(refused) }
+    let proof = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(halves[1u64].clone()).view_of(), std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => return .Refused(refused),
+    }
+    if proof.len() != 32u64 || !exchange.known { return .Refused(refused) }
+    let message = std.bytes.of_str("${exchange.opening},$unproven")
+    let signature = std.crypto.hmac_sha256(exchange.stored.view_of(), message.view_of())
+    let client_key: Vec<u8> = Vec.new()
+    for i in 0u64..32u64 { client_key.push(proof[i] ^ signature[i]) }
+    let got = std.crypto.sha256(client_key.view_of())
+    if !std.crypto.ct_eq(got, exchange.stored.view_of()) { return .Refused(refused) }
+    let proven = std.crypto.hmac_sha256(exchange.server.view_of(), message.view_of())
+    let verifier = std.enc.base64_str(proven, std.enc.Base64.Standard)
+    .Done { user: exchange.user.clone(), data: std.bytes.of_str("v=$verifier") }
+}
+
+/// Takes in the client's next message.
+fn exchange_step(mut b: Broker, move exchange: Exchange, data: Option<Vec<u8>>) -> Reply {
+    // A CONNECT or AUTH that names the method only is asked for the message.
+    let .Some(bytes) = data else {
+        if exchange.challenged { return .Refused(blood_mqtt.codec.REASON_BAD_CREDENTIALS) }
+        return .Challenge { data: Vec.new(), exchange: move exchange }
+    }
+    if bytes.len() > MAX_AUTH_BYTES { return .Refused(blood_mqtt.codec.REASON_BAD_CREDENTIALS) }
+    if exchange.method == METHOD_PLAIN { return plain_reply(b, bytes.view_of()) }
+    let text: str = try { std.text.from_utf8_slice(bytes.view_of())? } catch {
+        std.Malformed { at } => return .Refused(blood_mqtt.codec.REASON_BAD_CREDENTIALS),
+    }
+    if exchange.challenged { scram_final(exchange, text) } else { scram_first(mut b, move exchange, text) }
+}
+
+// ---- the connection ----
+
+fn auth_properties(method: str, data: [u8]) -> Vec<blood_mqtt.codec.Property> {
+    let properties: Vec<blood_mqtt.codec.Property> = Vec.new()
+    properties.push(blood_mqtt.codec.Property.AuthenticationMethod { value: method.clone() })
+    if !data.is_empty() {
+        properties.push(blood_mqtt.codec.Property.AuthenticationData { value: data.to_vec() })
+    }
+    properties
+}
+
+fn send_auth(mut b: Broker, conn: u64, reason: u8, method: str, data: [u8]) -> bool {
+    enqueue_with(
+        mut b, conn, blood_mqtt.codec.Packet.Auth,
+        blood_mqtt.codec.Extras { reason_code: reason, properties: auth_properties(method, data) },
+    )
+}
+
+/// Keeps `exchange` for `conn` and sends its challenge.
+fn await_answer(
+    mut b: Broker,
+    conn: u64,
+    move exchange: Exchange,
+    move connect: Option<blood_mqtt.codec.Connect>,
+    data: [u8],
+) -> bool {
+    let method = exchange.method.clone()
+    b.enhanced.pending.insert(conn, Login { exchange: move exchange, connect: move connect })
+    b.enhanced.deadlines.insert(conn, std.perf.now_ns() + b.config.auth_timeout_ns)
+    send_auth(mut b, conn, blood_mqtt.codec.REASON_CONTINUE_AUTHENTICATION, method, data)
+}
+
+/// `connect` as the user it proved to be.
+fn proven(connect: blood_mqtt.codec.Connect, user: str) -> Option<blood_mqtt.codec.Connect> {
+    if connect.username is .Some(named) && named != user { return .None }
+    let copy = connect.clone()
+    copy.username = .Some(user.clone())
+    .Some(move copy)
+}
+
+/// `connect_as` for a CONNECT that names an authentication method.
+fn begin_enhanced(
+    mut b: Broker,
+    connect: blood_mqtt.codec.Connect,
+    method: str,
+    move sink: std.sync.Sink<Vec<u8>>,
+) -> Option<u64> {
+    let version = blood_mqtt.codec.Version.V5
+    if b.config.users.is_empty() || !supported(b, method) {
+        refuse(move sink, version, BAD_METHOD)
+        return .None
+    }
+    let data = blood_mqtt.codec.authentication_data(connect.properties.view_of())
+    match move exchange_step(mut b, Exchange.new(method), data) {
+        .Refused(code) => {
+            refuse(move sink, version, code)
+            .None
+        }
+        .Challenge { data, exchange } => {
+            let conn = attach(mut b, version, move sink)
+            let _sent = await_answer(mut b, conn, move exchange, .Some(connect.clone()), data.view_of())
+            .Some(conn)
+        }
+        .Done { user, data } => {
+            let .Some(known) = proven(connect, user) else {
+                refuse(move sink, version, blood_mqtt.codec.REASON_NOT_AUTHORIZED)
+                return .None
+            }
+            let code = admit(mut b, known, version, true)
+            if code != ACCEPTED {
+                refuse(move sink, version, code)
+                return .None
+            }
+            let conn = attach(mut b, version, move sink)
+            b.enhanced.methods.insert(conn, method.clone())
+            welcome(mut b, conn, known, version, auth_properties(method, data.view_of()))
+            .Some(conn)
+        }
+    }
+}
+
+/// Answers the CONNECT of `conn` with a refusal; the caller drops it.
+fn refuse_pending(mut b: Broker, conn: u64, code: u8) -> Next {
+    forget_exchange(mut b, conn)
+    let _told = enqueue_packet(
+        mut b, conn, blood_mqtt.codec.Packet.Connack { session_present: false, return_code: v5_reason(code) },
+    )
+    Next.Violation
+}
+
+/// A packet from a connection still logging in: only AUTH or DISCONNECT may come.
+fn continue_connect(mut b: Broker, conn: u64, packet: blood_mqtt.codec.Packet, extras: blood_mqtt.codec.Extras) -> Next {
+    if packet is .Disconnect { return Next.Goodbye }
+    let protocol = blood_mqtt.codec.REASON_PROTOCOL_ERROR
+    if !(packet is .Auth) || extras.reason_code != blood_mqtt.codec.REASON_CONTINUE_AUTHENTICATION {
+        return refuse_pending(mut b, conn, protocol)
+    }
+    let .Some(pending) = b.enhanced.pending.remove(conn) else { return refuse_pending(mut b, conn, protocol) }
+    let Login { exchange, connect } = move pending
+    let .Some(asked) = move connect else { return refuse_pending(mut b, conn, protocol) }
+    let method = exchange.method.clone()
+    if blood_mqtt.codec.authentication_method(extras.properties.view_of()) != .Some(method.clone()) {
+        return refuse_pending(mut b, conn, BAD_METHOD)
+    }
+    let data = blood_mqtt.codec.authentication_data(extras.properties.view_of())
+    match move exchange_step(mut b, move exchange, data) {
+        .Refused(code) => refuse_pending(mut b, conn, code),
+        .Challenge { data, exchange } => {
+            if await_answer(mut b, conn, move exchange, .Some(move asked), data.view_of()) {
+                Next.Continue
+            } else {
+                Next.Violation
+            }
+        }
+        .Done { user, data } => {
+            let .Some(known) = proven(asked, user) else {
+                return refuse_pending(mut b, conn, blood_mqtt.codec.REASON_NOT_AUTHORIZED)
+            }
+            let version = blood_mqtt.codec.Version.V5
+            let code = admit(mut b, known, version, true)
+            if code != ACCEPTED { return refuse_pending(mut b, conn, code) }
+            let _deadline = b.enhanced.deadlines.remove(conn)
+            b.enhanced.methods.insert(conn, method.clone())
+            welcome(mut b, conn, known, version, auth_properties(method, data.view_of()))
+            Next.Continue
+        }
+    }
+}
+
+/// An AUTH from connected session `i`: 0x19 starts again, 0x18 carries on. The
+/// session goes on working meanwhile, and must end up as the same user.
+fn reauthenticate(mut b: Broker, conn: u64, i: u64, extras: blood_mqtt.codec.Extras) -> Next {
+    let protocol = blood_mqtt.codec.REASON_PROTOCOL_ERROR
+    let .Some(used) = b.enhanced.methods.get_view(conn) else { return b.reject(conn, protocol) }
+    let method: str = used.to_owned()
+    if blood_mqtt.codec.authentication_method(extras.properties.view_of()) != .Some(method.clone()) {
+        return b.reject(conn, protocol)
+    }
+    let exchange = Exchange.new(method)
+    let waiting = b.enhanced.pending.remove(conn)
+    if extras.reason_code == blood_mqtt.codec.REASON_RE_AUTHENTICATE {
+        if waiting.is_some() { return b.reject(conn, protocol) }
+        // Checking a password is slow work that a connection may not repeat at will.
+        let now = std.perf.now_ns()
+        if b.enhanced.restarted.lookup(conn) is .Some(last) && now - last < b.config.min_reauth_ns {
+            return b.reject(conn, REASON_MESSAGE_RATE_TOO_HIGH)
+        }
+        b.enhanced.restarted.insert(conn, now)
+    } else if extras.reason_code == blood_mqtt.codec.REASON_CONTINUE_AUTHENTICATION {
+        let .Some(pending) = move waiting else { return b.reject(conn, protocol) }
+        let Login { exchange: under_way, connect } = move pending
+        exchange = move under_way
+    } else {
+        return b.reject(conn, protocol)
+    }
+    let data = blood_mqtt.codec.authentication_data(extras.properties.view_of())
+    match move exchange_step(mut b, move exchange, data) {
+        .Refused(code) => b.reject(conn, code),
+        .Challenge { data, exchange } => {
+            if await_answer(mut b, conn, move exchange, .None, data.view_of()) { Next.Continue } else { Next.Violation }
+        }
+        .Done { user, data } => {
+            if b.sessions[i].owner != .Some(move user) { return b.reject(conn, blood_mqtt.codec.REASON_NOT_AUTHORIZED) }
+            let _deadline = b.enhanced.deadlines.remove(conn)
+            if send_auth(mut b, conn, blood_mqtt.codec.REASON_SUCCESS, method, data.view_of()) {
+                Next.Continue
+            } else {
+                Next.Violation
+            }
+        }
+    }
+}
+
+/// Drops the connections whose exchange has taken too long.
+fn expire_exchanges(mut b: Broker, now_ns: u64) {
+    if b.enhanced.deadlines.len() == 0u64 { return }
+    let late: Vec<u64> = Vec.new()
+    let waiting = b.enhanced.deadlines.keys_view()
+    for n in 0u64..waiting.len() {
+        if b.enhanced.deadlines.lookup(waiting[n]) is .Some(due) && due <= now_ns { late.push(waiting[n]) }
+    }
+    for n in 0u64..late.len() {
+        if session_on(b, late[n]) is .Some(_) {
+            let _next = b.reject(late[n], blood_mqtt.codec.REASON_NOT_AUTHORIZED)
+        } else {
+            let _next = refuse_pending(mut b, late[n], blood_mqtt.codec.REASON_NOT_AUTHORIZED)
+        }
+        b.drop_connection(late[n])
+    }
+}

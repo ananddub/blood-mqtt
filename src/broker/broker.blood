@@ -185,6 +185,7 @@ pub linear struct Broker {
     /// The message being routed came from a peer.
     priv from_peer: bool,
     priv gossip: Gossip,
+    priv enhanced: Enhanced,
 }
 
 /// What happened to one published message.
@@ -284,13 +285,14 @@ pub fn Broker.new(move config: Config) -> Broker {
         links_in: std.Map.new(),
         from_peer: false,
         gossip: Gossip.new(),
+        enhanced: Enhanced.new(),
     }
 }
 
 /// Releases every connection's sink.
 pub fn Broker.close(move b: Broker) {
     b.publish_metrics()
-    let Broker { config, sessions, links, link_at, session_at, key_on, name_at, router, targets, retained, retained_at, retained_bytes, qos1_bytes, last_number, batching, pending, pending_index, watched, outbound, joining, held, flaps, tally, held_total, metrics, chunk_hint, timers, stalled, changed, generation, journal, cluster, interest, interest_version, links_in, from_peer, gossip } = move b
+    let Broker { config, sessions, links, link_at, session_at, key_on, name_at, router, targets, retained, retained_at, retained_bytes, qos1_bytes, last_number, batching, pending, pending_index, watched, outbound, joining, held, flaps, tally, held_total, metrics, chunk_hint, timers, stalled, changed, generation, journal, cluster, interest, interest_version, links_in, from_peer, gossip, enhanced } = move b
     Vec.drain_with(move links) { move link => release_link(move link) }
     std.sync.Shared.release(move metrics)
 }

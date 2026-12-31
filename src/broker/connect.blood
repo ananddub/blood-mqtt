@@ -17,17 +17,14 @@ fn refuse(move sink: std.sync.Sink<Vec<u8>>, version: blood_mqtt.codec.Version, 
 
 /// The CONNACK code for `connect`, before anything changes: a 3.1.1 return
 /// code, or a 5.0 reason for what 3.1.1 cannot ask.
-fn admission(b: Broker, connect: blood_mqtt.codec.Connect, version: blood_mqtt.codec.Version) -> u8 {
+fn admission(b: Broker, connect: blood_mqtt.codec.Connect, version: blood_mqtt.codec.Version, proven: bool) -> u8 {
     if version.is_v5() {
-        for i in 0u64..connect.properties.len() {
-            // Enhanced authentication: "bad authentication method".
-            if connect.properties[i] is .AuthenticationMethod(_) { return 0x8Cu8 }
-        }
         if connect.will is .Some(will) {
             if will.qos > 2u8 { return blood_mqtt.codec.REASON_QOS_NOT_SUPPORTED }
         }
     }
-    let code = authenticate(b.config, connect)
+    // Enhanced authentication has already settled who this is.
+    let code = if proven { ACCEPTED } else { authenticate(b.config, connect) }
     if code != ACCEPTED { return code }
     // Refused now, as there is no one to tell when the will is due.
     if b.config.acl is .Some(acl) {
@@ -69,33 +66,61 @@ pub fn Broker.connect_as(
     version: blood_mqtt.codec.Version,
     move sink: std.sync.Sink<Vec<u8>>,
 ) -> Option<u64> {
-    let code = admission(b, connect, version)
+    if version.is_v5() {
+        if blood_mqtt.codec.authentication_method(connect.properties.view_of()) is .Some(method) {
+            return begin_enhanced(mut b, connect, method, move sink)
+        }
+    }
+    let code = admit(mut b, connect, version, false)
     if code != ACCEPTED {
         refuse(move sink, version, code)
         return .None
     }
+    let conn = attach(mut b, version, move sink)
+    welcome(mut b, conn, connect, version, Vec.new())
+    .Some(conn)
+}
+
+/// `admission`, and then the limit on how often one client id may connect.
+fn admit(mut b: Broker, connect: blood_mqtt.codec.Connect, version: blood_mqtt.codec.Version, proven: bool) -> u8 {
+    let code = admission(b, connect, version, proven)
+    if code != ACCEPTED { return code }
     // Counted only once authenticated, or anyone could get a client banned.
     if b.config.max_connects > 0u64 && !connect.client_id.is_empty()
         && !b.flaps.admit(connect.client_id, std.perf.now_ns())
     {
-        refuse(move sink, version, if version.is_v5() { blood_mqtt.codec.REASON_RATE_EXCEEDED } else { UNAVAILABLE })
-        return .None
+        return if version.is_v5() { blood_mqtt.codec.REASON_RATE_EXCEEDED } else { UNAVAILABLE }
     }
-    // Nothing cached changes: a new session subscribes to nothing, a resumed one
-    // keeps what it had, and `remove_session` sees to one that is dropped.
-    let resumed = take_over(mut b, connect)
+    ACCEPTED
+}
 
+/// Gives a new connection its number and somewhere to write.
+fn attach(mut b: Broker, version: blood_mqtt.codec.Version, move sink: std.sync.Sink<Vec<u8>>) -> u64 {
     let conn = next_number(mut b)
     b.link_at.insert(conn, Vec.len_linear(b.links))
     Vec.push_linear(mut b.links, Link { conn, version, sink, shard: b.joining })
     b.tally.opened = b.tally.opened + 1u64
+    conn
+}
+
+/// Sends an admitted `connect` on `conn` its CONNACK, with `proof` among the
+/// properties, and opens or resumes its session.
+fn welcome(
+    mut b: Broker,
+    conn: u64,
+    connect: blood_mqtt.codec.Connect,
+    version: blood_mqtt.codec.Version,
+    move proof: Vec<blood_mqtt.codec.Property>,
+) {
+    // Nothing cached changes: a new session subscribes to nothing, a resumed one
+    // keeps what it had, and `remove_session` sees to one that is dropped.
+    let resumed = take_over(mut b, connect)
     let present = resumed.is_some()
 
     let terms = terms_of(connect, version)
     let client_id = connect.client_id.clone()
-    let properties: Vec<blood_mqtt.codec.Property> = Vec.new()
+    let properties: Vec<blood_mqtt.codec.Property> = move proof
     if version.is_v5() {
-        properties.push(blood_mqtt.codec.Property.SubscriptionIdAvailable { value: 0u8 })
         if b.config.max_topic_alias > 0u16 {
             properties.push(blood_mqtt.codec.Property.TopicAliasMaximum { value: b.config.max_topic_alias })
         }
@@ -117,7 +142,7 @@ pub fn Broker.connect_as(
 
     let key: u64 = resumed ?? next_number(mut b)
     if !present { open_session(mut b, key, move client_id, connect.username.clone(), version) }
-    let .Some(i) = session_keyed(b, key) else { return .Some(conn) }
+    let .Some(i) = session_keyed(b, key) else { return }
     b.sessions[i].conn = conn
     // Aliases last as long as the connection that set them.
     b.sessions[i].aliases.clear()
@@ -135,7 +160,6 @@ pub fn Broker.connect_as(
     b.sessions[i].pending_will = .None
     resume_delivery(mut b, i)
     journal_session(mut b, i)
-    .Some(conn)
 }
 
 /// Ends the connection that holds `connect`'s client id, which publishes its
@@ -251,6 +275,7 @@ fn end_session(mut b: Broker, i: u64) {
 
 /// Frees the connection; a session that does not outlive it goes too.
 fn end_connection(mut b: Broker, conn: u64) {
+    forget_exchange(mut b, conn)
     flush(mut b, conn)
     // Its channel is about to close.
     if link_of(b, conn) is .Some(i) {
