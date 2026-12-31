@@ -1,9 +1,17 @@
+<p align="center">
+  <img src="logo.jpg" alt="blood-mqtt logo" width="220" />
+</p>
+
 # blood-mqtt
 
 An MQTT broker and client library written in Blood. It speaks MQTT 3.1.1 and
 5.0; the broker serves QoS 0, 1 and 2, over TCP, TLS or WebSocket.
 
 Building needs OpenSSL 3.0 or later (`libssl`, `libcrypto`).
+
+## Docker
+
+    docker run --rm -p 1883:1883 dubeyanand/blood-mqtt:latest
 
 ## Run
 
