@@ -24,6 +24,7 @@ usage: blood_mqtt [broker] [port] [flags]
        blood_mqtt demo | sub <filter> [port] | pub <topic> <text> [port]
 
 broker flags:
+  --max-connections <n>  connections and sessions allowed (default 1024000)
   --shards <n>           event loops; 0 is one per CPU (default 1)
   --metrics-port <port>  Prometheus GET /metrics
   --ws-port <port>       MQTT over WebSocket
@@ -36,6 +37,7 @@ broker flags:
 /// What the `broker` command was asked for.
 struct BrokerArgs {
     port: u16,
+    max_connections: u64,
     shards: u64,
     metrics_port: Option<u16>,
     ws_port: Option<u16>,
@@ -89,6 +91,7 @@ fn text_at(args: [str], i: u64) -> str fails { std.Malformed } {
 fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
     let found = BrokerArgs {
         port: DEFAULT_PORT,
+        max_connections: blood_mqtt.broker.MAX_CONNECTIONS,
         shards: 1u64,
         metrics_port: .None,
         ws_port: .None,
@@ -105,7 +108,11 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
     while i < args.len() {
         let flag = args[i].clone()
         let value = i + 1u64
-        if flag == "--shards" {
+        if flag == "--max-connections" {
+            found.max_connections = number_at(args, value, std.u32.MAX.to_u64())?
+            // None at all would be a broker that serves nobody.
+            if found.max_connections == 0u64 { fail std.Malformed { at: value } }
+        } else if flag == "--shards" {
             found.shards = number_at(args, value, 1024u64)?
         } else if flag == "--metrics-port" {
             let _checked = text_at(args, value)?
@@ -171,7 +178,7 @@ fn run_broker(asked: BrokerArgs)
     needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, blood_mqtt.transport.OpenSsl }
     fails { std.sys.IoError, blood_mqtt.transport.TlsError }
 {
-    let options = blood_mqtt.broker.ServerOptions { max_connections: blood_mqtt.broker.MAX_CONNECTIONS }
+    let options = blood_mqtt.broker.ServerOptions { max_connections: asked.max_connections }
     let shard_config = blood_mqtt.broker.ShardConfig { shards: asked.shards, options }
     let shards = blood_mqtt.broker.shard_count(shard_config)
     let address = std.sys.SocketAddr.localhost(asked.port)
@@ -194,7 +201,7 @@ fn run_broker(asked: BrokerArgs)
     defer blood_mqtt.broker.close_listeners(move secured)
 
     let broker = std.sync.Mutex.new(blood_mqtt.broker.Broker.new(blood_mqtt.broker.Config {
-        max_sessions: blood_mqtt.broker.MAX_CONNECTIONS,
+        max_sessions: asked.max_connections,
     }))
     let metrics = broker.with { b => b.metrics() }
     say("broker on 127.0.0.1:${asked.port} (MQTT 3.1.1 and 5.0), $shards event loop(s), Ctrl+C to stop")
@@ -219,7 +226,7 @@ fn run_broker(asked: BrokerArgs)
             Vec.push_linear(mut beside, fork {
                 blood_mqtt.broker.serve_front(
                     Vec.view_linear(websocket)[0u64], address, Vec.view_linear(none),
-                    blood_mqtt.broker.MAX_CONNECTIONS, stop,
+                    asked.max_connections, stop,
                 )
             })
         }
@@ -227,7 +234,7 @@ fn run_broker(asked: BrokerArgs)
             Vec.push_linear(mut beside, fork {
                 blood_mqtt.broker.serve_front(
                     Vec.view_linear(secured)[0u64], address, Vec.view_linear(contexts),
-                    blood_mqtt.broker.MAX_CONNECTIONS, stop,
+                    asked.max_connections, stop,
                 )
             })
         }
@@ -306,4 +313,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
             }
         }
     }
+}
+
+test "broker flags: --max-connections sets the limit, else 1,024,000" {
+    let none: Vec<str> = Vec.new()
+    assert broker_args(none.view_of(), 0u64)?.max_connections == 1_024_000u64
+    let asked: Vec<str> = ["--max-connections", "500"]
+    assert broker_args(asked.view_of(), 0u64)?.max_connections == 500u64
+    let zero: Vec<str> = ["--max-connections", "0"]
+    let refused = try { let _found = broker_args(zero.view_of(), 0u64)?; false } catch { std.Malformed { at } => at == 1u64 }
+    assert refused
 }

@@ -23,8 +23,9 @@
 //   client_io.blood    reading packets from a socket and writing to it
 namespace blood_mqtt.broker
 
-/// Most connections, and sessions, the command-line broker allows.
-pub const MAX_CONNECTIONS: u64 = 32_768u64
+/// Most connections a server takes unless told otherwise, as EMQX does. A
+/// limit, not an allocation: tables grow as clients arrive.
+pub const MAX_CONNECTIONS: u64 = 1_024_000u64
 /// How often deadlines and `stop` are looked at.
 const SLICE_NS: u64 = 20_000_000u64
 /// Time a writer gets to flush after the broker has let go of its connection.

@@ -22,6 +22,7 @@ Building needs OpenSSL 3.0 or later (`libssl`, `libcrypto`).
 
 | Flag | Default | Effect |
 |---|---|---|
+| `--max-connections <n>` | 1,024,000 | Connections and sessions allowed |
 | `--shards <n>` | 1 | Event loops; `0` is one per CPU |
 | `--metrics-port <port>` | off | Prometheus `GET /metrics` |
 | `--ws-port <port>` | off | MQTT over WebSocket |
@@ -136,8 +137,15 @@ version. `*_helpers_test.blood` holds shared test code.
 - Sessions and retained messages are in memory; a restart forgets them.
 - The command-line broker listens on 127.0.0.1 only and has no users, so any
   local process can connect.
-- Defaults: 32,768 connections and sessions, 1 MiB per packet, 128 queued writes
+- Defaults: 1,024,000 connections and sessions, 1 MiB per packet, 128 queued writes
   per connection, 32 unacknowledged and 1,000 queued QoS 1 and 2 messages per
   session (8 MiB per session, 256 MiB in all), 1,000 retained messages (64 MiB).
   See `ServerOptions` and `Config`.
-- Each connection needs a file descriptor: raise `ulimit -n` for large counts.
+- The connection limit reserves nothing: memory grows with the clients there
+  are. Each idle one costs about 7 KiB, so a million need several GiB.
+- Each connection needs a file descriptor: raise `ulimit -n` (and the kernel's
+  `fs.nr_open`) for large counts. TLS and WebSocket clients need three each, and
+  their loopback relay is bounded by the ephemeral port range, about 28,000.
+- The event loop looks at every connection each 20 ms, and the broker at every
+  session each 500 ms, so CPU use grows with idle clients. A million has not
+  been tried.

@@ -29,7 +29,7 @@ pub struct Config {
     /// The same, for all sessions together. Never exceeded.
     max_qos1_bytes: u64 = 268_435_456u64,
     /// Stored and connected sessions together.
-    max_sessions: u64 = 1000u64,
+    max_sessions: u64 = 1_024_000u64,
     max_retained: u64 = 1000u64,
     /// Bytes of retained messages together, weighed as above. A message that
     /// does not fit is not retained, and the one it replaces is deleted.
