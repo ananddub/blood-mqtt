@@ -16,6 +16,8 @@ struct Unsealed {
     open: bool,
     /// The peer has not closed, and TLS has not failed.
     sound: bool,
+    /// TLS failed, as opposed to being closed.
+    failed: bool,
 }
 
 shareable service Edge {
@@ -35,9 +37,11 @@ shareable service Edge {
     fn seal(engine: blood_mqtt.transport.TlsEngine, bytes: [u8], mut out: std.bytes.Bytes) -> bool;
     fn close_notify(engine: blood_mqtt.transport.TlsEngine, mut out: std.bytes.Bytes);
     fn free(move engine: blood_mqtt.transport.TlsEngine);
+    /// One line for the operator, on stderr.
+    fn log(line: str);
 }
 
-/// Plain sockets only: no TLS, and no peer addresses.
+/// Plain sockets only: no TLS, no peer addresses and no log.
 layer BareEdge: Edge {
     fn peer(fd: std.os.Fd) -> Option<std.sys.SocketAddr> { .None }
     fn engine(context: blood_mqtt.transport.TlsContext) -> Option<blood_mqtt.transport.TlsEngine> { .None }
@@ -48,12 +52,13 @@ layer BareEdge: Edge {
         mut plain: std.bytes.Bytes,
         mut out: std.bytes.Bytes,
     ) -> Unsealed {
-        Unsealed { open, sound: false }
+        Unsealed { open, sound: false, failed: true }
     }
     fn seal(engine: blood_mqtt.transport.TlsEngine, bytes: [u8], mut out: std.bytes.Bytes) -> bool { false }
     fn close_notify(engine: blood_mqtt.transport.TlsEngine, mut out: std.bytes.Bytes) {}
     // It makes no engine, so there is none to free.
     fn free(move engine: blood_mqtt.transport.TlsEngine) { assert false }
+    fn log(line: str) {}
 }
 
 /// Most plaintext one read from the TLS engine takes.
@@ -86,8 +91,22 @@ fn socket_address(raw: [u8]) -> Option<std.sys.SocketAddr> {
     .None
 }
 
+/// Where the log lines go. It is apart from `Edge` so that serving without a
+/// log asks its caller for no `Stdio`.
+shareable service LogSink {
+    fn line(text: str);
+}
+
+layer NoLog: LogSink {
+    fn line(text: str) {}
+}
+
+layer StderrLog: LogSink needs { std.sys.Stdio } {
+    fn line(text: str) { std.sys.Stdio.eprintln(text) }
+}
+
 /// The operating system and OpenSSL.
-layer SystemEdge: Edge needs { std.sys.Net, Sockets, blood_mqtt.transport.OpenSsl } {
+layer SystemEdge: Edge needs { std.sys.Net, LogSink, Sockets, blood_mqtt.transport.OpenSsl } {
     fn peer(fd: std.os.Fd) -> Option<std.sys.SocketAddr> {
         // A simulated socket has no descriptor to ask about.
         if std.sys.Net.native_fd(fd) is .None { return .None }
@@ -114,6 +133,7 @@ layer SystemEdge: Edge needs { std.sys.Net, Sockets, blood_mqtt.transport.OpenSs
         mut out: std.bytes.Bytes,
     ) -> Unsealed {
         let done = open
+        let failed = false
         let sound = try {
             engine.feed(cipher)?
             if !done { done = engine.handshake()? == blood_mqtt.transport.TlsStep.Done }
@@ -132,11 +152,14 @@ layer SystemEdge: Edge needs { std.sys.Net, Sockets, blood_mqtt.transport.OpenSs
             | blood_mqtt.transport.TlsError.CertificateRejected { .. }
             | blood_mqtt.transport.TlsError.Protocol { .. }
             | blood_mqtt.transport.TlsError.Socket { .. }
-            | blood_mqtt.transport.TlsError.OutOfMemory => false,
+            | blood_mqtt.transport.TlsError.OutOfMemory => {
+                failed = true
+                false
+            }
         }
         // Handshake replies, and the alert that says why it failed.
         engine.drain(mut out)
-        Unsealed { open: done, sound }
+        Unsealed { open: done, sound, failed }
     }
 
     fn seal(engine: blood_mqtt.transport.TlsEngine, bytes: [u8], mut out: std.bytes.Bytes) -> bool {
@@ -151,4 +174,11 @@ layer SystemEdge: Edge needs { std.sys.Net, Sockets, blood_mqtt.transport.OpenSs
     }
 
     fn free(move engine: blood_mqtt.transport.TlsEngine) { engine.free() }
+
+    fn log(line: str) { LogSink.line(line) }
+}
+
+/// A client's address for a log line. Nothing a client chose is ever logged.
+fn peer_text(peer: Option<std.sys.SocketAddr>) -> str {
+    if peer is .Some(address) { "$address" } else { "unknown" }
 }

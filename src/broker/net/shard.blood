@@ -153,7 +153,7 @@ fn shard_loop(
         deliver_ready(mut l, broker)
         send_wakes(mut l, wakers)
         // What nothing was written for: departures and expiry.
-        if l.journaling { commit(broker) }
+        if l.journaling { let _durable = commit(mut l, broker) }
     }
 }
 
@@ -171,8 +171,10 @@ fn run_shard(
     stop: std.tasks.CancelSource,
     wakers: [std.sys.Waker],
     own: u64,
+    addresses: std.sync.Shared<std.sync.Mutex<PerAddress>>,
 ) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Fs, Edge } {
-    let l = new_loop(move poller, own, ws_origins, broker.with { mut b => b.journaling() })
+    let journaling = broker.with { mut b => b.journaling() }
+    let l = new_loop(move poller, own, ws_origins, journaling, std.sync.Shared.share(addresses))
     resume_listening(mut l, first, rest, options)
     shard_loop(mut l, first, rest, wires, tls, broker, options, stop, wakers, own)
     while !l.clients.is_empty() {
@@ -182,7 +184,7 @@ fn run_shard(
         // Its will may be for a shard that is still running.
         wake_others(wakers, own)
     }
-    if l.journaling { commit(broker) }
+    if l.journaling { let _durable = commit(mut l, broker) }
     let queue = free_loop(move l)
     try { std.sys.Poll.close(mut queue)? } catch {
         std.sys.IoError { path, kind } => assert false,
@@ -222,8 +224,28 @@ pub fn serve_sharded_wires(
     stop: std.tasks.CancelSource,
 ) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs, blood_mqtt.transport.OpenSsl, Sockets } {
     for n in 0u64..wires.len() { assert !wires[n].is_tls() || !tls.is_empty() }
-    provide { SystemEdge } {
-        run_shards(listeners, wires, tls, ws_origins, broker, config, stop)
+    provide { NoLog } {
+        provide { SystemEdge } {
+            run_shards(listeners, wires, tls, ws_origins, broker, config, stop)
+        }
+    }
+}
+
+/// `serve_sharded_wires` with the log of `serve_wires_logged`.
+pub fn serve_sharded_wires_logged(
+    listeners: [std.os.Fd],
+    wires: [Wire],
+    tls: [blood_mqtt.transport.TlsContext],
+    ws_origins: [str],
+    broker: std.sync.Mutex<Broker>,
+    config: ShardConfig,
+    stop: std.tasks.CancelSource,
+) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, blood_mqtt.transport.OpenSsl, Sockets } {
+    for n in 0u64..wires.len() { assert !wires[n].is_tls() || !tls.is_empty() }
+    provide { StderrLog } {
+        provide { SystemEdge } {
+            run_shards(listeners, wires, tls, ws_origins, broker, config, stop)
+        }
     }
 }
 
@@ -258,6 +280,7 @@ fn run_shards(
             std.sys.IoError { path, kind } => assert false,
         }
         broker.with { mut b => watch_shards(mut b, true, shards) }
+        let addresses = std.sync.Shared.new(std.sync.Mutex.new(PerAddress.new()))
         scope {
             let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
             for n in 0u64..shards {
@@ -268,12 +291,13 @@ fn run_shards(
                     let from = at * each
                     run_shard(
                         move poller, listeners[from], listeners[from + 1u64..from + each], wires, tls,
-                        ws_origins, broker, options, stop, Vec.view_linear(wakers), at,
+                        ws_origins, broker, options, stop, Vec.view_linear(wakers), at, addresses,
                     )
                 })
             }
             Vec.drain_with(move running) { move shard => std.tasks.Task.join_ok(move shard) }
         }
+        std.sync.Shared.release_mutex(move addresses)
         std.sync.Channel.release(move seats)
         broker.with { mut b => b.watch(false) }
         Vec.drain_with(move wakers) { move waker => waker.release() }

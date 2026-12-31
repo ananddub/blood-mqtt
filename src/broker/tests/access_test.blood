@@ -228,3 +228,108 @@ test "users file: a mistyped hash record is refused" {
         assert line == 1u64
     }
 }
+
+// ---- login checks, throttling and quotas ----
+
+fn from_host(last: u8, port: u16) -> Option<std.sys.SocketAddr> {
+    .Some(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x0A00_0000u32 + last.to_u32() }, port })
+}
+
+fn on_v6(hi: u64, lo: u64) -> Option<std.sys.SocketAddr> {
+    .Some(std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr { hi, lo }, port: 1u16 })
+}
+
+/// The CONNACK code `peer` gets for logging in as ann with `password`, the
+/// password checked apart from the broker as an event loop may do it.
+fn log_in(
+    mut b: Broker,
+    client_id: str,
+    password: str,
+    peer: Option<std.sys.SocketAddr>,
+) -> u8 {
+    let line: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let secret = std.bytes.of_str(password)
+    let connect = with_user(client_id, "ann", secret.view_of())
+    let version = blood_mqtt.codec.Version.V311
+    let check = b.password_check(connect, version, peer)
+    let verified = check is .Some(work) && work.run()
+    let _conn = b.connect_checked(connect, version, peer, verified, line.sink())
+    let code: u8 = match take(line) {
+        .Some(blood_mqtt.codec.Packet.Connack { session_present, return_code }) => return_code,
+        _ => 255u8,
+    }
+    std.sync.Channel.release(move line)
+    code
+}
+
+fn with_ann(failures: u64) -> Broker {
+    let users = try { parse_users("ann:right")? } catch { std.Malformed { at } => Vec.new() }
+    Broker.new(Config { users, max_auth_failures: failures })
+}
+
+test "login: an address that keeps failing is refused unheard, others are not" {
+    let b = with_ann(3u64)
+    for n in 0u64..3u64 { assert log_in(mut b, "x", "wrong", from_host(1u8, 1000u16)) == BAD_CREDENTIALS }
+    // Another port is the same address, and the right password does not help now.
+    assert log_in(mut b, "x", "right", from_host(1u8, 2000u16)) == UNAVAILABLE
+    let connect = with_user("x", "ann", [1u8])
+    assert b.password_check(connect, blood_mqtt.codec.Version.V311, from_host(1u8, 1u16)).is_none()
+    assert log_in(mut b, "y", "right", from_host(2u8, 1000u16)) == ACCEPTED
+    // No address, nothing to count against.
+    for n in 0u64..5u64 { assert log_in(mut b, "z", "wrong", .None) == BAD_CREDENTIALS }
+    assert log_in(mut b, "z", "right", .None) == ACCEPTED
+    b.close()
+}
+
+test "login: an IPv6 host is its /64, and mapped IPv4 ones stay apart" {
+    let b = with_ann(1u64)
+    assert log_in(mut b, "a", "wrong", on_v6(7u64, 1u64)) == BAD_CREDENTIALS
+    assert log_in(mut b, "a", "right", on_v6(7u64, 2u64)) == UNAVAILABLE
+    assert log_in(mut b, "a", "right", on_v6(8u64, 1u64)) == ACCEPTED
+    assert log_in(mut b, "b", "wrong", on_v6(0u64, 0xFFFF_0A00_0001u64)) == BAD_CREDENTIALS
+    assert log_in(mut b, "c", "right", on_v6(0u64, 0xFFFF_0A00_0002u64)) == ACCEPTED
+    b.close()
+}
+
+test "login: throttling can be turned off" {
+    let b = with_ann(0u64)
+    for n in 0u64..20u64 { assert log_in(mut b, "x", "wrong", from_host(1u8, 1u16)) == BAD_CREDENTIALS }
+    assert log_in(mut b, "x", "right", from_host(1u8, 1u16)) == ACCEPTED
+    b.close()
+}
+
+test "quota: a session holds only so many filters, and may change those it has" {
+    let line: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let b = Broker.new(Config { max_subscriptions: 2u64 })
+    let .Some(conn) = b.connect(connecting("s", true), line.sink()) else { assert false }
+    let first = wanting("a", 0u8)
+    first.push(blood_mqtt.codec.Subscription { filter: "b/#", qos: 0u8 })
+    first.push(blood_mqtt.codec.Subscription { filter: "c", qos: 0u8 })
+    let codes = b.subscribe_as(conn, 1u16, first.view_of(), blood_mqtt.codec.Extras {}) ?? Vec.new()
+    assert codes.len() == 3u64 && codes[0u64] == 0u8 && codes[1u64] == 0u8 && codes[2u64] == 0x80u8
+    // A filter it holds is not one more.
+    let again = b.subscribe_as(conn, 2u16, wanting("a", 1u8).view_of(), blood_mqtt.codec.Extras {}) ?? Vec.new()
+    assert again.len() == 1u64 && again[0u64] == 1u8
+    let dropped: Vec<str> = ["b/#"]
+    assert b.unsubscribe(conn, 3u16, dropped.view_of())
+    let freed = b.subscribe_as(conn, 4u16, wanting("c", 0u8).view_of(), blood_mqtt.codec.Extras {}) ?? Vec.new()
+    assert freed.len() == 1u64 && freed[0u64] == 0u8
+    b.close()
+    std.sync.Channel.release(move line)
+}
+
+test "quota: a 3.1.1 session that is not clean expires" {
+    let line: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let b = Broker.new(Config { max_session_expiry_s: 5u32 })
+    let .Some(kept) = b.connect(connecting("kept", false), line.sink()) else { assert false }
+    b.drop_connection(kept)
+    assert b.session_count() == 1u64
+    let now = std.perf.now_ns()
+    let _early = b.redeliver(now + 1_000_000_000u64)
+    assert b.session_count() == 1u64
+    let _late = b.redeliver(now + 10_000_000_000u64)
+    assert b.session_count() == 0u64
+    b.close()
+    std.sync.Channel.release(move line)
+    assert Config {}.max_session_expiry_s == 604_800u32
+}

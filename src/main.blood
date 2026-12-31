@@ -14,7 +14,12 @@
 // seed finds the rest; a seed with no seed of its own takes `--peer-advertise`.
 // `--peer-tls` puts the links over TLS.
 //
-// Without `--users` anyone who can reach the broker may connect. A password in
+// Without `--users` anyone who can reach the broker may connect; on an address
+// other than loopback it warns unless `--allow-anonymous` says that is meant
+// (with `--users`, that flag also admits clients that give no name).
+// One client IP holds at most 1024 connections (`--max-connections-per-ip`), and
+// `--flap-guard <n>` bans a client id that connects more than n times in 10 s.
+// Refused logins, TLS and log errors and disconnects go to stderr. A password in
 // that file may be plain or a `sha256$<salt>$<hex>` record. `--ws-origin` lists
 // the web pages whose browsers `--ws-port` and `--wss-port` (WebSocket over TLS)
 // admit.
@@ -34,6 +39,8 @@ namespace blood_mqtt
 const DEFAULT_PORT: u16 = 1883u16
 /// The port registered for MQTT over TLS.
 const DEFAULT_TLS_PORT: u16 = 8883u16
+/// Connections one client IP may hold unless the command line says otherwise.
+const DEFAULT_MAX_PER_IP: u64 = 1024u64
 /// The snapshot's name inside `--data-dir`.
 const SNAPSHOT_NAME: str = "blood-mqtt.snapshot"
 /// How long an idle event loop sleeps in a mesh.
@@ -50,6 +57,10 @@ broker flags:
   --acl <file>           topic access rules, one to a line
   --rate-limit <n>       PUBLISH packets a second per connection
   --users <file>         require a login; one username:password to a line
+  --allow-anonymous      clients may connect without a login, even with --users
+  --flap-guard <n>       ban for 60 s a client id that connects over n times in 10 s
+  --max-connections-per-ip <n>
+                         connections one client IP may hold (default 1024; 0 no cap)
   --data-dir <dir>       keep retained messages and sessions across restarts
   --wal-sync <mode>      when the log is synced: batch (default) or always
   --peers <list>         seed nodes of a mesh, as ip:port, comma-separated
@@ -59,7 +70,7 @@ broker flags:
   --no-plain             no plain TCP listener; needs --ws-port or --tls-cert
   --max-connections <n>  connections and sessions allowed (default 1024000)
   --shards <n>           event loops; 0 is one per CPU (default 1)
-  --metrics-port <port>  Prometheus GET /metrics
+  --metrics-port <port>  Prometheus GET /metrics, and GET /health
   --ws-port <port>       MQTT over WebSocket
   --wss-port <port>      MQTT over WebSocket over TLS; needs --tls-cert
   --ws-origin <list>     browser origins the WebSocket ports admit, comma-separated
@@ -98,6 +109,11 @@ struct BrokerArgs {
     wal_batch: Option<bool>,
     /// The browser origins the WebSocket listener admits; empty admits any.
     ws_origins: Vec<str>,
+    allow_anonymous: bool,
+    /// 0 is no guard.
+    flap_guard: u64,
+    /// 0 is no cap.
+    max_per_ip: u64,
 }
 
 /// Runs an open broker (`blood_mqtt.broker`, default `Config`) on `listener`
@@ -166,6 +182,9 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
         peer_tls: false,
         wal_batch: .None,
         ws_origins: Vec.new(),
+        allow_anonymous: false,
+        flap_guard: 0u64,
+        max_per_ip: DEFAULT_MAX_PER_IP,
     }
     let i = first
     if i < args.len() && !args[i].starts_with("--") {
@@ -175,7 +194,12 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
     while i < args.len() {
         let flag = args[i].clone()
         let value = i + 1u64
-        // The two flags without a value.
+        if flag == "--allow-anonymous" {
+            found.allow_anonymous = true
+            i = value
+            continue
+        }
+        // The other flags without a value.
         if flag == "--no-plain" || flag == "--peer-tls" {
             if flag == "--no-plain" { found.no_plain = true } else { found.peer_tls = true }
             i = value
@@ -185,6 +209,11 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
             found.max_connections = number_at(args, value, std.u32.MAX.to_u64())?
             // None at all would be a broker that serves nobody.
             if found.max_connections == 0u64 { fail std.Malformed { at: value } }
+        } else if flag == "--max-connections-per-ip" {
+            found.max_per_ip = number_at(args, value, std.u32.MAX.to_u64())?
+        } else if flag == "--flap-guard" {
+            found.flap_guard = number_at(args, value, 1_000_000u64)?
+            if found.flap_guard == 0u64 { fail std.Malformed { at: value } }
         } else if flag == "--bind" {
             found.bind = text_at(args, value)?
             let parsed = try address_of(found.bind, 0u16)
@@ -265,6 +294,12 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
     // With none of these listeners, nobody could connect at all.
     if found.no_plain && !tls && found.ws_port.is_none() { fail std.Malformed { at: args.len() } }
     found
+}
+
+/// Whether anyone beyond this host may connect without a login, unasked for.
+fn open_to_strangers(asked: BrokerArgs) -> bool {
+    let loopback = asked.bind.starts_with("127.") || asked.bind == "::1"
+    asked.users_file.is_none() && !asked.allow_anonymous && !loopback
 }
 
 /// The TLS context `asked` describes, as a list of one, or of none.
@@ -492,7 +527,9 @@ fn run_broker(asked: BrokerArgs)
     // What a peer's link publishes is written when a loop next wakes.
     let in_mesh = !asked.peers.is_empty() || asked.peer_advertise.is_some()
     let poll_ns: u64 = if in_mesh { PEER_POLL_NS } else { 0u64 }
-    let options = blood_mqtt.broker.ServerOptions { max_connections: asked.max_connections, poll_ns }
+    let options = blood_mqtt.broker.ServerOptions {
+        max_connections: asked.max_connections, poll_ns, max_per_ip: asked.max_per_ip,
+    }
     let shard_config = blood_mqtt.broker.ShardConfig { shards: asked.shards, options }
     let shards = blood_mqtt.broker.shard_count(shard_config)
     let host: str = if asked.bind.contains(":") { "[${asked.bind}]" } else { asked.bind.clone() }
@@ -538,6 +575,8 @@ fn run_broker(asked: BrokerArgs)
         acl: move acl,
         users: move users,
         publish_rate: asked.publish_rate,
+        max_connects: asked.flap_guard,
+        allow_anonymous: asked.allow_anonymous,
     })
     if asked.data_dir.is_some() {
         let opened = try open_data(mut state, dir, snapshot)
@@ -574,9 +613,15 @@ fn run_broker(asked: BrokerArgs)
     let metrics = broker.with { b => b.metrics() }
     let plain: str = if asked.no_plain { "no plain TCP listener" } else { "broker on $host:${asked.port}" }
     say("$plain (MQTT 3.1.1 and 5.0), $shards event loop(s), Ctrl+C to stop")
+    if open_to_strangers(asked) {
+        // Not refused: the container image and existing setups start this way.
+        std.sys.Stdio.eprintln(
+            "WARNING: anyone who can reach ${asked.bind} may connect without a login. Use --users <file>, --bind 127.0.0.1, or --allow-anonymous if this is meant.",
+        )
+    }
     if meshed { say("in a mesh, reached at ${advertise ?? "no address"}") }
     if asked.data_dir.is_some() { say("data in $snapshot") }
-    if asked.metrics_port is .Some(port) { say("metrics on http://$host:$port/metrics") }
+    if asked.metrics_port is .Some(port) { say("metrics on http://$host:$port/metrics, health on /health") }
     if asked.ws_port is .Some(port) { say("WebSocket on ws://$host:$port") }
     let clients: str = if asked.ca.is_some() { ", client certificates required" } else { "" }
     if asked.cert.is_some() { say("TLS on $host:$tls_port$clients") }
@@ -594,12 +639,12 @@ fn run_broker(asked: BrokerArgs)
         Vec.push_linear(mut beside, fork {
             let all = Vec.view_linear(listeners)
             if shards == 1u64 {
-                blood_mqtt.broker.serve_wires(
+                blood_mqtt.broker.serve_wires_logged(
                     all[0u64], all[1u64..all.len()], wires.view_of(), Vec.view_linear(contexts),
                     asked.ws_origins.view_of(), broker, options, stop,
                 )
             } else {
-                blood_mqtt.broker.serve_sharded_wires(
+                blood_mqtt.broker.serve_sharded_wires_logged(
                     all, wires.view_of(), Vec.view_linear(contexts), asked.ws_origins.view_of(),
                     broker, shard_config, stop,
                 )
@@ -791,4 +836,27 @@ test "broker flags: --peers takes addresses and --peer-auth needs it" {
     let alone: Vec<str> = ["--peer-auth", "f"]
     let refused = try { let _found = broker_args(alone.view_of(), 0u64)?; false } catch { std.Malformed { at } => at == 2u64 }
     assert refused
+}
+
+test "broker flags: --flap-guard, --max-connections-per-ip and --allow-anonymous" {
+    let none: Vec<str> = Vec.new()
+    let plain = broker_args(none.view_of(), 0u64)?
+    assert plain.flap_guard == 0u64 && plain.max_per_ip == DEFAULT_MAX_PER_IP && !plain.allow_anonymous
+    let asked: Vec<str> = ["--allow-anonymous", "--flap-guard", "5", "--max-connections-per-ip", "0"]
+    let found = broker_args(asked.view_of(), 0u64)?
+    assert found.flap_guard == 5u64 && found.max_per_ip == 0u64 && found.allow_anonymous
+    let zero: Vec<str> = ["--flap-guard", "0"]
+    let refused = try { let _found = broker_args(zero.view_of(), 0u64)?; false } catch { std.Malformed { at } => at == 1u64 }
+    assert refused
+}
+
+test "broker flags: an anonymous broker beyond loopback is warned about" {
+    let none: Vec<str> = Vec.new()
+    assert open_to_strangers(broker_args(none.view_of(), 0u64)?)
+    for quiet in [["--bind", "127.0.0.1"], ["--bind", "::1"], ["--users", "u"]] {
+        let args: Vec<str> = [quiet[0u64].clone(), quiet[1u64].clone()]
+        assert !open_to_strangers(broker_args(args.view_of(), 0u64)?)
+    }
+    let meant: Vec<str> = ["--allow-anonymous"]
+    assert !open_to_strangers(broker_args(meant.view_of(), 0u64)?)
 }

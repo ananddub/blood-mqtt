@@ -1,0 +1,80 @@
+// Checking a CONNECT's password in steps, so that the slow hash need not run
+// under the broker's lock, and holding back addresses that keep failing:
+//
+//     let check = broker.with { b => b.password_check(connect, version, peer) }
+//     let verified = check is .Some(work) && work.run()          // no lock
+//     broker.with { mut b => b.connect_checked(connect, version, peer, verified, sink) }
+namespace blood_mqtt.broker
+
+/// Most addresses whose failed logins are counted at once.
+const THROTTLE_TRACKED: u64 = 65_536u64
+
+/// What checking one password needs, copied out of the broker.
+pub struct PasswordCheck {
+    secret: Vec<u8>,
+    /// The records of the name; for an unknown name one of another's, so that
+    /// timing does not list the users.
+    records: Vec<Vec<u8>>,
+    known: bool,
+}
+
+/// Runs the hash: whether the password is right. It touches no broker.
+pub fn PasswordCheck.run(check: PasswordCheck) -> bool {
+    let matched = for n in 0u64..check.records.len() {
+        if password_matches(check.secret.view_of(), check.records[n].view_of()) { break true }
+    } else {
+        false
+    }
+    check.known && matched
+}
+
+fn check_of(config: Config, name: str, secret: [u8]) -> PasswordCheck {
+    let records: Vec<Vec<u8>> = Vec.new()
+    for user in config.users {
+        if user.name == name { records.push(user.password.clone()) }
+    }
+    let known = !records.is_empty()
+    if !known && !config.users.is_empty() { records.push(config.users[0u64].password.clone()) }
+    PasswordCheck { secret: secret.to_vec(), records, known }
+}
+
+/// The check `connect` needs before `connect_checked`: `.None` when it brings no
+/// password to verify, or `peer` is being held back and must cost nothing.
+pub fn Broker.password_check(
+    b: Broker,
+    connect: blood_mqtt.codec.Connect,
+    version: blood_mqtt.codec.Version,
+    peer: Option<std.sys.SocketAddr>,
+) -> Option<PasswordCheck> {
+    if version.is_v5() && blood_mqtt.codec.authentication_method(connect.properties.view_of()) is .Some(_) {
+        return .None
+    }
+    if b.config.users.is_empty() || held_back(b, peer) { return .None }
+    let .Some(name) = connect.username else { return .None }
+    let .Some(secret) = connect.password else { return .None }
+    .Some(check_of(b.config, name, secret.view_of()))
+}
+
+/// What failures are counted against: an IPv4 address, or an IPv6 /64, which is
+/// what one host is usually given.
+fn throttle_key(peer: std.sys.SocketAddr) -> str {
+    match peer {
+        .V4 { ip, port } => "$ip",
+        // IPv4-mapped addresses and loopback all share the first 64 bits.
+        .V6 { ip, port, scope_id } => if ip.hi == 0u64 { "low:${ip.lo}" } else { "net:${ip.hi}" },
+    }
+}
+
+/// Whether `peer` has failed to log in too often to be heard now.
+fn held_back(b: Broker, peer: Option<std.sys.SocketAddr>) -> bool {
+    if b.config.max_auth_failures == 0u64 { return false }
+    let .Some(address) = peer else { return false }
+    b.auth_failures.banned(throttle_key(address), std.perf.now_ns())
+}
+
+/// Counts a wrong password from `peer`.
+fn login_failed(mut b: Broker, peer: Option<std.sys.SocketAddr>) {
+    if b.config.max_auth_failures == 0u64 { return }
+    let .Some(address) = peer else { return }
+    let _admitted = b.auth_failures.admit(throttle_key(address), std.perf.now_ns())
+}

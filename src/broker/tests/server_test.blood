@@ -528,3 +528,159 @@ test "timers: a far deadline is filed at the horizon, and a long gap takes all" 
     timers.take(2u64 * HORIZON_NS, mut out)
     assert out.len() == 2u64
 }
+
+// ---- limits and failures ----
+
+/// Declares a CONNECT of 100,000 bytes and sends none of it: the server must
+/// hang up at once, long before the CONNECT deadline.
+fn claim_a_huge_connect(port: u16) -> bool needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, [0x10u8, 0xA0u8, 0x8Du8, 0x06u8])?
+        let answer = std.bytes.Bytes.new()
+        std.sys.Net.recv_upto(fd, mut answer, 16u64)? == 0u64
+    } catch {
+        std.sys.IoError { path, kind } => true,
+    }
+}
+
+@timeout(ms: 5000)
+test "server tcp: a CONNECT over 64 KiB is cut off before it arrives" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let broker = std.sync.Mutex.new(Broker.new(Config {}))
+        let stop = std.tasks.CancelSource.new()
+        scope {
+            let server = fork { serve(listener, broker, ServerOptions {}, stop) }
+            let cut = claim_a_huge_connect(port)
+            std.tasks.CancelSource.cancel(stop)
+            std.tasks.Task.join_ok(move server)
+            assert cut
+        }
+        std.tasks.CancelSource.close(move stop)
+        Broker.close(std.sync.Mutex.into_inner(move broker))
+    }
+}
+
+/// Sends a CONNECT for client "p" and says whether a CONNACK came back.
+fn gets_in(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(fd, [0x10u8, 13u8, 0u8, 4u8, 77u8, 81u8, 84u8, 84u8, 4u8, 2u8, 0u8, 60u8, 0u8, 1u8, 112u8])?
+        let answer = std.bytes.Bytes.new()
+        std.sys.Net.recv_upto(fd, mut answer, 4u64)? > 0u64
+    } catch {
+        std.sys.IoError { path, kind } => false,
+    }
+}
+
+/// Holds one connection from here, and says whether a second is turned away.
+fn second_is_refused(host: std.sys.SocketAddr) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let first = std.sys.Net.connect(host, .None)?
+    defer std.sys.Net.close_quiet(move first)
+    if !gets_in(first) { return false }
+    let second = std.sys.Net.connect(host, .None)?
+    defer std.sys.Net.close_quiet(move second)
+    !gets_in(second)
+}
+
+fn one_gets_in(host: std.sys.SocketAddr) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(host, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    gets_in(fd)
+}
+
+/// Fills a cap of one from one address, is refused a second connection, and is
+/// let in again once the first has gone.
+fn hit_the_cap(port: u16) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let host = std.sys.SocketAddr.localhost(port)
+    try {
+        let refused = second_is_refused(host)?
+        let again = false
+        for _ in 0u64..100u64 {
+            again = one_gets_in(host)?
+            if again { break }
+            // The server notices the close on its next turn.
+            let never = std.tasks.CancelSource.new()
+            let _waited = std.tasks.CancelToken.wait_timeout(std.tasks.CancelSource.token(never), 10_000_000u64)
+            std.tasks.CancelSource.close(move never)
+        }
+        refused && again
+    } catch {
+        std.sys.IoError { path, kind } => false,
+    }
+}
+
+@timeout(ms: 30000)
+test "server tcp: connections from one address are capped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, blood_mqtt.transport.OpenSsl, Sockets } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let rest: Vec<std.os.Fd> = Vec.new_linear()
+        defer close_listeners(move rest)
+        let none: Vec<blood_mqtt.transport.TlsContext> = Vec.new_linear()
+        let wires: Vec<Wire> = [Wire.Tcp]
+        let origins: Vec<str> = Vec.new()
+        let broker = std.sync.Mutex.new(Broker.new(Config {}))
+        let stop = std.tasks.CancelSource.new()
+        scope {
+            let server = fork {
+                serve_wires(listener, Vec.view_linear(rest), wires.view_of(), Vec.view_linear(none), origins.view_of(), broker, ServerOptions { max_per_ip: 1u64 }, stop)
+            }
+            let passed = hit_the_cap(port)
+            std.tasks.CancelSource.cancel(stop)
+            std.tasks.Task.join_ok(move server)
+            assert passed
+        }
+        std.tasks.CancelSource.close(move stop)
+        Broker.close(std.sync.Mutex.into_inner(move broker))
+        Vec.drain_with(move none) { move context => blood_mqtt.transport.TlsContext.free(move context) }
+    }
+}
+
+/// Asks for a lasting session, which must be on disk before CONNACK says so.
+/// True if the connection is closed without one.
+fn goes_unanswered(port: u16) -> bool needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, [0x10u8, 13u8, 0u8, 4u8, 77u8, 81u8, 84u8, 84u8, 4u8, 0u8, 0u8, 60u8, 0u8, 1u8, 112u8])?
+        let answer = std.bytes.Bytes.new()
+        std.sys.Net.recv_upto(fd, mut answer, 4u64)? == 0u64
+    } catch {
+        std.sys.IoError { path, kind } => true,
+    }
+}
+
+@timeout(ms: 30000)
+test "server tcp: a failed log sync is counted and nothing is acknowledged" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = "/tmp/blood-mqtt-wal-error-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let state = Broker.new(Config {})
+        let loaded: Option<bool> = try load_snapshot(mut state, "$dir/snapshot")
+        // With the directory gone, no sync can succeed.
+        let removed = try std.sys.Fs.remove_tree(dir)
+        assert loaded.is_some() && removed.is_ok()
+        let broker = std.sync.Mutex.new(move state)
+        let metrics = broker.with { b => b.metrics() }
+        let stop = std.tasks.CancelSource.new()
+        scope {
+            let server = fork { serve(listener, broker, ServerOptions {}, stop) }
+            let unanswered = goes_unanswered(port)
+            std.tasks.CancelSource.cancel(stop)
+            std.tasks.Task.join_ok(move server)
+            assert unanswered
+        }
+        assert std.sync.Shared.with(metrics, { m => m.snapshot().wal_errors }) > 0u64
+        std.sync.Shared.release(move metrics)
+        std.tasks.CancelSource.close(move stop)
+        Broker.close(std.sync.Mutex.into_inner(move broker))
+    }
+}

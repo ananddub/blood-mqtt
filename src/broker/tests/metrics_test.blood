@@ -42,7 +42,8 @@ test "metrics: Prometheus text" {
     assert text.contains("# TYPE blood_mqtt_messages_in_total counter\nblood_mqtt_messages_in_total 7\n")
     assert text.contains("\nblood_mqtt_messages_out_total 0\n")
     assert text.contains("\nblood_mqtt_dropped_qos0_total 0\n")
-    assert text.ends_with("# TYPE blood_mqtt_bytes_queued gauge\nblood_mqtt_bytes_queued 0\n")
+    assert text.contains("# TYPE blood_mqtt_bytes_queued gauge\nblood_mqtt_bytes_queued 0\n")
+    assert text.ends_with("# TYPE blood_mqtt_wal_errors_total counter\nblood_mqtt_wal_errors_total 0\n")
 }
 
 test "metrics: GET /metrics" {
@@ -64,4 +65,20 @@ test "metrics: other requests" {
     assert metrics_reply(m, "GET /metrics\r\n\r\n").starts_with("HTTP/1.1 400 ")
     assert metrics_reply(m, "GET /metrics HTTP/1.1").starts_with("HTTP/1.1 400 ")
     assert metrics_reply(m, "").starts_with("HTTP/1.1 400 ")
+}
+
+test "metrics: WAL errors are counted and exposed" {
+    let m = BrokerMetrics.new()
+    m.add_wal_errors(2u64)
+    assert m.snapshot().wal_errors == 2u64
+    assert prometheus_text(m.snapshot()).contains("# TYPE blood_mqtt_wal_errors_total counter\nblood_mqtt_wal_errors_total 2\n")
+}
+
+test "metrics: GET and HEAD of /health answer ok" {
+    let m = BrokerMetrics.new()
+    let got = metrics_reply(m, "GET /health HTTP/1.1\r\n\r\n")
+    assert got.starts_with("HTTP/1.1 200 OK\r\n") && got.ends_with("\r\n\r\nok\n")
+    let head = metrics_reply(m, "HEAD /health HTTP/1.1\r\n\r\n")
+    assert head.starts_with("HTTP/1.1 200 OK\r\n") && head.ends_with("\r\n\r\n")
+    assert metrics_reply(m, "GET /healthz HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404")
 }

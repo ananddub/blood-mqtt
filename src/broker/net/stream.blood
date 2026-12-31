@@ -96,6 +96,11 @@ fn unwrap_read(mut l: Loop, i: u64) needs { Edge } {
         let got = Edge.unseal(engine, l.scratch.view_of(), l.clients[i].open, mut l.plain, mut l.clients[i].out)
         l.clients[i].open = got.open
         if !got.sound { l.clients[i].ending = true }
+        if got.failed {
+            because(mut l, i, Why.TlsError)
+            let peer = peer_text(l.clients[i].peer)
+            Edge.log("level=warn event=tls_error peer=$peer")
+        }
     }
     if websocket {
         l.clients[i].raw.push_bytes(l.plain.view_of())

@@ -192,6 +192,8 @@ pub linear struct Broker {
     priv from_peer: bool,
     priv gossip: Gossip,
     priv enhanced: Enhanced,
+    /// Wrong passwords by address (`auth/login.blood`).
+    priv auth_failures: FlapGuard,
 }
 
 /// What happened to one published message.
@@ -253,6 +255,10 @@ pub fn Broker.publish_metrics(mut b: Broker) {
 
 pub fn Broker.new(move config: Config) -> Broker {
     let flaps = FlapGuard.new(config.max_connects, config.connect_window_ns, config.connect_ban_ns, config.max_sessions)
+    // It bans on the attempt after the last it admits, so one less here holds an
+    // address back as soon as it has failed `max_auth_failures` times.
+    let allowed: u64 = if config.max_auth_failures > 0u64 { config.max_auth_failures - 1u64 } else { 0u64 }
+    let auth_failures = FlapGuard.new(allowed, config.auth_failure_window_ns, config.auth_ban_ns, THROTTLE_TRACKED)
     Broker {
         config,
         sessions: Vec.new(),
@@ -292,13 +298,14 @@ pub fn Broker.new(move config: Config) -> Broker {
         from_peer: false,
         gossip: Gossip.new(),
         enhanced: Enhanced.new(),
+        auth_failures: move auth_failures,
     }
 }
 
 /// Releases every connection's sink.
 pub fn Broker.close(move b: Broker) {
     b.publish_metrics()
-    let Broker { config, sessions, links, link_at, session_at, key_on, name_at, router, targets, retained, retained_at, retained_bytes, qos1_bytes, last_number, batching, pending, pending_index, watched, outbound, joining, held, flaps, tally, held_total, metrics, chunk_hint, timers, stalled, changed, generation, journal, cluster, interest, interest_version, links_in, from_peer, gossip, enhanced } = move b
+    let Broker { config, sessions, links, link_at, session_at, key_on, name_at, router, targets, retained, retained_at, retained_bytes, qos1_bytes, last_number, batching, pending, pending_index, watched, outbound, joining, held, flaps, tally, held_total, metrics, chunk_hint, timers, stalled, changed, generation, journal, cluster, interest, interest_version, links_in, from_peer, gossip, enhanced, auth_failures } = move b
     Vec.drain_with(move links) { move link => release_link(move link) }
     std.sync.Shared.release(move metrics)
 }
@@ -327,6 +334,21 @@ pub fn Broker.connection_count(b: Broker) -> u64 {
 /// Connected and stored sessions.
 pub fn Broker.session_count(b: Broker) -> u64 {
     b.sessions.len()
+}
+
+/// Whether subscribing to `filter` would take session `key` past its quota.
+/// Changing one it holds does not.
+fn over_quota(b: Broker, key: u64, filter: str) -> bool {
+    let most = b.config.max_subscriptions
+    if most == 0u64 { return false }
+    // A peer asks for what all of its clients want.
+    if b.cluster && b.gossip.synced.lookup(key) is .Some(_) { return false }
+    let .Some(held) = b.router.filters.get_view(key) else { return false }
+    if held.len() < most { return false }
+    for i in 0u64..held.len() {
+        if held[i] == filter { return false }
+    }
+    true
 }
 
 fn next_number(mut b: Broker) -> u64 {

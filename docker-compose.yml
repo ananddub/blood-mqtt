@@ -1,15 +1,34 @@
+# Each node publishes to its own `$healthcheck` topic: a real MQTT connect and
+# QoS 1 publish, run by the broker binary as the image has no shell. `$$` is a
+# literal `$`, and `#` subscribers do not receive `$` topics.
+x-broker: &broker
+  image: dubeyanand/blood-mqtt:latest
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD", "/blood_mqtt", "pub", "$$healthcheck", "ok"]
+    interval: 10s
+    timeout: 5s
+    retries: 3
+    start_period: 5s
+
 services:
   mqtt-1:
-    image: dubeyanand/blood-mqtt:latest
-    command: ["--bind", "0.0.0.0", "--data-dir", "/data", "--peer-advertise", "mqtt-1:1883"]
+    <<: *broker
+    command: ["--bind", "0.0.0.0", "--data-dir", "/data", "--peer-advertise", "172.28.83.11:1883"]
+    networks:
+      mesh:
+        ipv4_address: 172.28.83.11
     ports:
       - "1883:1883"
     volumes:
       - mqtt1-data:/data
 
   mqtt-2:
-    image: dubeyanand/blood-mqtt:latest
-    command: ["--bind", "0.0.0.0", "--data-dir", "/data", "--peers", "mqtt-1:1883", "--peer-advertise", "mqtt-2:1883"]
+    <<: *broker
+    command: ["--bind", "0.0.0.0", "--data-dir", "/data", "--peers", "172.28.83.11:1883", "--peer-advertise", "172.28.83.12:1883"]
+    networks:
+      mesh:
+        ipv4_address: 172.28.83.12
     ports:
       - "1884:1883"
     depends_on:
@@ -18,14 +37,25 @@ services:
       - mqtt2-data:/data
 
   mqtt-3:
-    image: dubeyanand/blood-mqtt:latest
-    command: ["--bind", "0.0.0.0", "--data-dir", "/data", "--peers", "mqtt-1:1883", "--peer-advertise", "mqtt-3:1883"]
+    <<: *broker
+    command: ["--bind", "0.0.0.0", "--data-dir", "/data", "--peers", "172.28.83.11:1883", "--peer-advertise", "172.28.83.13:1883"]
+    networks:
+      mesh:
+        ipv4_address: 172.28.83.13
     ports:
       - "1885:1883"
     depends_on:
       - mqtt-1
     volumes:
       - mqtt3-data:/data
+
+# Fixed addresses, as --peers and --peer-advertise take IP addresses only.
+# Change the subnet if it clashes with one on your host.
+networks:
+  mesh:
+    ipam:
+      config:
+        - subnet: 172.28.83.0/24
 
 volumes:
   mqtt1-data:

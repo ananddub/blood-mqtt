@@ -44,6 +44,17 @@ pub struct Config {
     /// Who may publish and subscribe to what; none allows everything. A rule for
     /// a `User` applies only where the broker has users to check names against.
     acl: Option<Acl> = .None,
+    /// Topic filters one session may hold; 0 is no limit. A mesh link is exempt.
+    max_subscriptions: u64 = 1000u64,
+    /// Seconds a 3.1.1 session that is not clean outlives its connection (7
+    /// days). 3.1.1 cannot ask for less, so without a cap abandoned ones would
+    /// stay for good; 4_294_967_295 is no limit.
+    max_session_expiry_s: u32 = 604_800u32,
+    /// Wrong passwords from one address within `auth_failure_window_ns` that
+    /// have it refused, unheard, for `auth_ban_ns`; 0 is no limit.
+    max_auth_failures: u64 = 10u64,
+    auth_failure_window_ns: u64 = 60_000_000_000u64,
+    auth_ban_ns: u64 = 60_000_000_000u64,
     /// PUBLISH packets a connection may send each second; 0 is no limit. One
     /// that goes over is disconnected.
     publish_rate: u64 = 0u64,
@@ -152,25 +163,15 @@ fn password_matches(given: [u8], stored: [u8]) -> bool {
 
 /// Whether `secret` is user `name`'s password.
 fn credentials_match(config: Config, name: str, secret: [u8]) -> bool {
-    let known = false
-    for user in config.users {
-        if user.name != name { continue }
-        known = true
-        if password_matches(secret, user.password) { return true }
-    }
-    // An unknown name costs a check too, so timing does not list the users.
-    if !known && !config.users.is_empty() { let _ignored = password_matches(secret, config.users[0u64].password) }
-    false
+    check_of(config, name, secret).run()
 }
 
-/// The CONNACK return code the credentials of `connect` earn.
-fn authenticate(config: Config, connect: blood_mqtt.codec.Connect) -> u8 {
+/// The CONNACK return code the credentials of `connect` earn. `verified` is what
+/// its `PasswordCheck` found.
+fn authenticate(config: Config, connect: blood_mqtt.codec.Connect, verified: bool) -> u8 {
     if config.users.is_empty() { return ACCEPTED }
-    if connect.username is .Some(name) {
-        if connect.password is .Some(secret) {
-            if credentials_match(config, name, secret) { return ACCEPTED }
-        }
-        return BAD_CREDENTIALS
+    if connect.username is .Some(_) {
+        return if connect.password is .Some(_) && verified { ACCEPTED } else { BAD_CREDENTIALS }
     }
     if config.allow_anonymous { ACCEPTED } else { NOT_AUTHORIZED }
 }

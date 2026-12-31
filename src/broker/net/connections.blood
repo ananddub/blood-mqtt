@@ -10,6 +10,66 @@ const LISTENER: u64 = 0u64
 /// reuse a number.
 const MAX_LISTENERS: u64 = 16u64
 
+/// Why a connection ended, for the log.
+@derive(Copy, Eq)
+enum Why { Unsaid, PeerClosed, Goodbye, Violation, Malformed, KeepAlive, WriteError, WalError, TlsError, Released }
+
+fn Why.label(why: Why) -> str {
+    match why {
+        Why.Unsaid => "closed",
+        Why.PeerClosed => "peer_closed",
+        Why.Goodbye => "goodbye",
+        Why.Violation => "protocol_violation",
+        Why.Malformed => "malformed",
+        Why.KeepAlive => "keep_alive_timeout",
+        Why.WriteError => "write_error",
+        Why.WalError => "wal_error",
+        Why.TlsError => "tls_error",
+        // The broker let go of it, as when another takes its client id.
+        Why.Released => "released",
+    }
+}
+
+/// The connections open from one client address.
+@derive(Copy)
+struct Slot {
+    open: u64,
+    /// A refusal has been logged since it was last under the cap.
+    refused: bool,
+}
+
+/// What became of a connection asking to be counted.
+@derive(Copy, Eq)
+enum Admission { Admitted, Refused, FirstRefused }
+
+/// Counts of every client address, shared by all the event loops.
+struct PerAddress {
+    slots: std.Map<str, Slot>,
+}
+
+fn PerAddress.new() -> PerAddress {
+    PerAddress { slots: std.Map.new() }
+}
+
+fn PerAddress.admit(mut t: PerAddress, address: str, cap: u64) -> Admission {
+    let slot = t.slots.remove(address) ?? Slot { open: 0u64, refused: false }
+    let outcome = Admission.Admitted
+    if slot.open < cap {
+        slot.open = slot.open + 1u64
+    } else {
+        outcome = if slot.refused { Admission.Refused } else { Admission.FirstRefused }
+        slot.refused = true
+    }
+    t.slots.insert(address.clone(), slot)
+    outcome
+}
+
+fn PerAddress.release(mut t: PerAddress, address: str) {
+    let .Some(slot) = t.slots.remove(address) else { return }
+    if slot.open <= 1u64 { return }
+    t.slots.insert(address.clone(), Slot { open: slot.open - 1u64, refused: false })
+}
+
 /// One connection. Its socket and channel are at the same place in
 /// `Loop.sockets` and `Loop.outboxes`.
 struct Client {
@@ -50,6 +110,11 @@ struct Client {
     ending: bool,
     /// `close_notify` has been queued.
     notified: bool,
+    /// CONNECT, or the `AUTH` exchange it began, is not complete.
+    pending: bool,
+    /// The address it is counted under, when there is a cap per address.
+    counted: Option<str>,
+    why: Why,
 }
 
 /// Everything the event loop owns.
@@ -93,6 +158,15 @@ linear struct Loop {
     due: Vec<Due>,
     /// The broker keeps a log, to be synced before replies are written.
     journaling: bool,
+    /// Connections open from each address, over every loop.
+    addresses: std.sync.Shared<std.sync.Mutex<PerAddress>>,
+    /// When a failed sync was last logged, or 0.
+    wal_logged_ns: u64,
+}
+
+/// Notes why connection `i` is ending; the first reason stands.
+fn because(mut l: Loop, i: u64, why: Why) {
+    if l.clients[i].why == Why.Unsaid { l.clients[i].why = why }
 }
 
 /// Has `check_deadlines` look at connection `i` by `due_ns`.
@@ -164,6 +238,24 @@ fn accept_clients(
         }
         let .Some(socket) = move accepted else { break }
         taken = taken + 1u64
+        let peer = Edge.peer(socket)
+        let counted: Option<str> = .None
+        if options.max_per_ip != 0u64 {
+            if peer is .Some(address) {
+                let ip: str = "${address.with_port(0u16)}"
+                let outcome = std.sync.Shared.with(l.addresses, { shared =>
+                    shared.with { mut t => t.admit(ip, options.max_per_ip) }
+                })
+                if outcome != Admission.Admitted {
+                    if outcome == Admission.FirstRefused {
+                        Edge.log("level=warn event=per_ip_limit peer=$address limit=${options.max_per_ip}")
+                    }
+                    std.sys.Net.close_quiet(move socket)
+                    continue
+                }
+                counted = .Some(move ip)
+            }
+        }
         let engine: Option<blood_mqtt.transport.TlsEngine> = if wire.is_tls() { Edge.engine(tls[0u64]) } else { .None }
         let secured = !wire.is_tls() || engine is .Some(_)
         l.last_id = l.last_id + 1u64
@@ -172,6 +264,7 @@ fn accept_clients(
             mut l.poller, socket.borrow(), std.sys.Token { raw: l.last_id }, registered,
         )).is_ok()
         if !watched {
+            uncount(mut l, counted)
             std.sys.Net.close_quiet(move socket)
             match move engine {
                 .Some(unused) => Edge.free(move unused),
@@ -179,7 +272,6 @@ fn accept_clients(
             }
             continue
         }
-        let peer = Edge.peer(socket)
         Vec.push_linear(mut l.sockets, move socket)
         Vec.push_linear(mut l.outboxes, std.sync.Channel.new<Vec<u8>>(outbox_capacity(options.queue)))
         Vec.push_linear(mut l.engines, move engine)
@@ -205,11 +297,21 @@ fn accept_clients(
             raw: std.bytes.Bytes.new(),
             ending: false,
             notified: false,
+            pending: true,
+            counted: move counted,
+            why: Why.Unsaid,
         })
         arm(mut l, l.clients.len() - 1u64, std.perf.now_ns() + options.connect_timeout_ms * 1_000_000u64)
     }
     // Full: the rest wait in the backlog.
     if starved || l.clients.len() >= limit { pause_listening(mut l, first, rest) }
+}
+
+/// Gives back the place a connection held under its address.
+fn uncount(mut l: Loop, counted: Option<str>) {
+    if counted is .Some(ip) {
+        std.sync.Shared.with(l.addresses, { shared => shared.with { mut t => t.release(ip) } })
+    }
 }
 
 fn pause_listening(mut l: Loop, first: std.os.Fd, rest: [std.os.Fd]) needs { std.sys.Poll } {
@@ -255,6 +357,14 @@ fn leave(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64, goodbye: bool) {
 /// Forgets a connection. The broker has been told by now. The last one takes
 /// its place, so that nothing else moves.
 fn close_client(mut l: Loop, i: u64) needs { std.sys.Net, std.sys.Poll, Edge } {
+    let conn = l.clients[i].conn
+    if conn != 0u64 {
+        let peer = peer_text(l.clients[i].peer)
+        let why = l.clients[i].why.label()
+        Edge.log("level=info event=disconnect conn=$conn peer=$peer reason=$why")
+    }
+    let counted: Option<str> = if l.clients[i].counted is .Some(ip) { .Some(ip.clone()) } else { .None }
+    uncount(mut l, counted)
     let _by_conn = l.by_conn.remove(l.clients[i].conn)
     let _at = l.at.remove(l.clients[i].id)
     try {

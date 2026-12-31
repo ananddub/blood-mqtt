@@ -394,6 +394,7 @@ fn begin_enhanced(
     mut b: Broker,
     connect: blood_mqtt.codec.Connect,
     method: str,
+    peer: Option<std.sys.SocketAddr>,
     move sink: std.sync.Sink<Vec<u8>>,
 ) -> Option<u64> {
     let version = blood_mqtt.codec.Version.V5
@@ -404,6 +405,7 @@ fn begin_enhanced(
     let data = blood_mqtt.codec.authentication_data(connect.properties.view_of())
     match move exchange_step(mut b, Exchange.new(method), data) {
         .Refused(code) => {
+            if code == blood_mqtt.codec.REASON_BAD_CREDENTIALS { login_failed(mut b, peer) }
             refuse(move sink, version, code)
             .None
         }
@@ -417,7 +419,7 @@ fn begin_enhanced(
                 refuse(move sink, version, blood_mqtt.codec.REASON_NOT_AUTHORIZED)
                 return .None
             }
-            let code = admit(mut b, known, version, true)
+            let code = admit(mut b, known, version, true, false)
             if code != ACCEPTED {
                 refuse(move sink, version, code)
                 return .None
@@ -454,8 +456,13 @@ fn continue_connect(mut b: Broker, conn: u64, packet: blood_mqtt.codec.Packet, e
         return refuse_pending(mut b, conn, BAD_METHOD)
     }
     let data = blood_mqtt.codec.authentication_data(extras.properties.view_of())
+    let peer = b.peer_of(conn)
+    if held_back(b, peer) { return refuse_pending(mut b, conn, blood_mqtt.codec.REASON_RATE_EXCEEDED) }
     match move exchange_step(mut b, move exchange, data) {
-        .Refused(code) => refuse_pending(mut b, conn, code),
+        .Refused(code) => {
+            if code == blood_mqtt.codec.REASON_BAD_CREDENTIALS { login_failed(mut b, peer) }
+            refuse_pending(mut b, conn, code)
+        }
         .Challenge { data, exchange } => {
             if await_answer(mut b, conn, move exchange, .Some(move asked), data.view_of()) {
                 Next.Continue
@@ -468,7 +475,7 @@ fn continue_connect(mut b: Broker, conn: u64, packet: blood_mqtt.codec.Packet, e
                 return refuse_pending(mut b, conn, blood_mqtt.codec.REASON_NOT_AUTHORIZED)
             }
             let version = blood_mqtt.codec.Version.V5
-            let code = admit(mut b, known, version, true)
+            let code = admit(mut b, known, version, true, false)
             if code != ACCEPTED { return refuse_pending(mut b, conn, code) }
             let _deadline = b.enhanced.deadlines.remove(conn)
             b.enhanced.methods.insert(conn, method.clone())

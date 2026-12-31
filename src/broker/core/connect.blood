@@ -17,14 +17,20 @@ fn refuse(move sink: std.sync.Sink<Vec<u8>>, version: blood_mqtt.codec.Version, 
 
 /// The CONNACK code for `connect`, before anything changes: a 3.1.1 return
 /// code, or a 5.0 reason for what 3.1.1 cannot ask.
-fn admission(b: Broker, connect: blood_mqtt.codec.Connect, version: blood_mqtt.codec.Version, proven: bool) -> u8 {
+priv fn admission(
+    b: Broker,
+    connect: blood_mqtt.codec.Connect,
+    version: blood_mqtt.codec.Version,
+    proven: bool,
+    verified: bool,
+) -> u8 {
     if version.is_v5() {
         if connect.will is .Some(will) {
             if will.qos > 2u8 { return blood_mqtt.codec.REASON_QOS_NOT_SUPPORTED }
         }
     }
     // Enhanced authentication has already settled who this is.
-    let code = if proven { ACCEPTED } else { authenticate(b.config, connect) }
+    let code = if proven { ACCEPTED } else { authenticate(b.config, connect, verified) }
     if code != ACCEPTED { return code }
     // Refused now, as there is no one to tell when the will is due.
     if b.config.acl is .Some(acl) {
@@ -60,19 +66,44 @@ pub fn Broker.connect(mut b: Broker, connect: blood_mqtt.codec.Connect, move sin
 /// released). A client id that is already connected is taken over. Unless
 /// `clean_session` (5.0: Clean Start) is set, subscriptions and unacknowledged
 /// messages of the earlier session are resumed.
+///
+/// The password is hashed during the call. A caller that shares the broker
+/// behind a lock can do that outside it: see `password_check`.
 pub fn Broker.connect_as(
     mut b: Broker,
     connect: blood_mqtt.codec.Connect,
     version: blood_mqtt.codec.Version,
     move sink: std.sync.Sink<Vec<u8>>,
 ) -> Option<u64> {
+    let check = b.password_check(connect, version, .None)
+    let verified = check is .Some(work) && work.run()
+    b.connect_checked(connect, version, .None, verified, move sink)
+}
+
+/// `connect_as` once the password has been checked: `verified` is what running
+/// `password_check(connect, ..)` gave, and false if it gave no check. `peer` is
+/// the client's address, against which wrong passwords are counted.
+pub fn Broker.connect_checked(
+    mut b: Broker,
+    connect: blood_mqtt.codec.Connect,
+    version: blood_mqtt.codec.Version,
+    peer: Option<std.sys.SocketAddr>,
+    verified: bool,
+    move sink: std.sync.Sink<Vec<u8>>,
+) -> Option<u64> {
+    if held_back(b, peer) {
+        refuse(move sink, version, if version.is_v5() { blood_mqtt.codec.REASON_RATE_EXCEEDED } else { UNAVAILABLE })
+        return .None
+    }
     if version.is_v5() {
         if blood_mqtt.codec.authentication_method(connect.properties.view_of()) is .Some(method) {
-            return begin_enhanced(mut b, connect, method, move sink)
+            return begin_enhanced(mut b, connect, method, peer, move sink)
         }
     }
-    let code = admit(mut b, connect, version, false)
+    let code = admit(mut b, connect, version, false, verified)
     if code != ACCEPTED {
+        // Only a password that was tried: a CONNECT without one is no guess.
+        if code == BAD_CREDENTIALS && connect.password is .Some(_) { login_failed(mut b, peer) }
         refuse(move sink, version, code)
         return .None
     }
@@ -82,8 +113,14 @@ pub fn Broker.connect_as(
 }
 
 /// `admission`, and then the limit on how often one client id may connect.
-fn admit(mut b: Broker, connect: blood_mqtt.codec.Connect, version: blood_mqtt.codec.Version, proven: bool) -> u8 {
-    let code = admission(b, connect, version, proven)
+priv fn admit(
+    mut b: Broker,
+    connect: blood_mqtt.codec.Connect,
+    version: blood_mqtt.codec.Version,
+    proven: bool,
+    verified: bool,
+) -> u8 {
+    let code = admission(b, connect, version, proven, verified)
     if code != ACCEPTED { return code }
     // Counted only once authenticated, or anyone could get a client banned.
     if b.config.max_connects > 0u64 && !connect.client_id.is_empty()
@@ -117,7 +154,7 @@ fn welcome(
     let resumed = take_over(mut b, connect)
     let present = resumed.is_some()
 
-    let terms = terms_of(connect, version)
+    let terms = terms_of(connect, version, b.config.max_session_expiry_s)
     let client_id = connect.client_id.clone()
     let properties: Vec<blood_mqtt.codec.Property> = move proof
     if version.is_v5() {
@@ -189,9 +226,9 @@ struct Terms {
     max_packet: u64,
 }
 
-fn terms_of(connect: blood_mqtt.codec.Connect, version: blood_mqtt.codec.Version) -> Terms {
+fn terms_of(connect: blood_mqtt.codec.Connect, version: blood_mqtt.codec.Version, cap_v311_s: u32) -> Terms {
     let terms = Terms {
-        expiry_s: if connect.clean_session { 0u32 } else { FOREVER },
+        expiry_s: if connect.clean_session { 0u32 } else { cap_v311_s },
         receive_max: 65535u64,
         max_packet: 268_435_460u64,
     }

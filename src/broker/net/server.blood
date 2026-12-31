@@ -54,6 +54,10 @@ pub struct ServerOptions {
     /// How long an idle event loop sleeps, which bounds how late it writes what
     /// another thread published. 0 is 20 ms. `serve` only, not the shards.
     poll_ns: u64 = 0u64,
+    /// Connections one client IP address may hold at once, over all the event
+    /// loops; 0 is no cap. Only `serve_wires` and `serve_sharded_wires` know
+    /// addresses, so only they apply it.
+    max_per_ip: u64 = 0u64,
 }
 
 /// Ends connection `i` if it has been silent too long or cannot be flushed, frees
@@ -83,6 +87,7 @@ fn check_client(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64, now: u64)
                 }
             }
         }
+        because(mut l, i, Why.KeepAlive)
         // `begin_close` files it again, if writing does not finish it off.
         leave(mut l, broker, i, false)
         write_client(mut l, broker, i)
@@ -165,7 +170,7 @@ fn event_loop(
         }
         deliver_ready(mut l, broker)
         // What nothing was written for: departures and expiry.
-        if l.journaling { commit(broker) }
+        if l.journaling { let _durable = commit(mut l, broker) }
     }
 }
 
@@ -175,7 +180,13 @@ fn drop_unused(move context: blood_mqtt.transport.TlsContext) {
 }
 
 /// A loop with no connections yet.
-fn new_loop(move poller: std.sys.Poller, shard: u64, ws_origins: [str], journaling: bool) -> Loop {
+fn new_loop(
+    move poller: std.sys.Poller,
+    shard: u64,
+    ws_origins: [str],
+    journaling: bool,
+    move addresses: std.sync.Shared<std.sync.Mutex<PerAddress>>,
+) -> Loop {
     Loop {
         poller,
         clients: Vec.new(),
@@ -199,6 +210,8 @@ fn new_loop(move poller: std.sys.Poller, shard: u64, ws_origins: [str], journali
         timers: Timers.new(SLICE_NS),
         due: Vec.new(),
         journaling,
+        addresses: move addresses,
+        wal_logged_ns: 0u64,
     }
 }
 
@@ -207,8 +220,9 @@ fn new_loop(move poller: std.sys.Poller, shard: u64, ws_origins: [str], journali
 fn free_loop(move l: Loop) -> std.sys.Poller needs { std.sys.Net, Edge } {
     let Loop {
         poller, clients, at, sockets, outboxes, engines, plain, framed, origins, by_conn, listening, last_id,
-        scratch, ready, shard, drained, wake, filling, more, timers, due, journaling,
+        scratch, ready, shard, drained, wake, filling, more, timers, due, journaling, addresses, wal_logged_ns,
     } = move l
+    std.sync.Shared.release_mutex(move addresses)
     Vec.drain_with(move sockets) { move socket => std.sys.Net.close_quiet(move socket) }
     Vec.drain_with(move outboxes) { move outbox => std.sync.Channel.release(move outbox) }
     Vec.drain_with(move engines) { move engine =>
@@ -261,8 +275,31 @@ pub fn serve_wires(
 ) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs, blood_mqtt.transport.OpenSsl, Sockets } {
     assert wires.len() == rest.len() + 1u64 && wires.len() <= MAX_LISTENERS
     for n in 0u64..wires.len() { assert !wires[n].is_tls() || !tls.is_empty() }
-    provide { SystemEdge } {
-        run_server(first, rest, wires, tls, ws_origins, broker, options, stop)
+    provide { NoLog } {
+        provide { SystemEdge } {
+            run_server(first, rest, wires, tls, ws_origins, broker, options, stop)
+        }
+    }
+}
+
+/// `serve_wires`, saying on stderr what goes wrong: refused logins, TLS and log
+/// failures, limits hit and disconnects.
+pub fn serve_wires_logged(
+    first: std.os.Fd,
+    rest: [std.os.Fd],
+    wires: [Wire],
+    tls: [blood_mqtt.transport.TlsContext],
+    ws_origins: [str],
+    broker: std.sync.Mutex<Broker>,
+    options: ServerOptions,
+    stop: std.tasks.CancelSource,
+) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, blood_mqtt.transport.OpenSsl, Sockets } {
+    assert wires.len() == rest.len() + 1u64 && wires.len() <= MAX_LISTENERS
+    for n in 0u64..wires.len() { assert !wires[n].is_tls() || !tls.is_empty() }
+    provide { StderrLog } {
+        provide { SystemEdge } {
+            run_server(first, rest, wires, tls, ws_origins, broker, options, stop)
+        }
     }
 }
 
@@ -283,7 +320,8 @@ fn run_server(
             std.sys.Net.set_nonblocking(first, true)?
             for n in 0u64..rest.len() { std.sys.Net.set_nonblocking(rest[n], true)? }
             let poller = std.sys.Poll.open()?
-            let l = new_loop(move poller, 0u64, ws_origins, broker.with { mut b => b.journaling() })
+            let addresses = std.sync.Shared.new(std.sync.Mutex.new(PerAddress.new()))
+            let l = new_loop(move poller, 0u64, ws_origins, broker.with { mut b => b.journaling() }, move addresses)
             broker.with { mut b => b.watch(true) }
             resume_listening(mut l, first, rest, options)
             event_loop(mut l, first, rest, wires, tls, broker, options, stop)
@@ -292,7 +330,7 @@ fn run_server(
                 leave(mut l, broker, last, false)
                 close_client(mut l, last)
             }
-            if l.journaling { commit(broker) }
+            if l.journaling { let _durable = commit(mut l, broker) }
             broker.with { mut b => b.watch(false) }
             let queue = free_loop(move l)
             std.sys.Poll.close(mut queue)?
@@ -318,7 +356,7 @@ struct Scrape {
     since_ns: u64,
 }
 
-/// Answers `GET /metrics` on `listener` from `metrics` (`Broker.metrics`) until
+/// Answers `GET /metrics` and `GET /health` on `listener` from `metrics` (`Broker.metrics`) until
 /// `stop`, one request to a connection. It takes no lock of the broker's.
 pub fn serve_metrics(
     listener: std.os.Fd,

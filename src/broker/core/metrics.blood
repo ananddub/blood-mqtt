@@ -1,5 +1,5 @@
 // The broker's counters and gauges, their Prometheus text form, and just enough
-// HTTP to serve them at `/metrics`. It does no I/O: the caller reads a request,
+// HTTP to serve them at `/metrics`, with a liveness answer at `/health`. It does no I/O: the caller reads a request,
 // writes back what `metrics_http_response` returns, and closes the connection.
 namespace blood_mqtt.broker
 
@@ -12,6 +12,7 @@ pub struct BrokerMetrics {
     priv messages_out: std.sync.Atomic<u64>,
     priv dropped_qos0: std.sync.Atomic<u64>,
     priv bytes_queued: std.sync.Atomic<u64>,
+    priv wal_errors: std.sync.Atomic<u64>,
 }
 
 /// The values at one moment.
@@ -22,6 +23,7 @@ pub struct MetricsSnapshot {
     messages_out: u64,
     dropped_qos0: u64,
     bytes_queued: u64,
+    wal_errors: u64,
 }
 
 pub fn BrokerMetrics.new() -> BrokerMetrics {
@@ -31,6 +33,7 @@ pub fn BrokerMetrics.new() -> BrokerMetrics {
         messages_out: std.sync.Atomic.new(0u64),
         dropped_qos0: std.sync.Atomic.new(0u64),
         bytes_queued: std.sync.Atomic.new(0u64),
+        wal_errors: std.sync.Atomic.new(0u64),
     }
 }
 
@@ -66,6 +69,11 @@ pub fn BrokerMetrics.sub_bytes_queued(m: BrokerMetrics, n: u64) {
     metrics_sub(m.bytes_queued, n)
 }
 
+/// Failed syncs of the write-ahead log.
+pub fn BrokerMetrics.add_wal_errors(m: BrokerMetrics, n: u64) {
+    metrics_add(m.wal_errors, n)
+}
+
 pub fn BrokerMetrics.snapshot(m: BrokerMetrics) -> MetricsSnapshot {
     MetricsSnapshot {
         active_connections: m.active_connections.load(std.sync.Ordering.Relaxed),
@@ -73,6 +81,7 @@ pub fn BrokerMetrics.snapshot(m: BrokerMetrics) -> MetricsSnapshot {
         messages_out: m.messages_out.load(std.sync.Ordering.Relaxed),
         dropped_qos0: m.dropped_qos0.load(std.sync.Ordering.Relaxed),
         bytes_queued: m.bytes_queued.load(std.sync.Ordering.Relaxed),
+        wal_errors: m.wal_errors.load(std.sync.Ordering.Relaxed),
     }
 }
 
@@ -100,6 +109,7 @@ pub fn prometheus_text(s: MetricsSnapshot) -> str {
     metrics_family(mut out, "blood_mqtt_messages_out_total", "counter", "PUBLISH messages queued for clients.", s.messages_out)
     metrics_family(mut out, "blood_mqtt_dropped_qos0_total", "counter", "QoS 0 messages dropped.", s.dropped_qos0)
     metrics_family(mut out, "blood_mqtt_bytes_queued", "gauge", "Bytes waiting in connection queues.", s.bytes_queued)
+    metrics_family(mut out, "blood_mqtt_wal_errors_total", "counter", "Failed write-ahead log syncs.", s.wal_errors)
     // Everything pushed is a string or decimal digits.
     try { out.to_str()? } catch { std.Malformed { at } => assert false }
 }
@@ -123,7 +133,7 @@ pub fn http_response(status: str, content_type: str, body: str, send_body: bool)
 }
 
 /// Answers a request, of which only the first line is read: GET or HEAD of
-/// `/metrics`, with or without a query. Anything else gets 400, 404 or 405.
+/// `/metrics` or `/health`, with or without a query. Anything else gets 400, 404 or 405.
 pub fn metrics_http_response(m: BrokerMetrics, request: [u8]) -> Vec<u8> {
     let plain = "text/plain; charset=utf-8"
     // An empty line has no parts to speak of, so it is a bad request below.
@@ -135,6 +145,10 @@ pub fn metrics_http_response(m: BrokerMetrics, request: [u8]) -> Vec<u8> {
     let head = parts[0u64] == "HEAD"
     if !head && parts[0u64] != "GET" {
         return http_response("405 Method Not Allowed", plain, "method not allowed\n", true)
+    }
+    // Liveness only: it says the process answers, not that the loops are well.
+    if parts[1u64] == "/health" || parts[1u64].starts_with("/health?") {
+        return http_response("200 OK", plain, "ok\n", !head)
     }
     if parts[1u64] != "/metrics" && !parts[1u64].starts_with("/metrics?") {
         return http_response("404 Not Found", plain, "not found\n", !head)

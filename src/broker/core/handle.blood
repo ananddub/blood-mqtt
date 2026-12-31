@@ -92,6 +92,8 @@ pub fn Broker.subscribe_as(
         } else if !(b.cluster && is_link(b, i) && filter.starts_with(PEER_HELLO))
             && !may_subscribe(b, i, if share_name(filter) is .Some(share) { share.filter.clone() } else { filter.clone() }) {
             .Some(if v5 { blood_mqtt.codec.REASON_NOT_AUTHORIZED } else { blood_mqtt.codec.SUBACK_FAILURE })
+        } else if over_quota(b, key, filter) {
+            .Some(if v5 { blood_mqtt.codec.REASON_QUOTA_EXCEEDED } else { blood_mqtt.codec.SUBACK_FAILURE })
         } else {
             .None
         }

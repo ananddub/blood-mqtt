@@ -12,6 +12,11 @@ const READ_BYTES: u64 = 65_536u64
 const IDLE_BUFFER_NS: u64 = 1_000_000_000u64
 /// A buffer this small is kept however long it is idle.
 const SMALL_BUFFER: u64 = 4096u64
+/// Most bytes held for a client whose CONNECT is not complete, and so the
+/// largest CONNECT or `AUTH` packet taken from one.
+const PRE_CONNECT_BYTES: u64 = 65_536u64
+/// The least time between two log lines about a failing log.
+const WAL_LOG_NS: u64 = 1_000_000_000u64
 
 fn reason_for(fault: blood_mqtt.codec.Fault) -> u8 {
     match fault {
@@ -67,6 +72,46 @@ fn handle_batch(mut b: Broker, conn: u64, batch: [blood_mqtt.transport.Received]
     next
 }
 
+/// What the broker made of a CONNECT.
+@derive(Copy)
+struct Joined {
+    conn: Option<u64>,
+    /// An `AUTH` exchange has begun.
+    waiting: bool,
+}
+
+/// Logs the refusal waiting for client `i`, and queues it to be written.
+fn report_refusal(mut l: Loop, i: u64) needs { Edge } {
+    let outboxes = Vec.view_linear(l.outboxes)
+    let .Ok(wire) = outboxes[i].try_recv() else { return }
+    // A CONNACK this short has its code in the fourth byte.
+    if wire.len() >= 4u64 && wire[0u64] == 0x20u8 {
+        let code = wire[3u64]
+        // Bad user name or password, or not authorized: 3.1.1, then 5.0.
+        let denied = code == 4u8 || code == 5u8 || code == 0x86u8 || code == 0x87u8 || code == 0x8Cu8
+        let event: str = if denied { "auth_failure" } else { "connect_refused" }
+        let peer = peer_text(l.clients[i].peer)
+        Edge.log("level=warn event=$event peer=$peer code=$code")
+    }
+    let _queued = queue_mqtt(mut l, i, wire.view_of())
+}
+
+/// Ends a connection that has sent more than `PRE_CONNECT_BYTES` without
+/// completing its CONNECT. True if it did.
+fn cut_if_hoarding(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, Edge }
+{
+    if !l.clients[i].pending || l.clients[i].raw.len() + l.clients[i].inbox.len() <= PRE_CONNECT_BYTES {
+        return false
+    }
+    let peer = peer_text(l.clients[i].peer)
+    Edge.log("level=warn event=pre_connect_limit peer=$peer")
+    because(mut l, i, Why.Violation)
+    leave(mut l, broker, i, false)
+    write_client(mut l, broker, i)
+    true
+}
+
 /// The first packet must be CONNECT. False if there is no connection.
 fn greet(
     mut l: Loop,
@@ -79,14 +124,22 @@ fn greet(
             let outboxes = Vec.view_linear(l.outboxes)
             let shard = l.shard
             let peer = l.clients[i].peer
+            // The password hash is slow, so it runs between two holds of the lock.
+            let check = broker.with { b => b.password_check(connect, received.version, peer) }
+            let verified = check is .Some(work) && work.run()
             let accepted = broker.with { mut b =>
                 join_on(mut b, shard)
-                let conn = b.connect_as(connect, received.version, outboxes[i].sink())
-                if conn is .Some(number) { b.set_peer(number, peer) }
-                conn
+                let conn = b.connect_checked(connect, received.version, peer, verified, outboxes[i].sink())
+                let waiting = false
+                if conn is .Some(number) {
+                    b.set_peer(number, peer)
+                    waiting = b.enhanced.pending.get_view(number).is_some()
+                }
+                Joined { conn, waiting }
             }
-            let .Some(conn) = accepted else { return false }
+            let .Some(conn) = accepted.conn else { return false }
             l.clients[i].conn = conn
+            l.clients[i].pending = accepted.waiting
             l.clients[i].version = received.version
             // Silence of one and a half keep-alives ends the connection.
             l.clients[i].allowed_ns = connect.keep_alive.to_u64() * 1_500_000_000u64
@@ -123,6 +176,7 @@ fn read_bytes(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) -> bool needs
     }
     let .Some(got) = count else { return false }
     if got == 0u64 {
+        because(mut l, i, Why.PeerClosed)
         leave(mut l, broker, i, false)
         write_client(mut l, broker, i)
         return false
@@ -133,6 +187,8 @@ fn read_bytes(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) -> bool needs
     }
     unwrap_read(mut l, i)
     if l.clients[i].inbox.len() > 0u64 || l.clients[i].ending { return true }
+    // An upgrade request or a frame may be arriving a piece at a time.
+    if cut_if_hoarding(mut l, broker, i) { return false }
     // A handshake or a ping: there is only the reply to send.
     if l.clients[i].sent < l.clients[i].out.len() { write_client(mut l, broker, i) }
     false
@@ -145,7 +201,8 @@ fn handle_connect(mut l: Loop, broker: std.sync.Mutex<Broker>, options: ServerOp
 {
     let first: Vec<blood_mqtt.transport.Received> = Vec.new()
     let bad = try {
-        if blood_mqtt.transport.buffered_as(mut l.clients[i].inbox, options.max_packet, blood_mqtt.codec.Version.V311)?
+        let limit = std.num.min(options.max_packet, PRE_CONNECT_BYTES)
+        if blood_mqtt.transport.buffered_as(mut l.clients[i].inbox, limit, blood_mqtt.codec.Version.V311)?
             is .Some(received)
         {
             first.push(move received)
@@ -158,6 +215,8 @@ fn handle_connect(mut l: Loop, broker: std.sync.Mutex<Broker>, options: ServerOp
     l.clients[i].last_packet_ns = std.perf.now_ns()
     if bad || !greet(mut l, broker, i, first[0u64]) {
         // A refusal is in the channel.
+        if !bad { report_refusal(mut l, i) }
+        because(mut l, i, if bad { Why.Malformed } else { Why.Violation })
         begin_close(mut l, i)
         write_client(mut l, broker, i)
         return Step.Closed
@@ -170,6 +229,8 @@ fn handle_connect(mut l: Loop, broker: std.sync.Mutex<Broker>, options: ServerOp
 struct Handled {
     next: Next,
     filling: bool,
+    /// The `AUTH` exchange is still going on.
+    waiting: bool,
 }
 
 /// Tells the broker what the writers have taken since it was last told.
@@ -189,7 +250,11 @@ fn handle_packets(
     let conn = l.clients[i].conn
     let version = l.clients[i].version
     let answers = std.num.max(options.queue / 4u64, 1u64)
-    let bad = gather(mut l.clients[i].inbox, options.max_packet, version, answers, mut batch)
+    let pending = l.clients[i].pending
+    let limit: u64 = if pending { std.num.min(options.max_packet, PRE_CONNECT_BYTES) } else { options.max_packet }
+    // One packet at a time until it is in, as the limit changes then.
+    let most: u64 = if pending { 1u64 } else { answers }
+    let bad = gather(mut l.clients[i].inbox, limit, version, most, mut batch)
     if batch.is_empty() && bad.is_none() { return Step.Waiting }
     let next = Next.Continue
     if !batch.is_empty() {
@@ -200,21 +265,35 @@ fn handle_packets(
             report_drained(mut b, l.drained.view_of())
             let next = handle_batch(mut b, conn, batch.view_of())
             take_wakes(mut b, shard, mut l.wake)
-            Handled { next, filling: filling(b, shard, writes) }
+            let waiting = pending && b.enhanced.pending.get_view(conn).is_some()
+            Handled { next, filling: filling(b, shard, writes), waiting }
         }
         l.drained.clear()
         next = handled.next
         l.filling = handled.filling
+        l.clients[i].pending = handled.waiting
+        // An exchange that ends the connection did not let the client in.
+        if pending && next is .Violation {
+            let peer = peer_text(l.clients[i].peer)
+            Edge.log("level=warn event=auth_failure peer=$peer")
+        }
     }
     match next {
         Next.Continue => {
             if bad is .Some(reason) {
                 let _told = broker.with { mut b => b.reject(conn, reason) }
+                because(mut l, i, Why.Malformed)
                 leave(mut l, broker, i, false)
             }
         }
-        Next.Goodbye => leave(mut l, broker, i, true),
-        Next.Violation => leave(mut l, broker, i, false),
+        Next.Goodbye => {
+            because(mut l, i, Why.Goodbye)
+            leave(mut l, broker, i, true)
+        }
+        Next.Violation => {
+            because(mut l, i, Why.Violation)
+            leave(mut l, broker, i, false)
+        }
     }
     // Between batches, so that queues do not fill while there is more to read.
     deliver_backlog(mut l, broker)
@@ -244,13 +323,20 @@ fn read_client(
         }
         match step {
             Step.More => {}
-            Step.Waiting => break,
+            Step.Waiting => {
+                // Delivering may have closed connections.
+                if l.at.lookup(id) is .Some(now_at) {
+                    if cut_if_hoarding(mut l, broker, now_at) { return }
+                }
+                break
+            }
             Step.Closed => return,
         }
     }
     if l.at.lookup(id) is .Some(at) {
         l.clients[at].inbox.trim()
         if l.clients[at].ending {
+            because(mut l, at, Why.PeerClosed)
             leave(mut l, broker, at, false)
             write_client(mut l, broker, at)
             return
@@ -305,12 +391,23 @@ fn release_idle_buffer(mut l: Loop, i: u64, now_ns: u64) {
     l.clients[i].sent = 0u64
 }
 
-/// Makes what the broker has recorded durable. A failure is made good by a new
-/// snapshot on a later call; until one succeeds replies still go out.
-fn commit(broker: std.sync.Mutex<Broker>) needs { std.sys.Fs } {
-    let _durable = broker.with { mut b =>
-        try { b.flush_journal()?; true } catch { std.sys.IoError { path, kind } => false }
+/// Makes what the broker has recorded durable. False if it could not: the
+/// failure is counted and logged, and a later call writes a new snapshot.
+fn commit(mut l: Loop, broker: std.sync.Mutex<Broker>) -> bool needs { std.sys.Fs, Edge } {
+    let failed: Option<std.sys.IoKind> = broker.with { mut b =>
+        let failed: Option<std.sys.IoKind> = try { b.flush_journal()?; Option.None } catch {
+            std.sys.IoError { path, kind } => Option.Some(kind),
+        }
+        if failed is .Some(_) { std.sync.Shared.with(b.metrics, { m => m.add_wal_errors(1u64) }) }
+        failed
     }
+    let .Some(kind) = failed else { return true }
+    let now = std.perf.now_ns()
+    if l.wal_logged_ns == 0u64 || now - l.wal_logged_ns >= WAL_LOG_NS {
+        l.wal_logged_ns = now
+        Edge.log("level=error event=wal_error kind=$kind")
+    }
+    false
 }
 
 /// Writes what is queued until the socket is full. A connection that is
@@ -326,12 +423,21 @@ fn write_client(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) needs { std
             }
             if l.clients[i].out.is_empty() {
                 // All is out; a connection on its way down says so under TLS.
-                if Vec.view_linear(l.outboxes)[i].is_closed() { begin_close(mut l, i) }
+                if Vec.view_linear(l.outboxes)[i].is_closed() {
+                    because(mut l, i, Why.Released)
+                    begin_close(mut l, i)
+                }
                 if l.clients[i].closing_ns != 0u64 { queue_close_notify(mut l, i) }
                 if l.clients[i].out.is_empty() { break }
             }
             // Whatever is in the channel was recorded before it was queued.
-            if l.journaling { commit(broker) }
+            // A reply must not acknowledge what a crash would lose: the
+            // connection is cut instead, and the client sends again.
+            if l.journaling && !commit(mut l, broker) {
+                because(mut l, i, Why.WalError)
+                failed = true
+                break
+            }
         }
         let sockets = Vec.view_linear(l.sockets)
         let written: Option<u64> = try {
@@ -347,8 +453,12 @@ fn write_client(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) needs { std
     }
     // The broker releases a connection it has ended, as when it is taken over.
     let released = Vec.view_linear(l.outboxes)[i].is_closed()
-    if released { begin_close(mut l, i) }
+    if released {
+        because(mut l, i, Why.Released)
+        begin_close(mut l, i)
+    }
     if failed {
+        because(mut l, i, Why.WriteError)
         leave(mut l, broker, i, false)
         close_client(mut l, i)
         return

@@ -149,6 +149,12 @@ pub fn FlapGuard.admit(mut g: FlapGuard, key: str, now_ns: u64) -> bool {
     admitted
 }
 
+/// Whether `key` is serving a ban; unlike `admit`, this counts nothing.
+pub fn FlapGuard.banned(g: FlapGuard, key: str, now_ns: u64) -> bool {
+    let .Some(state) = g.clients.get_view(key) else { return false }
+    now_ns < state.banned_until_ns
+}
+
 /// Forgets the clients with no ban and no connection inside the window.
 pub fn FlapGuard.prune(mut g: FlapGuard, now_ns: u64) {
     let idle: Vec<str> = Vec.new()
