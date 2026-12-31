@@ -58,23 +58,32 @@ Building from source needs Blood 0.0.28 or later and OpenSSL 3.0 or later
 
 ## Quick start
 
-    git clone https://github.com/ananddub/blood-mqtt.git
-    cd blood-mqtt
-    docker build -t dubeyanand/blood-mqtt:latest .
-    docker run --rm -p 1883:1883 dubeyanand/blood-mqtt:latest
-    docker run --rm dubeyanand/blood-mqtt:latest demo
+Start the broker:
 
-Without `--users`, `-p 1883:1883` lets anyone who can reach the host
-connect; use `-p 127.0.0.1:1883:1883` to keep it local. The image starts with
-`--bind 0.0.0.0`. Arguments of your own replace that, so repeat it:
+```bash
+docker run -d --name blood-mqtt -p 1883:1883 dubeyanand/blood-mqtt:latest
+```
 
-    docker run --rm -p 1883:1883 -v "$PWD/users:/users:ro" -v blood-data:/data \
-        dubeyanand/blood-mqtt:latest \
-        --bind 0.0.0.0 --users /users --data-dir /data
+Run the built-in pub/sub demo:
 
-The image runs as user 65534, which must be able to read any mounted files. A
-new named volume on `/data` is writable by it; a host directory mounted there
-must be made so. `docker stop` shuts the broker down cleanly.
+```bash
+docker run --rm dubeyanand/blood-mqtt:latest demo
+```
+
+Keep sessions and retained messages across restarts:
+
+```bash
+docker run -d --name blood-mqtt -p 1883:1883 -v blood-data:/data \
+    dubeyanand/blood-mqtt:latest --data-dir /data
+```
+
+Build from source:
+
+```bash
+git clone https://github.com/Frame-Square/blood-mqtt.git
+cd blood-mqtt
+docker build -t blood-mqtt .
+```
 
 ## Run
 
