@@ -1,4 +1,4 @@
-// Snapshots. Run: blood test -k "persist"
+// Snapshots and the log. Run: blood test -k "persist"
 namespace blood_mqtt.broker
 
 const HOUR_NS: u64 = 3_600_000_000_000u64
@@ -111,7 +111,8 @@ fn loaded(mut b: Broker, path: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
 
 test "persist: a snapshot goes to a file and back" {
     provide { std.sys.SystemFs, std.sys.Clock.Live } {
-        let path = "/tmp/blood-mqtt-persist-test-${std.perf.now_ns()}.bin"
+        let dir = scratch()
+        let path = "$dir/snapshot"
         let broker = Broker.new(Config {})
         send(mut broker, "kept", 0u8, true)
         assert saved(mut broker, path) == 1u64
@@ -121,9 +122,226 @@ test "persist: a snapshot goes to a file and back" {
         assert loaded(mut next, path) == 1u64
         assert next.snapshot(0u64, WALL).len() > Broker.new_size()
         next.close()
-        assert (try std.sys.Fs.remove(path)).is_ok()
+        discard_dir(dir)
+        let other = scratch()
         let none = Broker.new(Config {})
-        assert loaded(mut none, path) == 0u64
+        assert loaded(mut none, "$other/snapshot") == 0u64
         none.close()
+        discard_dir(other)
+    }
+}
+
+/// A new directory for one test's files.
+fn scratch() -> str needs { std.sys.Fs } {
+    let dir = "/tmp/blood-mqtt-wal-test-${std.perf.now_ns()}"
+    assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+    dir
+}
+
+fn discard_dir(dir: str) needs { std.sys.Fs } {
+    assert (try std.sys.Fs.remove_tree(dir)).is_ok()
+}
+
+fn flushed(mut b: Broker) -> bool needs { std.sys.Fs } {
+    try { b.flush_journal()?; true } catch { std.sys.IoError { path, kind } => false }
+}
+
+fn contents(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    try { std.sys.Fs.read(path)? } catch { std.sys.IoError { path: at, kind } => Vec.new() }
+}
+
+fn put_file(path: str, data: Vec<u8>) needs { std.sys.Fs } {
+    assert (try std.sys.Fs.write(path, data)).is_ok()
+}
+
+/// A broker that keeps its files in `dir`, as after a start or a restart. A
+/// broker closed without `save_snapshot` is one that crashed.
+fn started(dir: str) -> Broker needs { std.sys.Fs, std.sys.Clock } {
+    let broker = Broker.new(Config {})
+    assert loaded(mut broker, "$dir/snapshot") != 2u64
+    broker
+}
+
+test "persist: after a crash the log brings back retained messages, subscriptions and queues" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = scratch()
+        let before = inbox()
+        let after = inbox()
+        let broker = started(dir)
+        let conn = broker.connect(connecting("keeper", false), before.sink()) ?? 0u64
+        assert broker.subscribe(conn, 1u16, wanting("q", 1u8)).is_some()
+        assert broker.subscribe(conn, 2u16, wanting("gone", 1u8)).is_some()
+        assert broker.unsubscribe(conn, 3u16, ["gone"])
+        send(mut broker, "kept", 0u8, true)
+        send(mut broker, "deleted", 0u8, true)
+        let empty = publication("deleted", [4u8], 0u8, true)
+        empty.payload = Vec.new()
+        assert (try broker.publish(empty)).is_ok()
+        broker.drop_connection(conn)
+        send(mut broker, "q", 1u8, false)
+        send(mut broker, "gone", 1u8, false)
+        assert flushed(mut broker)
+        broker.close()
+
+        let next = started(dir)
+        assert next.session_count() == 1u64
+        let back = next.connect(connecting("keeper", false), after.sink()) ?? 0u64
+        assert connack_is(after, true, 0u8)
+        assert publish_is(after, "q", 1u8, false, false).is_some()
+        assert next.subscribe(back, 4u16, wanting("#", 0u8)).is_some()
+        skip(after)
+        // The one retained message left, and nothing else.
+        assert publish_is(after, "kept", 0u8, true, false).is_some()
+        assert after.try_recv() is .Err(_)
+        next.close()
+        before.release()
+        after.release()
+        discard_dir(dir)
+    }
+}
+
+test "persist: after a crash only unacknowledged messages are sent again" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = scratch()
+        let before = inbox()
+        let after = inbox()
+        let broker = started(dir)
+        let conn = broker.connect(connecting("keeper", false), before.sink()) ?? 0u64
+        skip(before)
+        assert broker.subscribe(conn, 1u16, wanting("q", 1u8)).is_some()
+        assert broker.subscribe(conn, 2u16, wanting("two", 2u8)).is_some()
+        skip(before)
+        skip(before)
+        send(mut broker, "q", 1u8, false)
+        let done = publish_is(before, "q", 1u8, false, false) ?? 0u16
+        send(mut broker, "q", 1u8, false)
+        let waiting = publish_is(before, "q", 1u8, false, false) ?? 0u16
+        send(mut broker, "two", 2u8, false)
+        let released = publish_is(before, "two", 2u8, false, false) ?? 0u16
+        assert broker.handle(conn, blood_mqtt.codec.Packet.Puback { packet_id: done }) is .Continue
+        assert broker.handle(conn, blood_mqtt.codec.Packet.Pubrec { packet_id: released }) is .Continue
+        assert flushed(mut broker)
+        broker.close()
+
+        let next = started(dir)
+        let _back = next.connect(connecting("keeper", false), after.sink()) ?? 0u64
+        assert connack_is(after, true, 0u8)
+        assert publish_is(after, "q", 1u8, false, true) == .Some(waiting)
+        // The PUBREL of the QoS 2 message, and no PUBLISH of it.
+        assert after.try_recv() is .Ok(_)
+        assert after.try_recv() is .Err(_)
+        next.close()
+        before.release()
+        after.release()
+        discard_dir(dir)
+    }
+}
+
+test "persist: a clean session start removes the logged one" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = scratch()
+        let line: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+        let broker = started(dir)
+        let first = broker.connect(connecting("keeper", false), line.sink()) ?? 0u64
+        broker.disconnect(first)
+        assert flushed(mut broker)
+        assert broker.sessions[0u64].journaled
+        let _second = broker.connect(connecting("keeper", true), line.sink()) ?? 0u64
+        assert flushed(mut broker)
+        broker.close()
+        let next = started(dir)
+        assert next.session_count() == 0u64
+        next.close()
+        std.sync.Channel.release(move line)
+        discard_dir(dir)
+    }
+}
+
+test "persist: a record cut short is dropped and the ones before it kept" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = scratch()
+        let broker = started(dir)
+        send(mut broker, "first", 0u8, true)
+        assert flushed(mut broker)
+        send(mut broker, "second", 0u8, true)
+        assert flushed(mut broker)
+        broker.close()
+        let log = contents("$dir/wal.log")
+        let end = log.len() - 3u64
+        put_file("$dir/wal.log", log.view_of()[0u64..end].to_vec())
+
+        let next = started(dir)
+        assert next.retained.len() == 1u64 && next.retained[0u64].message.topic == "first"
+        // Folded in, so what is logged now is not behind the damage.
+        send(mut next, "third", 0u8, true)
+        assert flushed(mut next)
+        next.close()
+        let last = started(dir)
+        assert last.retained.len() == 2u64
+        last.close()
+        discard_dir(dir)
+    }
+}
+
+test "persist: a log older than the snapshot is ignored" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = scratch()
+        let line: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+        let broker = started(dir)
+        let conn = broker.connect(connecting("keeper", false), line.sink()) ?? 0u64
+        assert broker.subscribe(conn, 1u16, wanting("q", 1u8)).is_some()
+        broker.disconnect(conn)
+        send(mut broker, "q", 1u8, false)
+        assert flushed(mut broker)
+        let old = contents("$dir/wal.log")
+        assert saved(mut broker, "$dir/snapshot") == 1u64
+        broker.close()
+        // As if the crash came between writing the snapshot and emptying the log.
+        put_file("$dir/wal.log", old)
+        let next = started(dir)
+        assert next.session_count() == 1u64 && next.sessions[0u64].queued.len() == 1u64
+        next.close()
+        std.sync.Channel.release(move line)
+        discard_dir(dir)
+    }
+}
+
+test "persist: a large log is folded into the snapshot" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = scratch()
+        let broker = started(dir)
+        for _ in 0u64..12u64 {
+            let big = publication("big", [1u8], 0u8, true)
+            big.payload = large()
+            assert (try broker.publish(big)).is_ok()
+            assert flushed(mut broker)
+        }
+        assert contents("$dir/wal.log").len() < WAL_LIMIT_BYTES
+        broker.close()
+        let next = started(dir)
+        assert next.retained.len() == 1u64 && next.retained[0u64].message.payload.len() == 900_000u64
+        next.close()
+        discard_dir(dir)
+    }
+}
+
+fn large() -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.new()
+    for _ in 0u64..900_000u64 { bytes.push(7u8) }
+    bytes
+}
+
+test "persist: a broker with a log syncs in batches unless told otherwise" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let plain = Broker.new(Config {})
+        assert !plain.batches_sync()
+        plain.close()
+        let dir = scratch()
+        let broker = started(dir)
+        assert broker.batches_sync()
+        broker.sync_in_batches(false)
+        assert !broker.batches_sync()
+        broker.close()
+        discard_dir(dir)
     }
 }

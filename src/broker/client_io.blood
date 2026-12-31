@@ -110,7 +110,7 @@ enum Step {
 
 /// Reads once from a connection into its inbox. False when there is nothing new
 /// to act on; a connection that ended is left and written to.
-fn read_bytes(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+fn read_bytes(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     l.scratch.clear()
     let sockets = Vec.view_linear(l.sockets)
     let count: Option<u64> = try {
@@ -131,7 +131,7 @@ fn read_bytes(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) -> bool needs
 /// Takes the CONNECT that must come first; it says which version the rest of
 /// the connection speaks.
 fn handle_connect(mut l: Loop, broker: std.sync.Mutex<Broker>, options: ServerOptions, i: u64) -> Step
-    needs { std.sys.Net, std.sys.Poll }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs }
 {
     let first: Vec<blood_mqtt.transport.Received> = Vec.new()
     let bad = try {
@@ -174,7 +174,7 @@ fn handle_packets(
     options: ServerOptions,
     i: u64,
     mut batch: Vec<blood_mqtt.transport.Received>,
-) -> Step needs { std.sys.Net, std.sys.Poll } {
+) -> Step needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     batch.clear()
     let conn = l.clients[i].conn
     let version = l.clients[i].version
@@ -217,7 +217,7 @@ fn read_client(
     broker: std.sync.Mutex<Broker>,
     options: ServerOptions,
     id: u64,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     let .Some(i) = l.at.lookup(id) else { return }
     if l.clients[i].closing_ns != 0u64 { return }
     if !read_bytes(mut l, broker, i) { return }
@@ -240,7 +240,9 @@ fn read_client(
     }
     if l.at.lookup(id) is .Some(at) {
         l.clients[at].inbox.trim()
-        write_client(mut l, broker, at)
+        // Group commit: the replies go out with `deliver_ready`, at the end of
+        // the turn, so that one sync covers every connection read in it.
+        if !(l.journaling && broker.with { b => b.batches_sync() }) { write_client(mut l, broker, at) }
     }
 }
 
@@ -271,15 +273,25 @@ fn release_idle_buffer(mut l: Loop, i: u64, now_ns: u64) {
     l.clients[i].sent = 0u64
 }
 
+/// Makes what the broker has recorded durable. A failure is made good by a new
+/// snapshot on a later call; until one succeeds replies still go out.
+fn commit(broker: std.sync.Mutex<Broker>) needs { std.sys.Fs } {
+    let _durable = broker.with { mut b =>
+        try { b.flush_journal()?; true } catch { std.sys.IoError { path, kind } => false }
+    }
+}
+
 /// Writes what is queued until the socket is full. A connection that is
 /// finished with, or that fails, is closed and forgotten.
-fn write_client(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) needs { std.sys.Net, std.sys.Poll } {
+fn write_client(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     let failed = false
     l.clients[i].blocked = false
     loop {
         if l.clients[i].sent == l.clients[i].out.len() {
             refill(mut l, i)
             if l.clients[i].out.is_empty() { break }
+            // Whatever is in the channel was recorded before it was queued.
+            if l.journaling { commit(broker) }
         }
         let sockets = Vec.view_linear(l.sockets)
         let written: Option<u64> = try {
@@ -318,7 +330,7 @@ fn write_client(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) needs { std
 
 /// `deliver_ready`, but only once some connection has been given a quarter of
 /// its queue or of its byte budget. Until then more is left to gather, for fewer writes.
-fn deliver_backlog(mut l: Loop, broker: std.sync.Mutex<Broker>) needs { std.sys.Net, std.sys.Poll } {
+fn deliver_backlog(mut l: Loop, broker: std.sync.Mutex<Broker>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     if !l.filling { return }
     l.filling = false
     deliver_ready(mut l, broker)
@@ -326,7 +338,7 @@ fn deliver_backlog(mut l: Loop, broker: std.sync.Mutex<Broker>) needs { std.sys.
 
 /// Writes, once, to every connection of this loop that the broker has queued
 /// something for. What becomes ready meanwhile is left for the next turn.
-fn deliver_ready(mut l: Loop, broker: std.sync.Mutex<Broker>) needs { std.sys.Net, std.sys.Poll } {
+fn deliver_ready(mut l: Loop, broker: std.sync.Mutex<Broker>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     let shard = l.shard
     l.ready.clear()
     broker.with { mut b =>

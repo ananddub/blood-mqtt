@@ -3,6 +3,8 @@ namespace blood_mqtt.broker
 
 pub struct User {
     name: str,
+    /// A `pbkdf2$<iterations>$<salt>$<hex>` record, as `hash_password` and
+    /// `parse_users` make, or an older `sha256$<salt>$<hex>` one. Any other bytes are taken as the password itself.
     password: Vec<u8>,
 }
 
@@ -59,15 +61,85 @@ const UNAVAILABLE: u8 = 3u8
 const BAD_CREDENTIALS: u8 = 4u8
 const NOT_AUTHORIZED: u8 = 5u8
 
-/// Looks at every byte of `given`, so the time taken does not tell how much of
-/// a password was right.
-fn same_secret(given: [u8], stored: [u8]) -> bool {
-    let difference: u64 = if given.len() == stored.len() { 0u64 } else { 1u64 }
-    for i in 0u64..given.len() {
-        let other: u8 = if i < stored.len() { stored[i] } else { 0u8 }
-        if given[i] != other { difference = difference + 1u64 }
+const PBKDF2_PREFIX: str = "pbkdf2$"
+const SHA256_PREFIX: str = "sha256$"
+const HASH_HEX_LEN: u64 = 64u64
+/// Each CONNECT with a password costs this much work on the broker's own thread,
+/// so it is kept below what an offline store would use.
+const PBKDF2_ITERATIONS: u32 = 100_000u32
+/// A record asking for more is refused: it would stall the broker.
+const PBKDF2_MAX_ITERATIONS: u64 = 10_000_000u64
+
+struct HashRecord {
+    /// PBKDF2 iterations; 0 for a `sha256$` record.
+    iterations: u32,
+    salt: str,
+    hex: str,
+}
+
+/// The lowercase hex digest of `password`: PBKDF2-HMAC-SHA-256, or with no
+/// iterations the SHA-256 of the salt followed by the password.
+fn digest_hex(iterations: u32, salt: str, password: [u8]) -> str {
+    let salted = std.bytes.of_str(salt)
+    if iterations == 0u32 {
+        for i in 0u64..password.len() { salted.push(password[i]) }
+        return std.enc.hex_str(std.crypto.sha256(salted.view_of()))
     }
-    difference == 0u64
+    let out: [u8; 32] = [0u8; 32]
+    // Fails only on no iterations or no output, and there are both. An empty
+    // digest would match no record.
+    let derived = try std.crypto.pbkdf2_hmac_sha256_into(password, salted.view_of(), iterations, mut out)
+    if derived.is_err() { return "" }
+    std.enc.hex_str(out)
+}
+
+/// `pbkdf2$<iterations>$<salt>$<hex>`, where `<hex>` is the lowercase 32-byte
+/// PBKDF2-HMAC-SHA-256 of the password. `salt` is non-empty and has no `$`.
+pub fn hash_password(salt: str, password: [u8]) -> Vec<u8> {
+    let hex = digest_hex(PBKDF2_ITERATIONS, salt, password)
+    std.bytes.of_str("$PBKDF2_PREFIX${PBKDF2_ITERATIONS}$$$salt$$$hex")
+}
+
+fn is_digest(hex: str) -> bool {
+    if hex.len() != HASH_HEX_LEN { return false }
+    for i in 0u64..hex.len() {
+        let c = hex.byte(i)
+        if !((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)) { return false }
+    }
+    true
+}
+
+/// The parts of `stored` when it is a well-formed hash record.
+fn parse_record(stored: [u8]) -> Option<HashRecord> {
+    let text: str = try { std.text.from_utf8(stored.to_vec())? } catch { std.Malformed { at } => return .None }
+    let parts = text.split("$")
+    let slow = text.starts_with(PBKDF2_PREFIX)
+    if !slow && !text.starts_with(SHA256_PREFIX) { return .None }
+    if parts.len() != (if slow { 4u64 } else { 3u64 }) { return .None }
+    let iterations: u32 = 0u32
+    if slow {
+        let parsed: Option<u64> = try std.num.parse_u64(parts[1u64])
+        let .Some(count) = parsed else { return .None }
+        if count == 0u64 || count > PBKDF2_MAX_ITERATIONS { return .None }
+        iterations = count.to_u32()
+    }
+    let salt = parts[parts.len() - 2u64].clone()
+    let hex = parts[parts.len() - 1u64].clone()
+    if salt.is_empty() || !is_digest(hex) { return .None }
+    .Some(HashRecord { iterations, salt, hex })
+}
+
+/// Compares digests of equal length in constant time, so the time taken does
+/// not tell how much of a password was right.
+fn password_matches(given: [u8], stored: [u8]) -> bool {
+    if parse_record(stored) is .Some(record) {
+        let got = std.bytes.of_str(digest_hex(record.iterations, record.salt, given))
+        let wanted = std.bytes.of_str(record.hex)
+        return std.crypto.ct_eq(got.view_of(), wanted.view_of())
+    }
+    let wanted = std.crypto.sha256(stored)
+    let got = std.crypto.sha256(given)
+    std.crypto.ct_eq(got, wanted)
 }
 
 /// The CONNACK return code the credentials of `connect` earn.
@@ -77,8 +149,16 @@ fn authenticate(config: Config, connect: blood_mqtt.codec.Connect) -> u8 {
         for user in config.users {
             if user.name != name { continue }
             if connect.password is .Some(secret) {
-                if same_secret(secret, user.password) { return ACCEPTED }
+                if password_matches(secret, user.password) { return ACCEPTED }
             }
+        }
+        // An unknown name costs a check too, so timing does not list the users.
+        if connect.password is .Some(secret) {
+            let known = false
+            for user in config.users {
+                if user.name == name { known = true }
+            }
+            if !known { let _ignored = password_matches(secret, config.users[0u64].password) }
         }
         return BAD_CREDENTIALS
     }

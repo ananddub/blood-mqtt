@@ -1,21 +1,78 @@
-// Retained messages and lasting sessions on disk, as one snapshot.
+// Retained messages and lasting sessions on disk: a snapshot, and `wal.log`
+// beside it with what has changed since.
 //
-//     load_snapshot(mut broker, path)?     before serving
-//     ...
-//     save_snapshot(mut broker, path)?     after `serve` returns, or
-//     save_if_changed(mut broker, path)?   now and then while it runs
+//     load_snapshot(mut broker, path)?     before serving; replays `wal.log`
+//     broker.flush_journal()?              before replies go out (`serve` does,
+//                                          once a turn: `sync_in_batches`)
+//     save_snapshot(mut broker, path)?     after `serve` returns
+//
+// The snapshot is replaced atomically (`std.sys.Fs.write`: a synced temporary
+// file renamed over it). The log is appended to and synced, and folded back into
+// a new snapshot when it grows large or an append fails. Each carries the
+// snapshot's generation, so a log that belongs to an older one is ignored. A
+// record cut short by a crash ends the replay.
 //
 // Saved: retained messages, and every session that outlives its connection, with
 // its subscriptions, unfinished QoS 1 and 2 exchanges, queued messages and a
 // delayed will. A connected session is saved as one whose client has just left.
 // Times are kept by the wall clock, so what expires while the broker is down is
-// gone when it returns. The file is replaced atomically.
+// gone when it returns. One that was connected when it was saved has its whole
+// expiry interval from the restart.
 //
 // Numbers are big-endian. A message is a 5.0 PUBLISH behind its length.
 namespace blood_mqtt.broker
 
 /// "BMQS" and the format's version.
-const SNAPSHOT_MAGIC: u64 = 0x424D_5153_0000_0001u64
+const SNAPSHOT_MAGIC: u64 = 0x424D_5153_0000_0002u64
+/// Without a generation or the sessions' connected marks; still read.
+const SNAPSHOT_MAGIC_V1: u64 = 0x424D_5153_0000_0001u64
+/// "BMQW" and the format's version.
+const WAL_MAGIC: u64 = 0x424D_5157_0000_0001u64
+const WAL_NAME: str = "wal.log"
+const WAL_HEADER_BYTES: u64 = 16u64
+/// The log is folded into the snapshot once it passes this and twice the
+/// snapshot's size.
+const WAL_LIMIT_BYTES: u64 = 8_388_608u64
+
+// What a record in the log says.
+const LOG_RETAINED: u8 = 1u8
+const LOG_UNRETAINED: u8 = 2u8
+const LOG_SESSION: u8 = 3u8
+const LOG_GONE: u8 = 4u8
+const LOG_QUEUED: u8 = 5u8
+/// The first queued message entered the window under a packet id.
+const LOG_ASSIGNED: u8 = 6u8
+/// The first queued message expired.
+const LOG_EXPIRED: u8 = 7u8
+const LOG_DONE: u8 = 8u8
+/// A QoS 2 message had its PUBREC.
+const LOG_RELEASED: u8 = 9u8
+const LOG_AWAITING: u8 = 10u8
+const LOG_NOT_AWAITING: u8 = 11u8
+
+/// Where the broker's log is, and how it stands.
+struct Journal {
+    /// Empty until `load_snapshot`.
+    snapshot: str,
+    wal: str,
+    /// Wall clock less monotonic clock.
+    offset_ns: u64,
+    wal_bytes: u64,
+    snapshot_bytes: u64,
+    /// The files lack something that only a new snapshot can restore.
+    stale: bool,
+    /// Replies are held for one sync a turn of the event loop.
+    batch: bool,
+    /// Records not yet written.
+    pending: std.bytes.Bytes,
+}
+
+fn Journal.off() -> Journal {
+    Journal {
+        snapshot: "", wal: "", offset_ns: 0u64, wal_bytes: 0u64, snapshot_bytes: 0u64,
+        stale: false, batch: true, pending: std.bytes.Bytes.new(),
+    }
+}
 const NANOS: u64 = 1_000_000_000u64
 
 /// The two clocks: deadlines are monotonic in memory and wall-clock on disk.
@@ -136,6 +193,8 @@ fn push_session(mut out: std.bytes.Bytes, b: Broker, i: u64, at: Clocks) {
     } else {
         out.push_byte(0u8)
     }
+    out.push_byte(if b.sessions[i].conn != 0u64 { 1u8 } else { 0u8 })
+    out.push_u32_be(expiry_s)
 }
 
 /// The broker's lasting state at `now_ns` (`std.perf.now_ns`), which is
@@ -145,6 +204,7 @@ pub fn Broker.snapshot(b: Broker, now_ns: u64, wall_ns: u64) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_u64_be(SNAPSHOT_MAGIC)
     out.push_u64_be(b.last_number)
+    out.push_u64_be(b.generation)
     out.push_u32_be(b.retained.len().to_u32())
     for i in 0u64..b.retained.len() {
         out.push_u64_be(to_wall(b.retained[i].expires_ns, at))
@@ -224,9 +284,11 @@ struct Saved {
     queued: Vec<Kept>,
     will: Option<blood_mqtt.codec.Will>,
     will_due: u64,
+    connected: bool,
+    expiry_s: u32,
 }
 
-fn take_session(mut c: Cursor, data: [u8], at: Clocks) -> Saved fails { std.Malformed } {
+fn take_session(mut c: Cursor, data: [u8], at: Clocks, marked: bool) -> Saved fails { std.Malformed } {
     let level = take_number(mut c, data, 1u64)?
     let version: blood_mqtt.codec.Version = if level == 5u64 { blood_mqtt.codec.Version.V5 } else { blood_mqtt.codec.Version.V311 }
     let client_id = take_text(mut c, data)?
@@ -278,24 +340,38 @@ fn take_session(mut c: Cursor, data: [u8], at: Clocks) -> Saved fails { std.Malf
             properties: message.properties.clone(),
         })
     }
+    let connected = false
+    let expiry_s = 0u32
+    if marked {
+        connected = take_number(mut c, data, 1u64)? == 1u64
+        expiry_s = take_number(mut c, data, 4u64)?.to_u32()
+    }
     Saved {
         version, client_id, owner, ends, receive_max, max_packet, last_packet_id,
-        wanted, awaiting, inflight, queued, will, will_due,
+        wanted, awaiting, inflight, queued, will, will_due, connected, expiry_s,
     }
 }
 
 /// Adds one saved session, unless it has expired or there is no room.
 fn adopt(mut b: Broker, saved: Saved, at: Clocks) {
-    if saved.ends != 0u64 && saved.ends <= at.wall_ns { return }
+    // A client that was connected left, at the latest, when the broker did.
+    let ends: u64 = if !saved.connected {
+        saved.ends
+    } else if saved.expiry_s == FOREVER {
+        0u64
+    } else {
+        at.wall_ns + saved.expiry_s.to_u64() * NANOS
+    }
+    if ends != 0u64 && ends <= at.wall_ns { return }
     if b.sessions.len() >= b.config.max_sessions || session_named(b, saved.client_id).is_some() { return }
     let key = next_number(mut b)
     open_session(mut b, key, saved.client_id.clone(), saved.owner.clone(), saved.version)
     let i = b.sessions.len() - 1u64
-    b.sessions[i].expiry_s = if saved.ends == 0u64 {
+    b.sessions[i].expiry_s = if ends == 0u64 {
         FOREVER
     } else {
         // Whole seconds left, rounded up.
-        ((saved.ends - at.wall_ns + NANOS - 1u64) / NANOS).to_u32()
+        ((ends - at.wall_ns + NANOS - 1u64) / NANOS).to_u32()
     }
     b.sessions[i].gone_at_ns = at.now_ns
     b.sessions[i].receive_max = saved.receive_max
@@ -343,18 +419,22 @@ fn adopt(mut b: Broker, saved: Saved, at: Clocks) {
 pub fn Broker.restore(mut b: Broker, data: [u8], now_ns: u64, wall_ns: u64) fails { std.Malformed } {
     let at = Clocks { now_ns, wall_ns }
     let c = Cursor { at: 0u64 }
-    if take_number(mut c, data, 8u64)? != SNAPSHOT_MAGIC { fail std.Malformed { at: 0u64 } }
+    let magic = take_number(mut c, data, 8u64)?
+    if magic != SNAPSHOT_MAGIC && magic != SNAPSHOT_MAGIC_V1 { fail std.Malformed { at: 0u64 } }
+    let marked = magic == SNAPSHOT_MAGIC
     let last_number = take_number(mut c, data, 8u64)?
+    let generation: u64 = if marked { take_number(mut c, data, 8u64)? } else { 0u64 }
     let retained: Vec<Kept> = Vec.new()
     for _ in 0u64..take_number(mut c, data, 4u64)? {
         let expires_ns = from_wall(take_number(mut c, data, 8u64)?, at)
         retained.push(Kept { message: take_message(mut c, data)?, expires_ns })
     }
     let sessions: Vec<Saved> = Vec.new()
-    for _ in 0u64..take_number(mut c, data, 4u64)? { sessions.push(take_session(mut c, data, at)?) }
+    for _ in 0u64..take_number(mut c, data, 4u64)? { sessions.push(take_session(mut c, data, at, marked)?) }
     if c.at != data.len() { fail std.Malformed { at: c.at } }
 
     b.last_number = std.num.max(b.last_number, last_number)
+    b.generation = generation
     for i in 0u64..retained.len() {
         if retained[i].expires_ns != 0u64 && retained[i].expires_ns <= now_ns { continue }
         retain_message(mut b, retained[i].message, retained[i].expires_ns)
@@ -374,10 +454,296 @@ fn wall_now() -> u64 needs { std.sys.Clock } {
     if ns < 0i64 { 0u64 } else { ns.to_u64() }
 }
 
-/// Writes a snapshot to `path`. A caller sharing the broker behind a mutex
-/// holds it for the write; take `snapshot` and write it outside to avoid that.
+// ---- the log: recording ----
+
+fn clocks(b: Broker) -> Clocks {
+    let now_ns = std.perf.now_ns()
+    Clocks { now_ns, wall_ns: now_ns + b.journal.offset_ns }
+}
+
+/// FNV-1a, to tell a record that was only partly written.
+fn checksum(data: [u8]) -> u32 {
+    let hash = 0x811C_9DC5u64
+    for i in 0u64..data.len() { hash = ((hash ^ data[i].to_u64()) * 0x0100_0193u64) & 0xFFFF_FFFFu64 }
+    hash.to_u32()
+}
+
+/// Whether records are being taken. None are while a new snapshot is owed, which
+/// will hold everything.
+fn logging(b: Broker) -> bool {
+    !b.journal.snapshot.is_empty() && !b.journal.stale
+}
+
+/// Whether changes to session `i` go in the log.
+fn logged(b: Broker, i: u64) -> bool {
+    b.sessions[i].journaled && logging(b)
+}
+
+fn commit_record(mut b: Broker, record: std.bytes.Bytes) {
+    b.journal.pending.push_u32_be(record.len().to_u32())
+    b.journal.pending.push_u32_be(checksum(record.view_of()))
+    b.journal.pending.push_bytes(record.view_of())
+}
+
+fn record_of(kind: u8, name: str) -> std.bytes.Bytes {
+    let record = std.bytes.Bytes.new()
+    record.push_byte(kind)
+    push_text(mut record, name)
+    record
+}
+
+fn journal_retained(mut b: Broker, message: blood_mqtt.codec.Publish, expires_ns: u64) {
+    if !logging(b) { return }
+    let record = std.bytes.Bytes.new()
+    record.push_byte(LOG_RETAINED)
+    record.push_u64_be(to_wall(expires_ns, clocks(b)))
+    push_message(mut record, message)
+    commit_record(mut b, record)
+}
+
+fn journal_unretained(mut b: Broker, topic: str) {
+    if !logging(b) { return }
+    commit_record(mut b, record_of(LOG_UNRETAINED, topic))
+}
+
+/// Records all of session `i`, or that it is no longer one worth keeping.
+fn journal_session(mut b: Broker, i: u64) {
+    if !logging(b) { return }
+    if !lasting(b, i) {
+        journal_gone(mut b, i)
+        return
+    }
+    let record = std.bytes.Bytes.new()
+    record.push_byte(LOG_SESSION)
+    push_session(mut record, b, i, clocks(b))
+    commit_record(mut b, record)
+    b.sessions[i].journaled = true
+}
+
+fn journal_gone(mut b: Broker, i: u64) {
+    if !logged(b, i) { return }
+    commit_record(mut b, record_of(LOG_GONE, b.sessions[i].client_id))
+    b.sessions[i].journaled = false
+}
+
+fn journal_queued(mut b: Broker, i: u64, message: blood_mqtt.codec.Publish, expires_ns: u64) {
+    if !logged(b, i) { return }
+    let record = record_of(LOG_QUEUED, b.sessions[i].client_id)
+    record.push_u64_be(to_wall(expires_ns, clocks(b)))
+    push_message(mut record, message)
+    commit_record(mut b, record)
+}
+
+/// A change to session `i` that a packet id, if anything, describes.
+fn journal_step(mut b: Broker, i: u64, kind: u8, packet_id: u16) {
+    if !logged(b, i) { return }
+    let record = record_of(kind, b.sessions[i].client_id)
+    record.push_u16_be(packet_id)
+    commit_record(mut b, record)
+}
+
+// ---- the log: replaying ----
+
+fn replay_session_step(mut b: Broker, i: u64, kind: u8, mut c: Cursor, data: [u8], at: Clocks)
+    fails { std.Malformed }
+{
+    if kind == LOG_QUEUED {
+        let expires_ns = from_wall(take_number(mut c, data, 8u64)?, at)
+        let message = take_message(mut c, data)?
+        let size = weight(message)
+        b.sessions[i].bytes = b.sessions[i].bytes + size
+        b.qos1_bytes = b.qos1_bytes + size
+        b.sessions[i].queued.push_back(Kept { message: move message, expires_ns })
+        return
+    }
+    let packet_id = take_number(mut c, data, 2u64)?.to_u16()
+    if kind == LOG_ASSIGNED {
+        let .Some(kept) = b.sessions[i].queued.pop_front() else { return }
+        let Kept { message, expires_ns } = move kept
+        message.packet_id = packet_id
+        b.sessions[i].last_packet_id = packet_id
+        // It may have reached the client, so it goes again as a duplicate.
+        b.sessions[i].inflight.push(Inflight {
+            packet_id, packet: blood_mqtt.codec.Packet.Publish { publish: move message },
+            expires_ns, sent_at_ns: 0u64, due: true, sent: true,
+        })
+    } else if kind == LOG_EXPIRED {
+        let .Some(kept) = b.sessions[i].queued.pop_front() else { return }
+        forget(mut b, i, weight(kept.message))
+    } else if kind == LOG_DONE {
+        if inflight_at(b, i, packet_id) is .Some(j) { discard(mut b, i, j) }
+    } else if kind == LOG_RELEASED {
+        let .Some(j) = inflight_at(b, i, packet_id) else { return }
+        let size: u64 = match b.sessions[i].inflight[j].packet {
+            blood_mqtt.codec.Packet.Publish { publish } => weight(publish),
+            _ => 0u64,
+        }
+        b.sessions[i].inflight[j].packet = blood_mqtt.codec.Packet.Pubrel { packet_id }
+        b.sessions[i].inflight[j].expires_ns = 0u64
+        forget(mut b, i, size)
+    } else if kind == LOG_AWAITING {
+        let _new = b.sessions[i].awaiting_rel.insert(packet_id)
+    } else if kind == LOG_NOT_AWAITING {
+        let _known = b.sessions[i].awaiting_rel.remove(packet_id)
+    } else {
+        fail std.Malformed { at: c.at }
+    }
+}
+
+fn replay_record(mut b: Broker, data: [u8], at: Clocks) fails { std.Malformed } {
+    let c = Cursor { at: 0u64 }
+    let kind = take_number(mut c, data, 1u64)?.to_u8()
+    if kind == LOG_RETAINED {
+        let expires_ns = from_wall(take_number(mut c, data, 8u64)?, at)
+        let message = take_message(mut c, data)?
+        // One that has expired still replaces what was there.
+        if expires_ns != 0u64 && expires_ns <= at.now_ns {
+            if b.retained_at.lookup(message.topic) is .Some(j) { remove_retained(mut b, j) }
+        } else {
+            retain_message(mut b, message, expires_ns)
+        }
+    } else if kind == LOG_UNRETAINED {
+        let topic = take_text(mut c, data)?
+        if b.retained_at.lookup(topic) is .Some(j) { remove_retained(mut b, j) }
+    } else if kind == LOG_SESSION {
+        let saved = take_session(mut c, data, at, true)?
+        if session_named(b, saved.client_id) is .Some(i) { remove_session(mut b, i) }
+        adopt(mut b, saved, at)
+    } else {
+        let client_id = take_text(mut c, data)?
+        let .Some(i) = session_named(b, client_id) else { return }
+        if kind == LOG_GONE {
+            remove_session(mut b, i)
+        } else {
+            replay_session_step(mut b, i, kind, mut c, data, at)?
+        }
+    }
+}
+
+/// Applies the records of a whole log, up to the first that is damaged. A log of
+/// another generation is another snapshot's, and is left alone.
+fn replay(mut b: Broker, data: [u8], at: Clocks) -> u64 {
+    let c = Cursor { at: 0u64 }
+    let applied = 0u64
+    try {
+        if take_number(mut c, data, 8u64)? != WAL_MAGIC { fail std.Malformed { at: 0u64 } }
+        if take_number(mut c, data, 8u64)? != b.generation { fail std.Malformed { at: 8u64 } }
+        while c.at < data.len() {
+            let size = take_number(mut c, data, 4u64)?
+            let sum = take_number(mut c, data, 4u64)?.to_u32()
+            if data.len() - c.at < size { fail std.Malformed { at: c.at } }
+            let end = c.at + size
+            let record = data[c.at..end].to_vec()
+            if checksum(record.view_of()) != sum { fail std.Malformed { at: c.at } }
+            replay_record(mut b, record.view_of(), at)?
+            c.at = end
+            applied = applied + 1u64
+        }
+    } catch {
+        std.Malformed { at: stopped } => return applied,
+    }
+    applied
+}
+
+// ---- files ----
+
+fn log_header(generation: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_be(WAL_MAGIC)
+    out.push_u64_be(generation)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `wal.log` in the directory of `path`.
+fn log_beside(path: str) -> str {
+    let slash: u8 = '/'
+    let end = 0u64
+    for i in 0u64..path.len() {
+        if path.byte(i) == slash { end = i + 1u64 }
+    }
+    let dir = path[0u64..end].clone()
+    "$dir$WAL_NAME"
+}
+
+/// Writes a snapshot and then an empty log of its generation.
+fn compact(mut b: Broker) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = clocks(b)
+    let snapshot = b.journal.snapshot.clone()
+    let wal = b.journal.wal.clone()
+    // Owed until both are written.
+    b.journal.stale = true
+    b.journal.pending = std.bytes.Bytes.new()
+    b.generation = std.num.max(b.generation + 1u64, at.wall_ns)
+    let data = b.snapshot(at.now_ns, at.wall_ns)
+    let size = data.len()
+    std.sys.Fs.write(snapshot, data)?
+    std.sys.Fs.write(wal, log_header(b.generation))?
+    b.journal.snapshot_bytes = size
+    b.journal.wal_bytes = WAL_HEADER_BYTES
+    b.journal.stale = false
+    b.changed = false
+}
+
+/// Appends to `path` and syncs.
+fn append_synced(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    let failed: Option<std.sys.IoKind> = try {
+        std.sys.Fs.write_all(fd, data)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        Option.None
+    } catch {
+        std.sys.IoError { path: at, kind } => Option.Some(kind),
+    }
+    std.sys.Fs.close(move fd)?
+    if failed is .Some(kind) { fail std.sys.IoError { path: path.clone(), kind } }
+}
+
+/// Whether this broker keeps a log: it has been through `load_snapshot`.
+pub fn Broker.journaling(b: Broker) -> bool {
+    !b.journal.snapshot.is_empty()
+}
+
+/// Whether the server syncs once a turn of its event loop (the default) rather
+/// than after each connection's read. Replies wait for the sync either way.
+pub fn Broker.sync_in_batches(mut b: Broker, batch: bool) {
+    b.journal.batch = batch
+}
+
+/// Whether replies to what was just read are to be left for the end of the turn.
+pub fn Broker.batches_sync(b: Broker) -> bool {
+    b.journaling() && b.journal.batch
+}
+
+/// Makes the changes so far durable. Call it before telling a client of them.
+/// After a failure the next call writes a whole new snapshot instead.
+pub fn Broker.flush_journal(mut b: Broker) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !b.journaling() { return }
+    let size = b.journal.wal_bytes + b.journal.pending.len()
+    if b.journal.stale || size > std.num.max(WAL_LIMIT_BYTES, 2u64 * b.journal.snapshot_bytes) {
+        compact(mut b)?
+        return
+    }
+    if b.journal.pending.is_empty() { return }
+    let wal = b.journal.wal.clone()
+    b.journal.stale = true
+    append_synced(wal, b.journal.pending.view_of())?
+    b.journal.stale = false
+    b.journal.wal_bytes = size
+    b.journal.pending.clear()
+}
+
+/// Writes a snapshot to `path`, and empties the log if it is this one's. A caller
+/// sharing the broker behind a mutex holds it for the write.
 pub fn save_snapshot(mut b: Broker, path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    std.sys.Fs.write(path, b.snapshot(std.perf.now_ns(), wall_now()))?
+    if b.journal.snapshot == path {
+        compact(mut b)?
+        return
+    }
+    let wall_ns = wall_now()
+    // A generation no log left beside `path` can have. One that this broker's
+    // own log depends on stays.
+    if !b.journaling() { b.generation = std.num.max(b.generation + 1u64, wall_ns) }
+    std.sys.Fs.write(path, b.snapshot(std.perf.now_ns(), wall_ns))?
     b.changed = false
 }
 
@@ -388,13 +754,38 @@ pub fn save_if_changed(mut b: Broker, path: str) -> bool needs { std.sys.Fs, std
     true
 }
 
-/// Restores the snapshot at `path`. False if there is no such file.
+/// Restores the snapshot at `path` and the log beside it, and keeps a log from
+/// here on. False if there was nothing to restore. Call it on a new broker.
 pub fn load_snapshot(mut b: Broker, path: str) -> bool
     needs { std.sys.Fs, std.sys.Clock }
     fails { std.sys.IoError, std.Malformed }
 {
-    if !std.sys.Fs.exists(path)? { return false }
-    let data = std.sys.Fs.read(path)?
-    b.restore(data.view_of(), std.perf.now_ns(), wall_now())?
-    true
+    let wall_ns = wall_now()
+    let at = Clocks { now_ns: std.perf.now_ns(), wall_ns }
+    let found = std.sys.Fs.exists(path)?
+    if found {
+        let data = std.sys.Fs.read(path)?
+        b.restore(data.view_of(), at.now_ns, at.wall_ns)?
+    }
+    let wal = log_beside(path)
+    let applied = 0u64
+    let clean = false
+    if std.sys.Fs.exists(wal)? {
+        let data = std.sys.Fs.read(wal)?
+        applied = replay(mut b, data.view_of(), at)
+        clean = applied == 0u64 && data == log_header(b.generation)
+    }
+    b.targets.clear()
+    b.journal.snapshot = path.clone()
+    b.journal.wal = wal.clone()
+    b.journal.offset_ns = if wall_ns > at.now_ns { wall_ns - at.now_ns } else { 0u64 }
+    b.journal.wal_bytes = WAL_HEADER_BYTES
+    for i in 0u64..b.sessions.len() { b.sessions[i].journaled = lasting(b, i) }
+    if applied > 0u64 {
+        // Folded in now, so that nothing is appended after a damaged record.
+        compact(mut b)?
+    } else if !clean {
+        std.sys.Fs.write(wal, log_header(b.generation))?
+    }
+    found || applied > 0u64
 }

@@ -32,6 +32,8 @@ pub enum WsError {
     BadAccept,
     /// The `mqtt` subprotocol was not offered or not selected.
     BadProtocol,
+    /// `Origin` is not an allowed one, or is repeated.
+    BadOrigin,
     /// The server turned on an extension nobody asked for.
     BadExtension,
     /// A reserved bit is set.
@@ -181,10 +183,32 @@ pub fn ws_accept(input: [u8]) -> WsUpgrade fails { WsError } {
     WsUpgrade.Accepted { response: move response, used }
 }
 
-/// The HTTP answer to a request `ws_accept` refused.
+/// Server side: refuses a browser page from an origin not in `allowed_origins`
+/// (RFC 6455 section 10.2). `req` is the upgrade request; call this once
+/// `ws_accept` has accepted it, and on failure answer with `ws_rejection`.
+///
+/// A request without `Origin` passes: browsers always send it, and other
+/// clients can claim any value. An empty list therefore refuses every browser.
+/// Entries are whole origins as a browser writes them, such as
+/// `https://app.example:8443`: no path or trailing slash, no default port, no
+/// wildcard. Case is ignored.
+pub fn check_ws_origin(req: [u8], allowed_origins: [str]) fails { WsError } {
+    // An unfinished head could still be about to name an origin.
+    let .Some(used) = ws_head_len(req)? else { fail WsError.BadHead }
+    let origins = ws_header(ws_lines(req[0u64..used])?, "Origin")?
+    if origins.is_empty() { return }
+    if origins.len() != 1u64 { fail WsError.BadOrigin }
+    for i in 0u64..allowed_origins.len() {
+        if std.text.eq_ignore_ascii_case(origins[0u64], allowed_origins[i]) { return }
+    }
+    fail WsError.BadOrigin
+}
+
+/// The HTTP answer to a request `ws_accept` or `check_ws_origin` refused.
 pub fn ws_rejection(error: WsError) -> str {
     match error {
         WsError.BadVersion => "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        WsError.BadOrigin => "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         _ => "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     }
 }

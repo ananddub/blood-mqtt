@@ -99,7 +99,7 @@ fn take_over(port: u16) -> bool needs { std.sys.Net } {
 
 @timeout(ms: 30000)
 test "mqtt 5.0: client: properties, reason codes and takeover against the broker" {
-    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         let port = port_of(listener)
         let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()
@@ -201,7 +201,7 @@ fn narrow_broker(listener: std.os.Fd) -> u64 needs { std.sys.Net } {
 
 @timeout(ms: 30000)
 test "mqtt 5.0: client: follows the broker's Receive Maximum and Server Keep Alive" {
-    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         let port = port_of(listener)
         let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()

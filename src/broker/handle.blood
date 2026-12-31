@@ -106,6 +106,7 @@ pub fn Broker.subscribe_as(
             && !(existed && (options & blood_mqtt.codec.RETAIN_IF_NEW) != 0u8)
         replay.push(wanted)
     }
+    journal_session(mut b, i)
     let answer = blood_mqtt.codec.Packet.Suback { packet_id, return_codes: codes.clone() }
     if !enqueue_packet(mut b, conn, answer) { return .None }
 
@@ -136,6 +137,7 @@ pub fn Broker.unsubscribe(mut b: Broker, conn: u64, packet_id: u16, filters: [st
         if existed && blood_mqtt.codec.is_valid_topic_filter(filters[n]) { subscription_changed(mut b, filters[n]) }
         reason_codes.push(if existed { blood_mqtt.codec.REASON_SUCCESS } else { blood_mqtt.codec.REASON_NO_SUBSCRIPTION_EXISTED })
     }
+    journal_session(mut b, i)
     enqueue_with(mut b, conn, blood_mqtt.codec.Packet.Unsuback { packet_id }, blood_mqtt.codec.Extras { reason_codes })
 }
 
@@ -194,6 +196,7 @@ fn accept_publish(mut b: Broker, conn: u64, i: u64, publish: blood_mqtt.codec.Pu
     if publish.qos == 2u8 {
         let .Some(at) = session_keyed(b, publisher) else { return Next.Violation }
         b.sessions[at].awaiting_rel.insert(publish.packet_id)
+        journal_step(mut b, at, LOG_AWAITING, publish.packet_id)
         b.changed = true
     }
     let reason: u8 = if subscribers == 0u64 { blood_mqtt.codec.REASON_NO_MATCHING_SUBSCRIBERS } else { 0u8 }
@@ -224,6 +227,7 @@ pub fn Broker.handle_as(mut b: Broker, conn: u64, packet: blood_mqtt.codec.Packe
         }
         blood_mqtt.codec.Packet.Pubrel { packet_id } => {
             let known = b.sessions[i].awaiting_rel.remove(packet_id)
+            if known { journal_step(mut b, i, LOG_NOT_AWAITING, packet_id) }
             b.changed = true
             let reason: u8 = if known { 0u8 } else { REASON_PACKET_ID_NOT_FOUND }
             let done = blood_mqtt.codec.Packet.Pubcomp { packet_id }

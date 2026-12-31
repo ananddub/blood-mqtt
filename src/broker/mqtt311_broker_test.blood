@@ -77,6 +77,25 @@ test "mqtt 3.1.1: broker auth: credentials, anonymous and session ownership" {
     thief.release()
 }
 
+test "mqtt 3.1.1: broker auth: a hashed password admits only the password" {
+    let secret = std.bytes.of_str("hunter2")
+    let record = hash_password("NaCl", secret.view_of())
+    let users: Vec<User> = [User { name: "ann", password: record.clone() }]
+    let broker = Broker.new(Config { users })
+    let good = inbox()
+    let wrong = inbox()
+    let replay = inbox()
+    assert broker.connect(with_user("x", "ann", secret.view_of()), good.sink()) is .Some(_)
+    assert broker.connect(with_user("y", "ann", [1u8]), wrong.sink()) is .None
+    assert connack_is(wrong, false, 4u8)
+    assert broker.connect(with_user("z", "ann", record.view_of()), replay.sink()) is .None
+    assert connack_is(replay, false, 4u8)
+    broker.close()
+    good.release()
+    wrong.release()
+    replay.release()
+}
+
 test "mqtt 3.1.1: broker: anonymous can be allowed, an empty id needs a clean session" {
     let users: Vec<User> = [User { name: "ann", password: [1u8] }]
     let broker = Broker.new(Config { users, allow_anonymous: true })

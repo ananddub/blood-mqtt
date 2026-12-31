@@ -234,7 +234,7 @@ fn play(scenario: Scenario, port: u16) -> bool needs { std.sys.Net } {
 
 /// Serves on a free loopback port while `scenario` runs, then stops the server.
 fn against_server(move config: Config, move options: ServerOptions, scenario: Scenario)
-    needs { std.sys.Net, std.tasks.Tasks }
+    needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs }
 {
     try {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
@@ -258,14 +258,14 @@ fn against_server(move config: Config, move options: ServerOptions, scenario: Sc
 
 @timeout(ms: 30000)
 test "mqtt 3.1.1: server tcp: keep-alive, will, connect deadline and shutdown" {
-    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
         against_server(Config {}, ServerOptions { max_connections: 4u64, connect_timeout_ms: 300u64 }, Scenario.Deadlines)
     }
 }
 
 @timeout(ms: 30000)
 test "mqtt 3.1.1: server tcp: auth, redelivery, takeover and protocol errors" {
-    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
         let users: Vec<User> = [User { name: "ann", password: [7u8] }]
         let config = Config { users, retry_ns: 200_000_000u64 }
         let options = ServerOptions { max_connections: 4u64, redeliver_every_ms: 50u64 }
@@ -275,14 +275,14 @@ test "mqtt 3.1.1: server tcp: auth, redelivery, takeover and protocol errors" {
 
 @timeout(ms: 30000)
 test "mqtt 3.1.1: server tcp: 200 clients at once on one event loop" {
-    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
         against_server(Config {}, ServerOptions {}, Scenario.ManyClients { count: 200u64 })
     }
 }
 
 @timeout(ms: 30000)
 test "mqtt 3.1.1: server tcp: more pipelined QoS 1 publishes than the queue holds" {
-    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
         against_server(Config {}, ServerOptions { queue: 8u64 }, Scenario.Pipeline { count: 500u16 })
     }
 }

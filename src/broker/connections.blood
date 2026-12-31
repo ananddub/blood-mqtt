@@ -66,6 +66,8 @@ linear struct Loop {
     timers: Timers,
     /// What `check_deadlines` found to have come up.
     due: Vec<Due>,
+    /// The broker keeps a log, to be synced before replies are written.
+    journaling: bool,
 }
 
 /// Has `check_deadlines` look at connection `i` by `due_ns`.

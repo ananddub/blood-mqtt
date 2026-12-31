@@ -101,7 +101,7 @@ fn shard_loop(
     stop: std.tasks.CancelSource,
     wakers: [std.sys.Waker],
     own: u64,
-) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Fs } {
     let events: Vec<std.sys.PollEvent> = Vec.new()
     let redeliver_ns = options.redeliver_every_ms * 1_000_000u64
     let checked_at = std.perf.now_ns()
@@ -144,6 +144,8 @@ fn shard_loop(
         }
         deliver_ready(mut l, broker)
         send_wakes(mut l, wakers)
+        // What nothing was written for: departures and expiry.
+        if l.journaling { commit(broker) }
     }
 }
 
@@ -157,7 +159,7 @@ fn run_shard(
     stop: std.tasks.CancelSource,
     wakers: [std.sys.Waker],
     own: u64,
-) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Fs } {
     let l = Loop {
         poller,
         clients: Vec.new(),
@@ -176,6 +178,7 @@ fn run_shard(
         more: false,
         timers: Timers.new(SLICE_NS),
         due: Vec.new(),
+        journaling: broker.with { mut b => b.journaling() },
     }
     resume_listening(mut l, listener, options)
     shard_loop(mut l, listener, broker, options, stop, wakers, own)
@@ -186,7 +189,8 @@ fn run_shard(
         // Its will may be for a shard that is still running.
         wake_others(wakers, own)
     }
-    let Loop { poller: queue, clients, at, sockets, outboxes, by_conn, listening, last_id, scratch, ready, shard, drained, wake, filling, more, timers, due } = move l
+    if l.journaling { commit(broker) }
+    let Loop { poller: queue, clients, at, sockets, outboxes, by_conn, listening, last_id, scratch, ready, shard, drained, wake, filling, more, timers, due, journaling } = move l
     Vec.drain_with(move sockets) { move socket => std.sys.Net.close_quiet(move socket) }
     Vec.drain_with(move outboxes) { move outbox => std.sync.Channel.release(move outbox) }
     try { std.sys.Poll.close(mut queue)? } catch {
@@ -203,7 +207,7 @@ pub fn serve_sharded(
     broker: std.sync.Mutex<Broker>,
     config: ShardConfig,
     stop: std.tasks.CancelSource,
-) needs { std.sys.Net, std.tasks.Tasks } {
+) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs } {
     let shards = listeners.len()
     assert shards > 0u64 && shards <= std.num.max(config.options.max_connections, 1u64)
     provide { std.sys.Poll.Live } {

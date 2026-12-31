@@ -21,3 +21,62 @@ test "users file: a bad line is named, and an empty file is refused" {
         assert line == wanted
     }
 }
+
+test "users file: plain passwords are not kept, and equal ones hash apart" {
+    let users = parse_users("ann:s3cret\nbob:s3cret\n")?
+    let plain = std.bytes.of_str("s3cret")
+    for user in users {
+        assert std.text.from_utf8(user.password)?.starts_with("pbkdf2$$100000$$")
+        assert password_matches(plain.view_of(), user.password.view_of())
+    }
+    let first = std.text.from_utf8(users[0u64].password.clone())?
+    let second = std.text.from_utf8(users[1u64].password.clone())?
+    assert !first.contains("s3cret") && first != second
+}
+
+test "users file: a hashed entry is kept, and checks the password" {
+    // printf '%s' 'NaClhunter2' | sha256sum
+    let record = "sha256$$NaCl$$5cca3fffb01b0faeb9f287e0ac91027494c458e565c5716df9923aea47947189"
+    let users = parse_users("ann:$record\n")?
+    let kept = std.text.from_utf8(users[0u64].password.clone())?
+    assert kept == record
+    let right = std.bytes.of_str("hunter2")
+    let wrong = std.bytes.of_str("hunter3")
+    assert password_matches(right.view_of(), users[0u64].password.view_of())
+    assert !password_matches(wrong.view_of(), users[0u64].password.view_of())
+    // Knowing the record is not knowing the password.
+    assert !password_matches(users[0u64].password.view_of(), users[0u64].password.view_of())
+}
+
+test "users file: a pbkdf2 entry keeps its own iteration count" {
+    // hashlib.pbkdf2_hmac("sha256", b"hunter2", b"NaCl", 1000).hex()
+    let record = "pbkdf2$$1000$$NaCl$$1ea4bde72df884b5633aedd11c24ae57fe57cbe2e2fd28b9bfb76229dc75b0a2"
+    let users = parse_users("ann:$record\n")?
+    let kept = std.text.from_utf8(users[0u64].password.clone())?
+    assert kept == record
+    let right = std.bytes.of_str("hunter2")
+    let wrong = std.bytes.of_str("hunter3")
+    assert password_matches(right.view_of(), users[0u64].password.view_of())
+    assert !password_matches(wrong.view_of(), users[0u64].password.view_of())
+    assert !password_matches(users[0u64].password.view_of(), users[0u64].password.view_of())
+}
+
+test "users file: a mistyped pbkdf2 record is refused" {
+    let hex = "1ea4bde72df884b5633aedd11c24ae57fe57cbe2e2fd28b9bfb76229dc75b0a2"
+    for count in ["", "0", "x", "-1", "10000001", "4294968296"] {
+        let text = "a:pbkdf2$$$count$$salt$$$hex\n"
+        let line: u64 = try { let _users = parse_users(text)?; 99u64 } catch { std.Malformed { at } => at }
+        assert line == 1u64
+    }
+    for text in ["a:pbkdf2$$\n", "a:pbkdf2$$1000$$salt$$abc\n", "a:pbkdf2$$1000$$$$$hex\n", "a:pbkdf2$$salt$$$hex\n"] {
+        let line: u64 = try { let _users = parse_users(text)?; 99u64 } catch { std.Malformed { at } => at }
+        assert line == 1u64
+    }
+}
+
+test "users file: a mistyped hash record is refused" {
+    for text in ["a:sha256$$\n", "a:sha256$$salt$$abc\n", "a:sha256$$$$5cca3fffb01b0faeb9f287e0ac91027494c458e565c5716df9923aea47947189\n", "a:sha256$$s$$x$$5cca3fffb01b0faeb9f287e0ac91027494c458e565c5716df9923aea47947189\n"] {
+        let line: u64 = try { let _users = parse_users(text)?; 99u64 } catch { std.Malformed { at } => at }
+        assert line == 1u64
+    }
+}

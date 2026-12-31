@@ -1,0 +1,192 @@
+// The WebSocket front end: the origin check, and over TLS. Run: blood test -k "ws origin"
+namespace blood_mqtt.broker
+
+/// The first byte of the status code a front end admitting `origins` answers an
+/// upgrade from `origin` with; 0 when there is no answer.
+fn upgrade_status(origins: [str], origin: str) -> u8
+    needs { std.sys.Net, std.tasks.Tasks, blood_mqtt.transport.OpenSsl }
+{
+    let status: u8 = 0u8
+    try {
+        let upstream = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move upstream)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let relay = std.sys.SocketAddr.localhost(std.sys.Net.local_port(upstream)?)
+        let port = std.sys.Net.local_port(listener)?
+        let none: Vec<blood_mqtt.transport.TlsContext> = Vec.new_linear()
+        let stop = std.tasks.CancelSource.new()
+        scope {
+            let server = fork { serve_front(listener, relay, Vec.view_linear(none), 4u64, origins, false, stop) }
+            status = ask(port, origin)
+            std.tasks.CancelSource.cancel(stop)
+            std.tasks.Task.join_ok(move server)
+        }
+        std.tasks.CancelSource.close(move stop)
+        Vec.drain_with(move none) { move context => blood_mqtt.transport.TlsContext.free(move context) }
+    } catch {
+        std.sys.IoError { path, kind } => { assert false }
+    }
+    status
+}
+
+fn ask(port: u16, origin: str) -> u8 needs { std.sys.Net } {
+    let status: u8 = 0u8
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let request = std.bytes.Bytes.new()
+        request.push_str("GET /mqtt HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n")
+        request.push_str("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n")
+        request.push_str("Sec-WebSocket-Protocol: mqtt\r\nOrigin: $origin\r\n\r\n")
+        let sent = 0u64
+        while sent < request.len() { sent = sent + std.sys.Net.send_from(fd, request, sent)? }
+        let answer = std.bytes.Bytes.new()
+        // "HTTP/1.1 " and the first digit.
+        while answer.len() < 10u64 {
+            if std.sys.Net.recv_upto(fd, mut answer, 256u64)? == 0u64 { break }
+        }
+        if answer.len() >= 10u64 { status = answer.view_of()[9u64] }
+    } catch {
+        std.sys.IoError { path, kind } => return 0u8,
+    }
+    status
+}
+
+@timeout(ms: 30000)
+test "ws origin: only a listed origin is upgraded once a list is configured" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, blood_mqtt.transport.OpenSsl } {
+        let listed: Vec<str> = ["https://app.example"]
+        let any: Vec<str> = Vec.new()
+        assert upgrade_status(listed.view_of(), "https://app.example") == 49u8
+        assert upgrade_status(listed.view_of(), "https://evil.example") == 52u8
+        assert upgrade_status(any.view_of(), "https://evil.example") == 49u8
+    }
+}
+
+/// A certificate for `localhost` in `dir/server.crt` and `.key`, signed by itself.
+fn make_cert(dir: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let args = "req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=localhost -keyout $dir/server.key -out $dir/server.crt"
+    let command = std.sys.command("openssl")
+    for arg in args.split(" ") { command.args.push(arg.clone()) }
+    let _output = std.sys.Process.run(command)?
+}
+
+/// Sends what `engine` has to say.
+fn flush_tls(fd: std.os.Fd, engine: blood_mqtt.transport.TlsEngine)
+    needs { std.sys.Net, blood_mqtt.transport.OpenSsl }
+    fails { std.sys.IoError }
+{
+    let wire = std.bytes.Bytes.new()
+    engine.drain(mut wire)
+    let sent = 0u64
+    while sent < wire.len() { sent = sent + std.sys.Net.send_from(fd, wire, sent)? }
+}
+
+/// The first digit of the status a secure WebSocket front end answers an upgrade
+/// from `origin` with, and the first byte of the frame a Ping then gets back.
+fn secure_upgrade(fd: std.os.Fd, engine: blood_mqtt.transport.TlsEngine, origin: str) -> (u8, u8)
+    needs { std.sys.Net, blood_mqtt.transport.OpenSsl }
+    fails { std.sys.IoError, blood_mqtt.transport.TlsError }
+{
+    let received = std.bytes.Bytes.new()
+    while engine.handshake()? != blood_mqtt.transport.TlsStep.Done {
+        flush_tls(fd, engine)?
+        received.clear()
+        if std.sys.Net.recv_upto(fd, mut received, 4096u64)? == 0u64 { return (0u8, 0u8) }
+        engine.feed(received.view_of())?
+    }
+    flush_tls(fd, engine)?
+    let request = "GET /mqtt HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: mqtt\r\nOrigin: $origin\r\n\r\n"
+    engine.write(std.bytes.of_str(request).view_of())?
+    // A Ping, masked with zeros.
+    engine.write([0x89u8, 0x80u8, 0u8, 0u8, 0u8, 0u8])?
+    flush_tls(fd, engine)?
+    let answer = std.bytes.Bytes.new()
+    loop {
+        let size = answer.len()
+        // The Pong is the two bytes after the blank line.
+        for i in 0u64..size {
+            if i + 5u64 < size && answer.view_of()[i] == 13u8 && answer.view_of()[i + 1u64] == 10u8
+                && answer.view_of()[i + 2u64] == 13u8 && answer.view_of()[i + 3u64] == 10u8
+            {
+                return (answer.view_of()[9u64], answer.view_of()[i + 4u64])
+            }
+        }
+        match engine.read(mut answer, 4096u64)? {
+            blood_mqtt.transport.TlsRead.Data { count } => {}
+            blood_mqtt.transport.TlsRead.Closed => break,
+            blood_mqtt.transport.TlsRead.NeedsInput => {
+                received.clear()
+                if std.sys.Net.recv_upto(fd, mut received, 4096u64)? == 0u64 { break }
+                engine.feed(received.view_of())?
+            }
+        }
+    }
+    // Refused: there is no Pong.
+    let status: u8 = if answer.len() > 9u64 { answer.view_of()[9u64] } else { 0u8 }
+    (status, 0u8)
+}
+
+fn ask_securely(port: u16, context: blood_mqtt.transport.TlsContext, origin: str) -> (u8, u8)
+    needs { std.sys.Net, blood_mqtt.transport.OpenSsl }
+{
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let engine = context.engine()?
+        defer engine.free()
+        secure_upgrade(fd, engine, origin)?
+    } catch {
+        std.sys.IoError { path, kind } => return (0u8, 0u8),
+        blood_mqtt.transport.TlsError.Config { .. }
+        | blood_mqtt.transport.TlsError.Load { .. }
+        | blood_mqtt.transport.TlsError.CertificateRejected { .. }
+        | blood_mqtt.transport.TlsError.Protocol { .. }
+        | blood_mqtt.transport.TlsError.Socket { .. }
+        | blood_mqtt.transport.TlsError.OutOfMemory => return (0u8, 0u8),
+    }
+}
+
+@timeout(ms: 30000)
+test "ws over tls: upgrade, ping and origin check" {
+    provide { std.sys.Host, std.tasks.PoolTasks, blood_mqtt.transport.OpenSsl } {
+        let temp = std.r#test.TempDir.with_prefix("wss")?
+        let dir = temp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        make_cert(dir)?
+
+        let serving = blood_mqtt.transport.TlsContext.new(
+            blood_mqtt.transport.TlsConfig.server("$dir/server.crt", "$dir/server.key"),
+        )?
+        let contexts: Vec<blood_mqtt.transport.TlsContext> = Vec.new_linear()
+        Vec.push_linear(mut contexts, move serving)
+        defer Vec.drain_with(move contexts) { move context => blood_mqtt.transport.TlsContext.free(move context) }
+        let trusting = blood_mqtt.transport.TlsContext.new(blood_mqtt.transport.TlsConfig {
+            ca_file: .Some("$dir/server.crt"), ..blood_mqtt.transport.TlsConfig.client("localhost")
+        })?
+        defer blood_mqtt.transport.TlsContext.free(move trusting)
+
+        let upstream = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move upstream)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let relay = std.sys.SocketAddr.localhost(std.sys.Net.local_port(upstream)?)
+        let port = std.sys.Net.local_port(listener)?
+        let listed: Vec<str> = ["https://app.example"]
+        let stop = std.tasks.CancelSource.new()
+        scope {
+            let server = fork {
+                serve_front(listener, relay, Vec.view_linear(contexts), 4u64, listed.view_of(), true, stop)
+            }
+            // 101 and a Pong; then 403.
+            let (admitted, pong) = ask_securely(port, trusting, "https://app.example")
+            let (refused, none) = ask_securely(port, trusting, "https://evil.example")
+            std.tasks.CancelSource.cancel(stop)
+            std.tasks.Task.join_ok(move server)
+            assert admitted == 49u8 && pong == 0x8Au8
+            assert refused == 52u8
+        }
+        std.tasks.CancelSource.close(move stop)
+    }
+}

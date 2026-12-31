@@ -49,11 +49,13 @@ fn retain_message(mut b: Broker, message: blood_mqtt.codec.Publish, expires_ns: 
         b.retained_at.insert(message.topic.clone(), b.retained.len())
         b.retained.push(Kept { message: message.clone(), expires_ns })
     }
+    journal_retained(mut b, message, expires_ns)
 }
 
 /// Removes the retained message at `i`; the last one takes its place.
 fn remove_retained(mut b: Broker, i: u64) {
     let topic = b.retained[i].message.topic.clone()
+    journal_unretained(mut b, topic)
     b.retained_bytes = b.retained_bytes - weight(b.retained[i].message)
     let _at = b.retained_at.remove(topic)
     let _gone = try Vec.swap_remove(mut b.retained, i)

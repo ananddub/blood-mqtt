@@ -48,7 +48,7 @@ pub struct ServerOptions {
 /// Ends connection `i` if it has been silent too long or cannot be flushed, frees
 /// a buffer it no longer needs, and files it for whichever comes next.
 fn check_client(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64, now: u64)
-    needs { std.sys.Net, std.sys.Poll }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs }
 {
     release_idle_buffer(mut l, i, now)
     let closing = l.clients[i].closing_ns
@@ -87,7 +87,7 @@ fn check_client(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64, now: u64)
 }
 
 /// Looks at the connections that have a deadline up.
-fn check_deadlines(mut l: Loop, broker: std.sync.Mutex<Broker>) needs { std.sys.Net, std.sys.Poll } {
+fn check_deadlines(mut l: Loop, broker: std.sync.Mutex<Broker>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     let now = std.perf.now_ns()
     l.due.clear()
     l.timers.take(now, mut l.due)
@@ -108,7 +108,7 @@ fn event_loop(
     broker: std.sync.Mutex<Broker>,
     options: ServerOptions,
     stop: std.tasks.CancelSource,
-) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Fs } {
     let events: Vec<std.sys.PollEvent> = Vec.new()
     let redeliver_ns = options.redeliver_every_ms * 1_000_000u64
     let checked_at = std.perf.now_ns()
@@ -144,6 +144,8 @@ fn event_loop(
             resume_listening(mut l, listener, options)
         }
         deliver_ready(mut l, broker)
+        // What nothing was written for: departures and expiry.
+        if l.journaling { commit(broker) }
     }
 }
 
@@ -155,7 +157,7 @@ pub fn serve(
     broker: std.sync.Mutex<Broker>,
     options: ServerOptions,
     stop: std.tasks.CancelSource,
-) needs { std.sys.Net, std.tasks.Tasks } {
+) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs } {
     provide { std.sys.Poll.Live } {
         try {
             std.sys.Net.set_nonblocking(listener, true)?
@@ -178,6 +180,7 @@ pub fn serve(
                 more: false,
                 timers: Timers.new(SLICE_NS),
                 due: Vec.new(),
+                journaling: broker.with { mut b => b.journaling() },
             }
             broker.with { mut b => b.watch(true) }
             resume_listening(mut l, listener, options)
@@ -187,8 +190,9 @@ pub fn serve(
                 leave(mut l, broker, last, false)
                 close_client(mut l, last)
             }
+            if l.journaling { commit(broker) }
             broker.with { mut b => b.watch(false) }
-            let Loop { poller, clients, at, sockets, outboxes, by_conn, listening, last_id, scratch, ready, shard, drained, wake, filling, more, timers, due } = move l
+            let Loop { poller, clients, at, sockets, outboxes, by_conn, listening, last_id, scratch, ready, shard, drained, wake, filling, more, timers, due, journaling } = move l
             Vec.drain_with(move sockets) { move socket => std.sys.Net.close_quiet(move socket) }
             Vec.drain_with(move outboxes) { move outbox => std.sync.Channel.release(move outbox) }
             std.sys.Poll.close(mut poller)?
@@ -240,8 +244,12 @@ struct Bridge {
     to_inner: Outflow,
     /// WebSocket input not yet taken apart into frames.
     raw: std.bytes.Bytes,
-    /// The TLS or WebSocket handshake is done.
+    /// Frames and answers still to be encrypted, on a secure WebSocket.
+    unsealed: std.bytes.Bytes,
+    /// The TLS handshake is done.
     open: bool,
+    /// The WebSocket upgrade is done.
+    upgraded: bool,
     /// When it began to close, or 0. Nothing more is taken from either side. It
     /// goes once both ways are written out and the broker has hung up.
     closing_ns: u64,
@@ -260,13 +268,17 @@ linear struct Front {
     at: std.Map<u64, u64>,
     outers: Vec<std.os.Fd>,
     inners: Vec<std.os.Fd>,
-    /// Empty on a WebSocket front end.
+    /// Empty on a plain WebSocket front end.
     engines: Vec<blood_mqtt.transport.TlsEngine>,
     last_id: u64,
     /// What one read brought.
     scratch: std.bytes.Bytes,
     /// The bridges closing, in the order they began to: the first is up first.
     closing: std.VecDeque<Closing>,
+    /// Clients speak WebSocket, over TLS if there are engines.
+    websocket: bool,
+    /// The browser origins a WebSocket front end admits; empty admits any.
+    origins: Vec<str>,
 }
 
 @derive(Copy)
@@ -296,7 +308,12 @@ fn front_tls_input(mut f: Front, i: u64) needs { blood_mqtt.transport.OpenSsl } 
         }
         let ended = false
         while f.bridges[i].open && !ended {
-            match engines[i].read(mut f.bridges[i].to_inner.bytes, BRIDGE_READ)? {
+            let read = if f.websocket {
+                engines[i].read(mut f.bridges[i].raw, BRIDGE_READ)?
+            } else {
+                engines[i].read(mut f.bridges[i].to_inner.bytes, BRIDGE_READ)?
+            }
+            match read {
                 blood_mqtt.transport.TlsRead.Data { count } => {}
                 blood_mqtt.transport.TlsRead.NeedsInput => break,
                 blood_mqtt.transport.TlsRead.Closed => { ended = true }
@@ -313,13 +330,38 @@ fn front_tls_input(mut f: Front, i: u64) needs { blood_mqtt.transport.OpenSsl } 
     }
     // Handshake replies, and the alert that says why it failed.
     engines[i].drain(mut f.bridges[i].to_outer.bytes)
-    if !sound { front_begin_close(mut f, i) }
+    // What came before a close still counts.
+    let upgrade_ended = f.websocket && front_ws_take(mut f, i)
+    if !sound || upgrade_ended { front_begin_close(mut f, i) }
 }
 
 /// Appends a frame for the client. False if the payload will not make one.
 fn front_frame(mut f: Front, i: u64, opcode: blood_mqtt.transport.WsOpcode, payload: [u8]) -> bool {
-    let made = try blood_mqtt.transport.ws_encode_frame(true, opcode, payload, .None, mut f.bridges[i].to_outer.bytes)
+    let made = if Vec.len_linear(f.engines) == 0u64 {
+        try blood_mqtt.transport.ws_encode_frame(true, opcode, payload, .None, mut f.bridges[i].to_outer.bytes)
+    } else {
+        try blood_mqtt.transport.ws_encode_frame(true, opcode, payload, .None, mut f.bridges[i].unsealed)
+    }
     made.is_ok()
+}
+
+/// Appends the text of an HTTP answer to the client.
+fn front_answer(mut f: Front, i: u64, text: str) {
+    if Vec.len_linear(f.engines) == 0u64 {
+        f.bridges[i].to_outer.bytes.push_str(text)
+    } else {
+        f.bridges[i].unsealed.push_str(text)
+    }
+}
+
+/// Encrypts what a secure WebSocket has to say. False if TLS would not take it.
+fn front_seal(mut f: Front, i: u64) -> bool needs { blood_mqtt.transport.OpenSsl } {
+    if f.bridges[i].unsealed.is_empty() { return true }
+    let engines = Vec.view_linear(f.engines)
+    let written = try engines[i].write(f.bridges[i].unsealed.view_of())
+    f.bridges[i].unsealed.clear()
+    engines[i].drain(mut f.bridges[i].to_outer.bytes)
+    written.is_ok()
 }
 
 /// Acts on one frame from the client. False when it ends the connection.
@@ -339,33 +381,37 @@ priv fn front_ws_frame(mut f: Front, i: u64, frame: blood_mqtt.transport.WsFrame
     }
 }
 
-/// The upgrade request, then frames. Binary payloads go on to the broker.
-fn front_ws_input(mut f: Front, i: u64) needs { blood_mqtt.transport.OpenSsl } {
-    f.bridges[i].raw.push_bytes(f.scratch.view_of())
+/// Takes apart what `raw` holds: the upgrade request, then frames. Binary
+/// payloads go on to the broker. True when the connection is to end; the answers
+/// are sealed by then.
+fn front_ws_take(mut f: Front, i: u64) -> bool needs { blood_mqtt.transport.OpenSsl } {
     let used = 0u64
     let ended = false
-    if !f.bridges[i].open {
+    if !f.bridges[i].upgraded {
         let answer: Option<u64> = try {
             match blood_mqtt.transport.ws_accept(f.bridges[i].raw.view_of())? {
                 blood_mqtt.transport.WsUpgrade.NeedMore => Option.None,
                 blood_mqtt.transport.WsUpgrade.Accepted { response, used: head } => {
-                    f.bridges[i].to_outer.bytes.push_str(response)
+                    if !f.origins.is_empty() {
+                        blood_mqtt.transport.check_ws_origin(f.bridges[i].raw.view_of(), f.origins.view_of())?
+                    }
+                    front_answer(mut f, i, response)
                     Option.Some(head)
                 }
             }
         } catch {
             error => {
-                f.bridges[i].to_outer.bytes.push_str(blood_mqtt.transport.ws_rejection(error))
+                front_answer(mut f, i, blood_mqtt.transport.ws_rejection(error))
                 ended = true
                 Option.None
             }
         }
         if answer is .Some(head) {
-            f.bridges[i].open = true
+            f.bridges[i].upgraded = true
             used = head
         }
     }
-    while f.bridges[i].open && !ended {
+    while f.bridges[i].upgraded && !ended {
         let end = f.bridges[i].raw.len()
         let decoded = try blood_mqtt.transport.ws_decode_frame(
             f.bridges[i].raw.view_of()[used..end], blood_mqtt.transport.WsRole.Server, WS_FRAME_LIMIT,
@@ -386,17 +432,18 @@ fn front_ws_input(mut f: Front, i: u64) needs { blood_mqtt.transport.OpenSsl } {
         rest.push_bytes(f.bridges[i].raw.view_of()[used..end])
         f.bridges[i].raw = move rest
     }
-    if ended { front_begin_close(mut f, i) }
+    if !front_seal(mut f, i) { ended = true }
+    ended
 }
 
 /// Bytes from the broker, on their way to the client.
 fn front_from_broker(mut f: Front, i: u64) needs { blood_mqtt.transport.OpenSsl } {
-    if Vec.len_linear(f.engines) == 0u64 {
+    if f.websocket {
         let opcode = blood_mqtt.transport.WsOpcode.Binary
         let scratch = std.mem.replace(mut f.scratch, std.bytes.Bytes.new())
         let framed = front_frame(mut f, i, opcode, scratch.view_of())
         f.scratch = move scratch
-        if !framed { front_begin_close(mut f, i) }
+        if !front_seal(mut f, i) || !framed { front_begin_close(mut f, i) }
         return
     }
     let engines = Vec.view_linear(f.engines)
@@ -438,7 +485,8 @@ fn front_read(mut f: Front, i: u64, inner: bool) needs { std.sys.Net, blood_mqtt
     } else if Vec.len_linear(f.engines) > 0u64 {
         front_tls_input(mut f, i)
     } else {
-        front_ws_input(mut f, i)
+        f.bridges[i].raw.push_bytes(f.scratch.view_of())
+        if front_ws_take(mut f, i) { front_begin_close(mut f, i) }
     }
 }
 
@@ -616,7 +664,9 @@ fn front_accept(
             to_outer: Outflow.new(),
             to_inner: Outflow.new(),
             raw: std.bytes.Bytes.new(),
+            unsealed: std.bytes.Bytes.new(),
             open: false,
+            upgraded: false,
             closing_ns: 0u64,
             inner_shut: false,
             inner_done: false,
@@ -670,12 +720,15 @@ fn front_cut_off(mut f: Front, now_ns: u64) needs { std.sys.Net, std.sys.Poll, b
 }
 
 /// Serves WebSocket clients on `listener`, or TLS ones when `tls` holds a server
-/// context, relaying each to the broker serving at `upstream`, until `stop`.
+/// context, or WebSocket over TLS when it does and `wss` is set, relaying each to
+/// the broker serving at `upstream`, until `stop`.
 pub fn serve_front(
     listener: std.os.Fd,
     upstream: std.sys.SocketAddr,
     tls: [blood_mqtt.transport.TlsContext],
     max_connections: u64,
+    ws_origins: [str],
+    wss: bool,
     stop: std.tasks.CancelSource,
 ) needs { std.sys.Net, std.tasks.Tasks, blood_mqtt.transport.OpenSsl } {
     provide { std.sys.Poll.Live } {
@@ -693,10 +746,12 @@ pub fn serve_front(
                 last_id: 0u64,
                 scratch: std.bytes.Bytes.with_capacity(BRIDGE_READ),
                 closing: std.VecDeque.new(),
+                websocket: tls.is_empty() || wss,
+                origins: ws_origins.to_vec(),
             }
             front_loop(mut f, listener, upstream, tls, max_connections, stop)
             while !f.bridges.is_empty() { front_close(mut f, f.bridges.len() - 1u64) }
-            let Front { poller: queue, bridges, at, outers, inners, engines, last_id, scratch, closing } = move f
+            let Front { poller: queue, bridges, at, outers, inners, engines, last_id, scratch, closing, websocket, origins } = move f
             Vec.drain_with(move outers) { move socket => std.sys.Net.close_quiet(move socket) }
             Vec.drain_with(move inners) { move socket => std.sys.Net.close_quiet(move socket) }
             Vec.drain_with(move engines) { move engine => engine.free() }

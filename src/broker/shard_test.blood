@@ -71,7 +71,7 @@ fn play_sharded(scenario: ShardScenario, port: u16) -> bool needs { std.sys.Net 
 }
 
 /// `against_server` for a sharded server.
-fn against_shards(config: ShardConfig, scenario: ShardScenario) needs { std.sys.Net, std.tasks.Tasks } {
+fn against_shards(config: ShardConfig, scenario: ShardScenario) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs } {
     try {
         let listeners = listen_shards(std.sys.SocketAddr.localhost(0u16), shard_count(config))?
         defer close_listeners(move listeners)
@@ -135,14 +135,14 @@ test "server shards: listeners share one port" {
 
 @timeout(ms: 30000)
 test "server shards: one publish reaches subscribers on every shard" {
-    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
         against_shards(ShardConfig { shards: 4u64 }, ShardScenario.FanOut { count: 48u64 })
     }
 }
 
 @timeout(ms: 30000)
 test "server shards: takeover closes the old connection across shards" {
-    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
         against_shards(ShardConfig { shards: 4u64 }, ShardScenario.TakeOver { times: 16u64 })
     }
 }

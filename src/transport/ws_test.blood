@@ -176,3 +176,57 @@ test "ws frame: unmasking is right for every tail length" {
         }
     }
 }
+
+/// An upgrade request with `headers`, each ending in CRLF, added.
+fn origin_request(headers: str) -> str {
+    "GET /mqtt HTTP/1.1\r\nHost: broker\r\n${headers}\r\n"
+}
+
+fn origin_error(request: str, allowed: [str]) -> Option<WsError> {
+    let result = try check_ws_origin(std.bytes.of_str(request).view_of(), allowed)
+    result.err()
+}
+
+test "ws origin: a listed origin passes, whatever its case" {
+    let allowed: [str; 2] = ["https://app.example", "http://localhost:3000"]
+    assert origin_error(origin_request("Origin: https://app.example\r\n"), allowed) is .None
+    assert origin_error(origin_request("ORIGIN:   HTTP://LocalHost:3000  \r\n"), allowed) is .None
+}
+
+test "ws origin: anything but a whole listed origin is refused" {
+    let allowed: [str; 1] = ["https://app.example"]
+    let refused: [str; 7] = [
+        "https://evil.example",
+        "http://app.example",
+        "https://app.example:8443",
+        "https://app.example.evil.example",
+        "https://app.example/",
+        "null",
+        "",
+    ]
+    for i in 0u64..7u64 {
+        let request = origin_request("Origin: ${refused[i]}\r\n")
+        assert origin_error(request, allowed) is .Some(.BadOrigin)
+    }
+}
+
+test "ws origin: a repeated header is refused" {
+    let allowed: [str; 1] = ["https://app.example"]
+    let request = origin_request("Origin: https://app.example\r\nOrigin: https://app.example\r\n")
+    assert origin_error(request, allowed) is .Some(.BadOrigin)
+}
+
+test "ws origin: no header passes, and an empty list refuses any origin" {
+    let none: Vec<str> = Vec.new()
+    assert origin_error(origin_request(""), none) is .None
+    assert origin_error(origin_request("Origin: https://app.example\r\n"), none) is .Some(.BadOrigin)
+}
+
+test "ws origin: an unfinished head does not pass" {
+    let allowed: [str; 1] = ["https://app.example"]
+    assert origin_error("GET /mqtt HTTP/1.1\r\nHost: broker\r\n", allowed) is .Some(.BadHead)
+}
+
+test "ws origin: the refusal is a 403" {
+    assert ws_rejection(WsError.BadOrigin).starts_with("HTTP/1.1 403 ")
+}

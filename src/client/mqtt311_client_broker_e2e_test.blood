@@ -57,7 +57,7 @@ fn port_of(listener: std.os.Fd) -> u16 needs { std.sys.Net } {
 /// Runs a broker on `port` while publishing `text`, and returns whether the
 /// subscriber behind `inbox` got it. The broker is gone when this returns.
 fn broker_round(listener: std.os.Fd, port: u16, inbox: std.sync.Channel<blood_mqtt.codec.Packet>, text: str) -> bool
-    needs { std.sys.Net, std.tasks.Tasks }
+    needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs }
 {
     let stop = std.tasks.CancelSource.new()
     let ok = scope {
@@ -74,7 +74,7 @@ fn broker_round(listener: std.os.Fd, port: u16, inbox: std.sync.Channel<blood_mq
 }
 
 test "mqtt 3.1.1: e2e: publish reaches a subscriber, also after a broker restart" {
-    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
         let listener = listen_on(0u16)
         let port = port_of(listener)
         let outbox: std.sync.Channel<Command> = std.sync.Channel.unbounded()
@@ -142,7 +142,7 @@ fn take_one_publish(listener: std.os.Fd, ack: bool) -> Vec<u8> needs { std.sys.N
 }
 
 test "mqtt 3.1.1: e2e: an unacknowledged publish is sent again on the next connection" {
-    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
         let listener = listen_on(0u16)
         defer std.sys.Net.close_quiet(move listener)
         let port = port_of(listener)
@@ -173,7 +173,7 @@ test "mqtt 3.1.1: e2e: an unacknowledged publish is sent again on the next conne
 }
 
 test "mqtt 3.1.1: e2e: gives up after max_attempts, keeping what was queued" {
-    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
         // A port that was just free: nothing listens on it.
         let listener = listen_on(0u16)
         let port = port_of(listener)

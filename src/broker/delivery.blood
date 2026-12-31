@@ -398,12 +398,14 @@ fn fill_window(mut b: Broker, i: u64) {
     while b.sessions[i].conn != 0u64 && b.sessions[i].inflight.len() < window_of(b, i) {
         let .Some(kept) = b.sessions[i].queued.pop_front() else { return }
         if expired(kept.expires_ns) {
+            journal_step(mut b, i, LOG_EXPIRED, 0u16)
             forget(mut b, i, weight(kept.message))
             continue
         }
         let Kept { message, expires_ns } = move kept
         let packet_id = take_packet_id(mut b, i)
         message.packet_id = packet_id
+        journal_step(mut b, i, LOG_ASSIGNED, packet_id)
         let packet = blood_mqtt.codec.Packet.Publish { publish: move message }
         b.sessions[i].inflight.push(Inflight {
             packet_id, packet, expires_ns, sent_at_ns: 0u64, due: true, sent: false,
@@ -510,6 +512,7 @@ fn discard(mut b: Broker, i: u64, j: u64) {
         blood_mqtt.codec.Packet.Publish { publish } => weight(publish),
         _ => 0u64,
     }
+    journal_step(mut b, i, LOG_DONE, b.sessions[i].inflight[j].packet_id)
     let _gone = Vec.try_remove(mut b.sessions[i].inflight, j)
     b.changed = true
     forget(mut b, i, size)
@@ -544,6 +547,7 @@ fn deliver(
         packet_id: 0u16,
         properties: message.properties.clone(),
     }
+    journal_queued(mut b, i, copy, expires_ns)
     b.sessions[i].queued.push_back(Kept { message: move copy, expires_ns })
     b.changed = true
     pump(mut b, i)
@@ -592,6 +596,7 @@ fn pubrec_received(mut b: Broker, i: u64, packet_id: u16, reason: u8) {
             b.sessions[i].inflight[j].expires_ns = 0u64
             b.sessions[i].inflight[j].due = true
             b.changed = true
+            journal_step(mut b, i, LOG_RELEASED, packet_id)
             forget(mut b, i, size)
         } else if qos == 0u8 {
             // A repeated PUBREC is answered again.

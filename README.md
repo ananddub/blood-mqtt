@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>A small, fast MQTT 3.1.1 and 5.0 broker and client library written in Blood.</strong><br/>
-  1.2 MB binary · ~1.25 MiB idle in Docker · 2.89M msg/s fan-out in Docker (94 MiB peak RAM)
+  1.3 MB binary · ~1.25 MiB idle in Docker · 2.89M msg/s fan-out in Docker (94 MiB peak RAM)
 </p>
 
 ---
@@ -15,11 +15,12 @@
 
 - **Protocol:** MQTT 3.1.1 and 5.0 with QoS 0, 1 and 2, retained messages, wills,
   session expiry, shared subscriptions and 5.0 topic aliases.
-- **Persistence:** optional disk snapshot of retained messages and sessions
-  (`--data-dir`).
-- **Transports:** TCP, TLS, mutual TLS and WebSocket.
-- **Control:** username and password login, topic ACL, per-connection publish
-  rate limiting and connection limits.
+- **Persistence:** optional crash-safe storage of retained messages and sessions:
+  a write-ahead log and atomic snapshots (`--data-dir`).
+- **Transports:** TCP, TLS, mutual TLS, WebSocket and secure WebSocket (`wss://`).
+- **Control:** username and password login (passwords plain or salted SHA-256),
+  topic ACL, WebSocket origin checking, per-connection publish rate limiting and
+  connection limits.
 - **Operations:** Prometheus `GET /metrics`, one event loop by default or one per
   CPU (`--shards 0`), and a container image with no shell or package manager.
 
@@ -31,12 +32,13 @@
 | Idle memory in Docker (`docker stats`) | **1.25 MiB** |
 | Peak memory in Docker under 10M fan-out | **93.94 MiB** |
 | Idle resident set (`VmRSS`, native) | ~4.33 MiB |
-| Binary (`--release --lto full`) | 1.2 MB |
+| Binary (`--release --lto full`) | 1.3 MB |
 | Container image | 15.5 MB |
 
 Idle figures are for one event loop with no clients. `docker stats` counts the
 memory charged to the container; the resident set also includes shared library
-pages.
+pages. The Docker and resident-set figures were measured before the persistence
+log, hashed passwords and origin check were added.
 
 ### Benchmark method
 
@@ -95,9 +97,12 @@ send no username, so they cannot connect to a broker started with `--users`.
 | `--max-connections <n>` | 1,024,000 | Connections and sessions allowed |
 | `--shards <n>` | 1 | Event loops; `0` is one per CPU |
 | `--data-dir <dir>` | off | Keep retained messages and sessions across restarts |
-| `--no-plain` | off | No plain TCP listener; needs `--ws-port` or TLS |
+| `--wal-sync <mode>` | batch | When the log is synced: `batch` or `always`; needs `--data-dir` |
+| `--no-plain` | off | No plain TCP listener; needs `--ws-port` or `--tls-cert` |
 | `--metrics-port <port>` | off | Prometheus `GET /metrics` |
 | `--ws-port <port>` | off | MQTT over WebSocket |
+| `--wss-port <port>` | off | MQTT over WebSocket over TLS; needs `--tls-cert` |
+| `--ws-origin <list>` | any | Browser origins the WebSocket listeners admit, comma-separated |
 | `--tls-cert <file>`, `--tls-key <file>` | off | TLS listener; give both |
 | `--tls-ca <file>` | off | Require client certificates (mutual TLS) |
 | `--tls-port <port>` | 8883 | Port of the TLS listener |
@@ -116,24 +121,66 @@ connection unencrypted, so use TLS beyond a network you trust.
     ./blood_mqtt --users users.txt
 
 With `--users`, a client must give a listed name and its password. The name ends
-at the first `:`; the rest of the line is the password. Passwords are stored in
-plain text, so restrict who can read the file. A bad line, or a file naming
-nobody, stops the broker from starting. The file is read at start.
+at the first `:`; the rest of the line is the password, or a record of it:
+
+    sensor:sha256$<salt>$<hex>
+
+`<hex>` is the lowercase SHA-256 of the salt followed by the password. The salt
+is any non-empty text without `$`; use a random one for each user:
+
+    salt=$(openssl rand -hex 16)
+    read -rs password
+    hex=$(printf '%s' "$salt$password" | sha256sum | cut -d' ' -f1)
+    echo "sensor:sha256\$$salt\$$hex"
+
+A record keeps the password out of the file, but SHA-256 is fast to guess
+against, so weak passwords stay weak and the file should still be readable by
+the broker alone. Plain passwords are accepted too and are hashed as they are
+loaded. A bad line or record, or a file naming nobody, stops the broker from
+starting. The file is read at start.
 
 ### Persistence
 
     ./blood_mqtt --data-dir ./data
 
-On start the broker loads `blood-mqtt.snapshot` from the directory, and on
-Ctrl+C or SIGTERM it saves it. Saved are retained messages and the sessions that
-outlive their connection, with their subscriptions, queued and unacknowledged
-messages and delayed wills. Message and session expiry keep running while the
-broker is down.
+Kept are retained messages and the sessions that outlive their connection, with
+their subscriptions, queued and unacknowledged QoS 1 and 2 messages and delayed
+wills. Message and session expiry keep running while the broker is down.
 
-It is a snapshot, not a journal: after a crash, `SIGKILL` or power loss, what
-changed since the last clean shutdown is lost. A damaged snapshot stops the
-broker from starting rather than being overwritten. Run one broker per
-directory.
+The directory holds two files:
+
+- `blood-mqtt.snapshot`, the whole state. It is replaced atomically: a synced
+  temporary file is renamed over it.
+- `wal.log`, the changes since that snapshot. Records are appended and synced
+  (`fsync`) before the replies they lead to are written to a client.
+
+On start the broker loads the snapshot, replays the log and writes both anew, so
+what was recorded survives a crash, `SIGKILL` or power loss. The log is also
+folded into a new snapshot when it passes 8 MiB and twice the snapshot's size,
+and on Ctrl+C or SIGTERM.
+
+- A record cut short by a crash ends the replay; it and anything after it are
+  dropped. A damaged snapshot stops the broker from starting rather than being
+  overwritten.
+- If appending or syncing fails (a full disk, say), replies are still sent and
+  the broker tries to write a whole snapshot instead. Until that succeeds, new
+  changes are not on disk.
+- After a crash, messages a client had not acknowledged are sent again as
+  duplicates, and a client that was connected has its whole session expiry
+  interval from the restart. The will of a client that was connected is not sent.
+- Syncing costs time, and the sync is made under the broker's lock, so it delays
+  other clients too. `--wal-sync batch`, the default, holds replies to the end of
+  the event loop's turn and syncs once for all the connections read in it (group
+  commit). `--wal-sync always` syncs after each connection's packets are
+  handled, which answers a lone client a little sooner and costs more syncs under
+  load. Neither sends a reply before its sync has been tried. On an NVMe disk,
+  64 publishers each waiting for every QoS 1 acknowledgement got about 20,000
+  acknowledgements a second with `batch` and 800 with `always` on one event loop.
+  With four shards the gain was much smaller (about 1,400 against 800), as they
+  wait on each other's syncs. A lone publisher gains nothing: about 1.4 ms a
+  message either way.
+
+Run one broker per directory.
 
 ### Shared subscriptions
 
@@ -155,7 +202,7 @@ what it sends.
 ### Shutdown
 
 Ctrl+C or SIGTERM closes every connection, which publishes their wills, then
-saves the snapshot.
+saves a new snapshot and empties the log.
 
 ### QoS 2
 
@@ -176,12 +223,26 @@ A certificate does not name the MQTT user: authentication is still `--users`.
 ### WebSocket
 
     ./blood_mqtt --ws-port 8083               # ws://127.0.0.1:8083
+    ./blood_mqtt --tls-cert server.crt --tls-key server.key --wss-port 8084
 
 Clients must ask for the `mqtt` subprotocol and send binary frames. Any path is
-accepted. `Origin` is not checked, so with no users configured, a web page open
-in a browser that can reach the listener can connect. There is no `wss://` listener.
+accepted.
 
-TLS and WebSocket clients are relayed to the plain listener over loopback, so
+`--wss-port` serves the same over TLS, with the certificate of the TLS listener,
+which stays open on `--tls-port`. With `--tls-ca`, both require a client
+certificate.
+
+By default `Origin` is not checked, so with no users configured, a web page open
+in a browser that can reach the listener can connect. `--ws-origin` admits only
+the listed pages and answers any other origin with `403 Forbidden`:
+
+    ./blood_mqtt --ws-port 8083 --ws-origin https://app.example,http://localhost:3000
+
+Write each origin as a browser does: scheme, host and any non-default port, with
+no path, trailing slash or wildcard. A request without `Origin` is admitted, as
+only browsers are bound to send it; the check is not a substitute for `--users`.
+
+TLS and WebSocket (`ws://` and `wss://`) clients are relayed to the plain listener over loopback, so
 each takes two more descriptors and the broker does not see their address.
 
 With `--no-plain` that listener is still needed for the relay: it moves to
@@ -260,7 +321,7 @@ only by tests here) and keeps the decoder's `Reader` move-only.
 
     src/main.blood, demo.blood   the command line
     src/broker/                  state, routing, delivery, event loops, front ends,
-                                 snapshots and the users and ACL files
+                                 persistence and the users and ACL files
     src/client/                  one session (reader, writer, keep-alive) and reconnect
     src/session/                 the client's QoS bookkeeping
     src/codec/                   packets to bytes and back
@@ -285,7 +346,7 @@ version. `*_helpers_test.blood` holds shared test code.
 - The connection limit reserves nothing: memory grows with the clients there
   are. Each idle one costs about 7 KiB, so a million need several GiB.
 - Each connection needs a file descriptor: raise `ulimit -n` (and the kernel's
-  `fs.nr_open`) for large counts. TLS and WebSocket clients need three each, and
+  `fs.nr_open`) for large counts. TLS and WebSocket clients, secure or not, need three each, and
   their loopback relay is bounded by the ephemeral port range, about 28,000.
 - Deadlines are kept in time buckets, so idle clients are not scanned. A million
   has not been tried.

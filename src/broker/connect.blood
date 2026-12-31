@@ -134,6 +134,7 @@ pub fn Broker.connect_as(
     // Back in time: the delayed will is not sent.
     b.sessions[i].pending_will = .None
     resume_delivery(mut b, i)
+    journal_session(mut b, i)
     .Some(conn)
 }
 
@@ -210,6 +211,7 @@ fn open_session(mut b: Broker, key: u64, move client_id: str, move owner: Option
         armed: 0u64,
         aliases: std.Map.new(),
         may_write: std.Map.new(),
+        journaled: false,
     })
 }
 
@@ -268,6 +270,7 @@ fn end_connection(mut b: Broker, conn: u64) {
             remove_session(mut b, i)
         } else {
             arm_away(mut b, i)
+            journal_session(mut b, i)
         }
     }
 }
@@ -329,6 +332,7 @@ fn lapse(mut b: Broker, i: u64, now_ns: u64) {
         let key = b.sessions[i].key
         let will = b.sessions[i].pending_will.clone()
         b.sessions[i].pending_will = .None
+        journal_session(mut b, i)
         if will is .Some(w) { publish_will(mut b, w) }
         let .Some(at) = session_keyed(b, key) else { return }
         arm_away(mut b, at)

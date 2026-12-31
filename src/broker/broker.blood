@@ -6,7 +6,7 @@
 //   target_cache.blood  where the latest topics went
 //   connect.blood    CONNECT, takeover, disconnect, wills and expiry
 //   publish.blood    routing a message to its subscribers, and retaining it
-//   persist.blood    snapshots on disk; users_file.blood reads passwords
+//   persist.blood    snapshots and the log on disk; users_file.blood reads passwords
 //   delivery.blood   queueing bytes for a connection, batching and QoS 1
 //   handle.blood     acting on the packets of a connected client
 //
@@ -24,7 +24,8 @@
 // use topic aliases, and `$share/..` subscriptions are offered; subscription
 // identifiers and enhanced authentication are not.
 //
-// Sessions and retained messages live in memory; `persist.blood` snapshots them.
+// Sessions and retained messages live in memory; `persist.blood` keeps them on
+// disk.
 namespace blood_mqtt.broker
 
 /// 5.0 reason codes the codec does not name.
@@ -93,6 +94,8 @@ struct Session {
     aliases: std.Map<u16, str>,
     /// Topics this connection has published to, and whether the rules let it.
     may_write: std.Map<str, bool>,
+    /// The log knows this session, so changes to it are recorded.
+    journaled: bool,
 }
 
 /// What one event loop has to write. A broker that is not sharded has one.
@@ -168,6 +171,9 @@ pub linear struct Broker {
     priv stalled: std.Map<u64, bool>,
     /// Something a snapshot holds has changed since the last one.
     priv changed: bool,
+    /// Of the last snapshot written or restored.
+    priv generation: u64,
+    priv journal: Journal,
 }
 
 /// What happened to one published message.
@@ -259,13 +265,15 @@ pub fn Broker.new(move config: Config) -> Broker {
         timers: Timers.new(TIMER_TICK_NS),
         stalled: std.Map.new(),
         changed: false,
+        generation: 0u64,
+        journal: Journal.off(),
     }
 }
 
 /// Releases every connection's sink.
 pub fn Broker.close(move b: Broker) {
     b.publish_metrics()
-    let Broker { config, sessions, links, link_at, session_at, key_on, name_at, router, targets, retained, retained_at, retained_bytes, qos1_bytes, last_number, batching, pending, pending_index, watched, outbound, joining, held, flaps, tally, held_total, metrics, chunk_hint, timers, stalled, changed } = move b
+    let Broker { config, sessions, links, link_at, session_at, key_on, name_at, router, targets, retained, retained_at, retained_bytes, qos1_bytes, last_number, batching, pending, pending_index, watched, outbound, joining, held, flaps, tally, held_total, metrics, chunk_hint, timers, stalled, changed, generation, journal } = move b
     Vec.drain_with(move links) { move link => release_link(move link) }
     std.sync.Shared.release(move metrics)
 }
@@ -327,6 +335,7 @@ fn drop_link(mut b: Broker, conn: u64) {
 
 fn remove_session(mut b: Broker, i: u64) {
     b.changed = true
+    journal_gone(mut b, i)
     let key = b.sessions[i].key
     let conn = b.sessions[i].conn
     b.qos1_bytes = b.qos1_bytes - b.sessions[i].bytes

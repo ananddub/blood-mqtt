@@ -4,8 +4,18 @@
 //     ann:s3cret
 //
 // The name ends at the first `:`; the password is the rest of the line, spaces
-// and further colons included. Passwords are stored as written, so keep the file
-// readable by the broker alone.
+// and further colons included.
+//
+// In place of a password the line may hold `pbkdf2$<iterations>$<salt>$<hex>`,
+// the lowercase 32-byte PBKDF2-HMAC-SHA-256 of the password:
+//
+//     python3 -c 'import getpass, hashlib, secrets; s = secrets.token_hex(16); print(f"pbkdf2$100000${s}$" + hashlib.pbkdf2_hmac("sha256", getpass.getpass().encode(), s.encode(), 100000).hex())'
+//
+// The older `sha256$<salt>$<hex>`, the SHA-256 of the salt followed by the
+// password, is still read, but is far quicker to guess from.
+//
+// A plain password is hashed as it is loaded and only the hash is kept, but it
+// is still in the file, so keep the file readable by the broker alone.
 namespace blood_mqtt.broker
 
 /// The users `text` holds, for `Config.users`. `Malformed.at` is the number of
@@ -27,8 +37,17 @@ pub fn parse_users(text: str) -> Vec<User> fails { std.Malformed } {
         let secret: str = parts[1u64].clone()
         for i in 2u64..parts.len() { secret = "$secret:${parts[i]}" }
         if secret.is_empty() { fail std.Malformed { at: n + 1u64 } }
-        let password: Vec<u8> = Vec.new()
-        for i in 0u64..secret.len() { password.push(secret.byte(i)) }
+        let bytes = std.bytes.of_str(secret)
+        let password: Vec<u8> = if secret.starts_with(PBKDF2_PREFIX) || secret.starts_with(SHA256_PREFIX) {
+            // A mistyped record is refused, not taken as a plain password.
+            if parse_record(bytes.view_of()).is_none() { fail std.Malformed { at: n + 1u64 } }
+            move bytes
+        } else {
+            // The salt comes from the name: loading has no source of randomness,
+            // and this hash never leaves memory.
+            let digest = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(name).view_of()))
+            hash_password(digest[0u64..32u64].clone(), bytes.view_of())
+        }
         seen.insert(name.clone(), true)
         users.push(User { name, password })
     }

@@ -9,8 +9,18 @@
 // Broker flags (`blood run -- help` lists them) add event loops, a Prometheus
 // endpoint, WebSocket and TLS listeners. `broker` may be left out before them.
 //
-// Without `--users` anyone who can reach the broker may connect. Ctrl-C or
-// SIGTERM closes every connection and, with `--data-dir`, saves a snapshot.
+// Without `--users` anyone who can reach the broker may connect. A password in
+// that file may be plain or a `sha256$<salt>$<hex>` record. `--ws-origin` lists
+// the web pages whose browsers `--ws-port` and `--wss-port` (WebSocket over TLS)
+// admit.
+//
+// With `--data-dir`, changes to retained messages and lasting sessions are
+// appended to `wal.log` and synced before replies go out (once a turn of the
+// event loop, or with `--wal-sync always` after each connection's read), and
+// replayed after a
+// crash onto the snapshot, which is replaced atomically. Ctrl-C or SIGTERM
+// closes every connection and saves a new snapshot.
+//
 // Every listener is on 127.0.0.1 unless `--bind` names another address. External
 // clients may speak MQTT 3.1.1 or 5.0, with QoS 0, 1 or 2.
 namespace blood_mqtt
@@ -34,11 +44,14 @@ broker flags:
   --rate-limit <n>       PUBLISH packets a second per connection
   --users <file>         require a login; one username:password to a line
   --data-dir <dir>       keep retained messages and sessions across restarts
+  --wal-sync <mode>      when the log is synced: batch (default) or always
   --no-plain             no plain TCP listener; needs --ws-port or --tls-cert
   --max-connections <n>  connections and sessions allowed (default 1024000)
   --shards <n>           event loops; 0 is one per CPU (default 1)
   --metrics-port <port>  Prometheus GET /metrics
   --ws-port <port>       MQTT over WebSocket
+  --wss-port <port>      MQTT over WebSocket over TLS; needs --tls-cert
+  --ws-origin <list>     browser origins the WebSocket ports admit, comma-separated
   --tls-cert <file>      certificate chain (PEM); with --tls-key, serves TLS
   --tls-key <file>       its private key (PEM, not encrypted)
   --tls-ca <file>        require client certificates signed by this CA (mTLS)
@@ -53,6 +66,7 @@ struct BrokerArgs {
     metrics_port: Option<u16>,
     ws_port: Option<u16>,
     tls_port: Option<u16>,
+    wss_port: Option<u16>,
     cert: Option<str>,
     key: Option<str>,
     ca: Option<str>,
@@ -63,10 +77,15 @@ struct BrokerArgs {
     users_file: Option<str>,
     data_dir: Option<str>,
     no_plain: bool,
+    /// `--wal-sync`: true for `batch`, false for `always`; only with `data_dir`.
+    wal_batch: Option<bool>,
+    /// The browser origins the WebSocket listener admits; empty admits any.
+    ws_origins: Vec<str>,
 }
+
 /// Runs an open broker (`blood_mqtt.broker`, default `Config`) on `listener`
 /// until `stop` is cancelled. Its sessions and retained messages end with it.
-pub fn serve(listener: std.os.Fd, stop: std.tasks.CancelSource) needs { std.sys.Net, std.tasks.Tasks } {
+pub fn serve(listener: std.os.Fd, stop: std.tasks.CancelSource) needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks } {
     let broker = std.sync.Mutex.new(blood_mqtt.broker.Broker.new(blood_mqtt.broker.Config {
         max_sessions: blood_mqtt.broker.MAX_CONNECTIONS,
     }))
@@ -114,6 +133,7 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
         metrics_port: .None,
         ws_port: .None,
         tls_port: .None,
+        wss_port: .None,
         cert: .None,
         key: .None,
         ca: .None,
@@ -123,6 +143,8 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
         users_file: .None,
         data_dir: .None,
         no_plain: false,
+        wal_batch: .None,
+        ws_origins: Vec.new(),
     }
     let i = first
     if i < args.len() && !args[i].starts_with("--") {
@@ -152,6 +174,10 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
             found.users_file = .Some(text_at(args, value)?)
         } else if flag == "--data-dir" {
             found.data_dir = .Some(text_at(args, value)?)
+        } else if flag == "--wal-sync" {
+            let mode = text_at(args, value)?
+            if mode != "batch" && mode != "always" { fail std.Malformed { at: value } }
+            found.wal_batch = .Some(mode == "batch")
         } else if flag == "--rate-limit" {
             found.publish_rate = number_at(args, value, 1_000_000_000u64)?
             if found.publish_rate == 0u64 { fail std.Malformed { at: value } }
@@ -163,6 +189,16 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
         } else if flag == "--ws-port" {
             let _checked = text_at(args, value)?
             found.ws_port = .Some(port_at(args, value)?)
+        } else if flag == "--wss-port" {
+            let _checked = text_at(args, value)?
+            found.wss_port = .Some(port_at(args, value)?)
+        } else if flag == "--ws-origin" {
+            for entry in text_at(args, value)?.split(",") {
+                let origin = entry.trim()
+                // A browser writes no trailing slash, so one would never match.
+                if origin.is_empty() || origin.ends_with("/") { fail std.Malformed { at: value } }
+                found.ws_origins.push(origin.clone())
+            }
         } else if flag == "--tls-port" {
             let _checked = text_at(args, value)?
             found.tls_port = .Some(port_at(args, value)?)
@@ -179,9 +215,13 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
     }
     // Half of TLS would leave a port the caller believes is protected unserved.
     let tls = found.cert.is_some()
-    if found.key.is_some() != tls || (!tls && (found.ca.is_some() || found.tls_port.is_some())) {
+    if found.key.is_some() != tls || (!tls && (found.ca.is_some() || found.tls_port.is_some() || found.wss_port.is_some())) {
         fail std.Malformed { at: args.len() }
     }
+    // There is no log without a directory.
+    if found.wal_batch.is_some() && found.data_dir.is_none() { fail std.Malformed { at: args.len() } }
+    // There would be nothing to check.
+    if !found.ws_origins.is_empty() && found.ws_port.is_none() && found.wss_port.is_none() { fail std.Malformed { at: args.len() } }
     // With neither front end, nobody could connect at all.
     if found.no_plain && !tls && found.ws_port.is_none() { fail std.Malformed { at: args.len() } }
     found
@@ -297,7 +337,7 @@ enum DataError {
     Unwritable,
 }
 
-/// Loads the snapshot at `path`, then writes it back, so that a directory that
+/// Loads the snapshot at `path` and the log beside it, then writes them anew, so that a directory that
 /// cannot be written is found out now and not at shutdown.
 fn open_data(mut broker: blood_mqtt.broker.Broker, dir: str, path: str)
     needs { std.sys.Fs, std.sys.Clock }
@@ -372,6 +412,8 @@ fn run_broker(asked: BrokerArgs)
     defer blood_mqtt.broker.close_listeners(move websocket)
     let secured = optional_listener(asked.bind, if asked.cert.is_some() { .Some(tls_port) } else { .None })?
     defer blood_mqtt.broker.close_listeners(move secured)
+    let secure_websocket = optional_listener(asked.bind, asked.wss_port)?
+    defer blood_mqtt.broker.close_listeners(move secure_websocket)
 
     // Read before the broker exists, so that a bad file leaves nothing to close.
     let acl = access_rules(asked.acl_file)?
@@ -390,6 +432,7 @@ fn run_broker(asked: BrokerArgs)
             state.close()
             fail error
         }
+        state.sync_in_batches(asked.wal_batch ?? true)
     }
     let broker = std.sync.Mutex.new(move state)
     let metrics = broker.with { b => b.metrics() }
@@ -398,10 +441,9 @@ fn run_broker(asked: BrokerArgs)
     if asked.data_dir.is_some() { say("data in $snapshot") }
     if asked.metrics_port is .Some(port) { say("metrics on http://$host:$port/metrics") }
     if asked.ws_port is .Some(port) { say("WebSocket on ws://$host:$port") }
-    if asked.cert.is_some() {
-        let clients: str = if asked.ca.is_some() { ", client certificates required" } else { "" }
-        say("TLS on $host:$tls_port$clients")
-    }
+    let clients: str = if asked.ca.is_some() { ", client certificates required" } else { "" }
+    if asked.cert.is_some() { say("TLS on $host:$tls_port$clients") }
+    if asked.wss_port is .Some(port) { say("secure WebSocket on wss://$host:$port$clients") }
 
     // Cancelled by the signal watcher, which ends every loop below.
     let stop = std.tasks.CancelSource.new()
@@ -417,7 +459,7 @@ fn run_broker(asked: BrokerArgs)
             Vec.push_linear(mut beside, fork {
                 blood_mqtt.broker.serve_front(
                     Vec.view_linear(websocket)[0u64], upstream, Vec.view_linear(none),
-                    asked.max_connections, stop,
+                    asked.max_connections, asked.ws_origins.view_of(), false, stop,
                 )
             })
         }
@@ -425,7 +467,15 @@ fn run_broker(asked: BrokerArgs)
             Vec.push_linear(mut beside, fork {
                 blood_mqtt.broker.serve_front(
                     Vec.view_linear(secured)[0u64], upstream, Vec.view_linear(contexts),
-                    asked.max_connections, stop,
+                    asked.max_connections, asked.ws_origins.view_of(), false, stop,
+                )
+            })
+        }
+        if Vec.len_linear(secure_websocket) > 0u64 {
+            Vec.push_linear(mut beside, fork {
+                blood_mqtt.broker.serve_front(
+                    Vec.view_linear(secure_websocket)[0u64], upstream, Vec.view_linear(contexts),
+                    asked.max_connections, asked.ws_origins.view_of(), true, stop,
                 )
             })
         }
@@ -488,7 +538,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
                     let bad = args[at].clone()
                     std.sys.Stdio.eprintln("bad argument: $bad")
                 } else {
-                    std.sys.Stdio.eprintln("a flag is missing: check the values, the --tls-* flags and --no-plain")
+                    std.sys.Stdio.eprintln("a flag is missing: check the values, the --tls-* flags, --no-plain, --wal-sync and --ws-origin")
                 }
                 std.sys.Stdio.eprintln(USAGE)
                 1u8
@@ -567,5 +617,39 @@ test "broker flags: --users, --data-dir and --no-plain" {
     assert found.no_plain && found.users_file.is_some() && found.data_dir.is_some()
     let alone: Vec<str> = ["--no-plain"]
     let refused = try { let _found = broker_args(alone.view_of(), 0u64)?; false } catch { std.Malformed { at } => at == 1u64 }
+    assert refused
+}
+
+test "broker flags: --wal-sync is batch or always, and needs --data-dir" {
+    let asked: Vec<str> = ["--data-dir", "d", "--wal-sync", "always"]
+    assert broker_args(asked.view_of(), 0u64)?.wal_batch == .Some(false)
+    let other: Vec<str> = ["--data-dir", "d", "--wal-sync", "never"]
+    let refused = try { let _found = broker_args(other.view_of(), 0u64)?; false } catch { std.Malformed { at } => at == 3u64 }
+    assert refused
+    let alone: Vec<str> = ["--wal-sync", "batch"]
+    let refused = try { let _found = broker_args(alone.view_of(), 0u64)?; false } catch { std.Malformed { at } => at == 2u64 }
+    assert refused
+}
+
+test "broker flags: --wss-port needs TLS and takes --ws-origin" {
+    let asked: Vec<str> = ["--tls-cert", "c", "--tls-key", "k", "--wss-port", "8084", "--ws-origin", "https://a.example"]
+    let found = broker_args(asked.view_of(), 0u64)?
+    assert found.wss_port == .Some(8084u16) && found.ws_origins.len() == 1u64
+    let bare: Vec<str> = ["--wss-port", "8084"]
+    let refused = try { let _found = broker_args(bare.view_of(), 0u64)?; false } catch { std.Malformed { at } => at == 2u64 }
+    assert refused
+}
+
+test "broker flags: --ws-origin takes a list and needs --ws-port" {
+    let asked: Vec<str> = ["--ws-port", "8083", "--ws-origin", "https://a.example, http://localhost:3000"]
+    let found = broker_args(asked.view_of(), 0u64)?
+    assert found.ws_origins.len() == 2u64 && found.ws_origins[1u64] == "http://localhost:3000"
+    for bad in ["https://a.example/", "https://a.example,,https://b.example"] {
+        let args: Vec<str> = ["--ws-port", "8083", "--ws-origin", bad.clone()]
+        let refused = try { let _found = broker_args(args.view_of(), 0u64)?; false } catch { std.Malformed { at } => at == 3u64 }
+        assert refused
+    }
+    let alone: Vec<str> = ["--ws-origin", "https://a.example"]
+    let refused = try { let _found = broker_args(alone.view_of(), 0u64)?; false } catch { std.Malformed { at } => at == 2u64 }
     assert refused
 }
