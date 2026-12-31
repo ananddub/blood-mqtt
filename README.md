@@ -79,7 +79,7 @@ must be made so. `docker stop` shuts the broker down cleanly.
 ## Run
 
     blood build --release
-    ./blood_mqtt                              # broker on 127.0.0.1:1883
+    ./blood_mqtt                              # broker on 0.0.0.0:1883
     ./blood_mqtt broker 1884                  # broker on another port
     ./blood_mqtt sub 'sensors/#'              # print messages, reconnecting
     ./blood_mqtt pub sensors/temp 21.5        # publish once at QoS 1
@@ -94,7 +94,7 @@ send no username, so they cannot connect to a broker started with `--users`.
 
 | Flag | Default | Effect |
 |---|---|---|
-| `--bind <ip>` | 127.0.0.1 | IPv4 or IPv6 address every listener is on |
+| `--bind <ip>` | 0.0.0.0 | IPv4 or IPv6 address every listener is on |
 | `--users <file>` | off | Require a username and password, see below |
 | `--acl <file>` | off | Topic access rules, see below |
 | `--rate-limit <n>` | off | `PUBLISH` packets a second per connection |
@@ -116,7 +116,8 @@ send no username, so they cannot connect to a broker started with `--users`.
 | `--tls-port <port>` | 8883 | Port of the TLS listener |
 
 The plain TCP listener stays open unless `--no-plain` is given. Every listener,
-metrics included, is on the `--bind` address. Without `--users` anyone who can
+metrics included, is on the `--bind` address, by default every IPv4 interface;
+use `--bind 127.0.0.1` to keep them local. Without `--users` anyone who can
 reach a listener may connect. Passwords cross a plain TCP or WebSocket
 connection unencrypted, so use TLS beyond a network you trust.
 
@@ -453,7 +454,7 @@ version. `*_helpers_test.blood` holds shared test code.
 ## Defaults & Resource Limits
 
 - **Persistence:** Sessions and retained messages stay in memory by default; pass `--data-dir <dir>` to persist via WAL (`wal.log`) and atomic snapshots.
-- **Access:** Binds to `127.0.0.1` by default (use `--bind` to expose externally) and allows unauthenticated connections unless `--users` or `--acl` is configured.
+- **Access:** Binds to `0.0.0.0` by default (use `--bind 127.0.0.1` to keep it local) and allows unauthenticated connections unless `--users` or `--acl` is configured.
 - **Capacity Defaults:** `1,024,000` connections and sessions, `1 MiB` max packet size, `128` queued writes per connection, `32` unacknowledged and `1,000` queued QoS 1/2 messages per session (`8 MiB` per session, `256 MiB` global), and `1,000` retained messages (`64 MiB`). Configurable via `ServerOptions` and `Config`.
 - **Memory & Event Loop:** Connection slots are allocated dynamically (~7 KiB per idle plain TCP connection; TLS/WS connections also hold session state on the connection's event loop, with backpressure pausing reads above `2 MiB` outbound). Deadlines use O(1) time buckets, and `--shards 0` scales event loops across all CPU cores.
 
