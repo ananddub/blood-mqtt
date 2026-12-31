@@ -1,7 +1,7 @@
 // End to end over TCP: the real client against the broker in main.blood, across
 // a broker restart, plus resending after a connection drops before PUBACK.
 //
-// Run: blood test -k "mqtt e2e"
+// Run: blood test -k "e2e"
 namespace blood_mqtt.client
 
 /// Short delays, so a test does not sit in a backoff.

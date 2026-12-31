@@ -9,7 +9,7 @@
 //   reader     Transport -> `inbox`; CONNACK, PUBACK and PINGRESP handling
 //   writer     `outbox` -> Transport; the only task that sends, and the owner of
 //              the `MqttSession` and its unacknowledged QoS 1 publishes
-//   keep-alive PINGREQ into `outbox`, see keepalive.blood
+//   keep-alive asks the writer for a PINGREQ, see keepalive.blood
 //
 // `Options.version` picks MQTT 3.1.1 (the default) or 5.0. With 5.0 the client
 // follows the broker's Server Keep Alive and Receive Maximum, never resends on
