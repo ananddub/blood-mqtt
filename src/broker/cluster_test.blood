@@ -1,4 +1,4 @@
-// The peer mesh: three brokers on loopback. Run: blood test -k "cluster"
+// The peer mesh: brokers on loopback. Run: blood test -k "cluster"
 namespace blood_mqtt.broker
 
 /// How long anything may take to happen.
@@ -69,22 +69,76 @@ fn publish_to(port: u16, topic: str, text: str) needs { std.sys.Net, std.tasks.T
     std.sync.Channel.release(move inbox)
 }
 
-fn mesh_of(node: str, first: u16, second: u16) -> Mesh {
-    let peers: Vec<std.sys.SocketAddr> = Vec.new()
-    peers.push(std.sys.SocketAddr.localhost(first))
-    peers.push(std.sys.SocketAddr.localhost(second))
-    Mesh { peers, node: node.clone() }
+/// Publishes `text` to be retained on the broker on `port`; empty deletes.
+fn retain_to(port: u16, topic: str, text: str) needs { std.sys.Net, std.tasks.Tasks } {
+    let outbox: std.sync.Channel<blood_mqtt.client.Command> = std.sync.Channel.unbounded()
+    let inbox: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+    let stop = std.tasks.CancelSource.new()
+    let command = blood_mqtt.client.Command.Publish {
+        topic: topic.clone(), payload: std.bytes.of_str(text), qos: 1u8, retain: true,
+    }
+    assert outbox.try_send(move command).is_ok()
+    outbox.close()
+    let _report = blood_mqtt.client.run_reconnecting(
+        std.sys.SocketAddr.localhost(port), client("retainer", .None), blood_mqtt.client.Reconnect {},
+        outbox, inbox, stop,
+    )
+    std.tasks.CancelSource.close(move stop)
+    std.sync.Channel.release(move outbox)
+    std.sync.Channel.release(move inbox)
 }
 
-fn meshed_broker() -> Broker {
+/// What `broker` retains on `topic`; `-` for nothing.
+fn kept_on(broker: std.sync.Mutex<Broker>, topic: str) -> str {
+    broker.with { mut b =>
+        if b.retained_at.lookup(topic) is .Some(i) {
+            try { std.text.from_utf8_slice(b.retained[i].message.payload.view_of())? } catch {
+                std.Malformed { at } => "?",
+            }
+        } else {
+            "-"
+        }
+    }
+}
+
+fn until_kept(broker: std.sync.Mutex<Broker>, topic: str, text: str) -> bool needs { std.tasks.Tasks } {
+    for _ in 0u64..PATIENCE {
+        if kept_on(broker, topic) == text { return true }
+        pause()
+    }
+    false
+}
+
+/// Waits until `count` links have said hello to `broker`.
+fn until_linked(broker: std.sync.Mutex<Broker>, count: u64) -> bool needs { std.tasks.Tasks } {
+    for _ in 0u64..PATIENCE {
+        let linked = broker.with { mut b => b.gossip.synced.len() }
+        if linked == count { return true }
+        pause()
+    }
+    false
+}
+
+fn at_port(port: u16) -> str {
+    "127.0.0.1:$port"
+}
+
+/// A node that lists the ports of `seeds` and says it is on `port`.
+fn mesh_of(node: str, port: u16, seeds: [u16]) -> Mesh {
+    let peers: Vec<str> = Vec.new()
+    for n in 0u64..seeds.len() { peers.push(at_port(seeds[n])) }
+    Mesh { peers, node: node.clone(), advertise: .Some(at_port(port)) }
+}
+
+fn meshed_broker(node: str) -> Broker needs { std.sys.Clock } {
     let broker = Broker.new(Config {})
-    broker.join_cluster()
+    broker.join_cluster(mesh_of(node, 1u16, []), std.sys.Clock.wall().ns.to_u64())
     broker
 }
 
 @timeout(ms: 60000)
 test "cluster: publishes reach subscribers on every node once, and only they are asked for" {
-    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemStdio } {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, blood_mqtt.transport.OpenSsl } {
         let a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move a)
         let b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
@@ -95,14 +149,14 @@ test "cluster: publishes reach subscribers on every node once, and only they are
         let port_b = std.sys.Net.local_port(b)?
         let port_c = std.sys.Net.local_port(c)?
 
-        let node_a = std.sync.Mutex.new(meshed_broker())
-        let node_b = std.sync.Mutex.new(meshed_broker())
-        let node_c = std.sync.Mutex.new(meshed_broker())
+        let node_a = std.sync.Mutex.new(meshed_broker("a"))
+        let node_b = std.sync.Mutex.new(meshed_broker("b"))
+        let node_c = std.sync.Mutex.new(meshed_broker("c"))
         let stop = std.tasks.CancelSource.new()
         let leave = std.tasks.CancelSource.new()
-        let mesh_a = mesh_of("a", port_b, port_c)
-        let mesh_b = mesh_of("b", port_a, port_c)
-        let mesh_c = mesh_of("c", port_a, port_b)
+        let mesh_a = mesh_of("a", port_a, [port_b, port_c])
+        let mesh_b = mesh_of("b", port_b, [port_a, port_c])
+        let mesh_c = mesh_of("c", port_c, [port_a, port_b])
         let at_a: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
         let at_b: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
         let at_c: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
@@ -186,7 +240,7 @@ test "cluster: a broker on its own keeps no interest, and one that joins counts 
     let conn = broker.connect(connecting("local", false), line.sink()) ?? 0u64
     assert broker.subscribe(conn, 1u16, wanting("a/#", 1u8)).is_some()
     assert broker.interest_version == 0u64
-    broker.join_cluster()
+    broker.join_cluster(mesh_of("solo", 1u16, []), 1_000u64)
     assert broker.interest.lookup("a/#") == .Some(1u64)
     assert broker.subscribe(conn, 2u16, wanting("$$share/g/a/#", 1u8)).is_some()
     assert broker.interest.lookup("a/#") == .Some(2u64)
@@ -199,4 +253,217 @@ test "cluster: a broker on its own keeps no interest, and one that joins counts 
     assert broker.interest.lookup("b") == .None
     broker.close()
     std.sync.Channel.release(move line)
+}
+
+/// A retained PUBLISH as a peer sends it.
+fn from_peer(topic: str, text: str, version: str) -> blood_mqtt.codec.Publish {
+    let properties: Vec<blood_mqtt.codec.Property> = Vec.new()
+    properties.push(blood_mqtt.codec.Property.UserProperty { name: "$$peer-at", value: version.clone() })
+    blood_mqtt.codec.Publish {
+        topic: topic.clone(), payload: std.bytes.of_str(text), qos: 1u8, retain: true,
+        dup: false, packet_id: 0u16, properties,
+    }
+}
+
+test "cluster: the latest retained message wins, and so does a later deletion" {
+    provide { std.sys.Clock.Live } {
+        let broker = std.sync.Mutex.new(meshed_broker("here"))
+        broker.with { mut b => publish_from_peer(mut b, from_peer("r", "disk", "0")) }
+        // One restored from disk fills a gap, and no more.
+        broker.with { mut b => publish_from_peer(mut b, from_peer("r", "other disk", "0")) }
+        assert kept_on(broker, "r") == "disk"
+        broker.with { mut b => publish_from_peer(mut b, from_peer("r", "newer", "200")) }
+        broker.with { mut b => publish_from_peer(mut b, from_peer("r", "older", "100")) }
+        assert kept_on(broker, "r") == "newer"
+        broker.with { mut b => publish_from_peer(mut b, from_peer("r", "", "300")) }
+        broker.with { mut b => publish_from_peer(mut b, from_peer("r", "back again", "250")) }
+        assert kept_on(broker, "r") == "-"
+        // What is kept does not carry the mesh's own property.
+        broker.with { mut b => publish_from_peer(mut b, from_peer("s", "clean", "1")) }
+        assert broker.with { mut b => b.retained[0u64].message.properties.len() } == 0u64
+        Broker.close(std.sync.Mutex.into_inner(move broker))
+    }
+}
+
+@timeout(ms: 60000)
+test "cluster: one seed finds the mesh, and retained messages reach every node" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, blood_mqtt.transport.OpenSsl } {
+        let a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move b)
+        let c = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move c)
+        let port_a = std.sys.Net.local_port(a)?
+        let port_b = std.sys.Net.local_port(b)?
+        let port_c = std.sys.Net.local_port(c)?
+
+        let node_a = std.sync.Mutex.new(meshed_broker("a"))
+        let node_b = std.sync.Mutex.new(meshed_broker("b"))
+        let node_c = std.sync.Mutex.new(meshed_broker("c"))
+        let stop = std.tasks.CancelSource.new()
+        // A is the only seed, and lists nobody.
+        let mesh_a = mesh_of("a", port_a, [])
+        let mesh_b = mesh_of("b", port_b, [port_a])
+        let mesh_c = mesh_of("c", port_c, [port_a])
+        let at_b: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+        let none_b: std.sync.Channel<blood_mqtt.client.Command> = std.sync.Channel.unbounded()
+        let options = ServerOptions { poll_ns: 2_000_000u64 }
+
+        scope {
+            let serving_a = fork { serve(a, node_a, options, stop) }
+            let serving_b = fork { serve(b, node_b, options, stop) }
+            let serving_c = fork { serve(c, node_c, options, stop) }
+            let linked_a = fork { serve_cluster(node_a, mesh_a, stop) }
+            let linked_b = fork { serve_cluster(node_b, mesh_b, stop) }
+            let on_b = fork {
+                blood_mqtt.client.run_reconnecting(
+                    std.sys.SocketAddr.localhost(port_b), client("on-b", .Some("r/#")),
+                    blood_mqtt.client.Reconnect {}, none_b, at_b, stop,
+                )
+            }
+            let pair = until_linked(node_a, 1u64) && until_linked(node_b, 1u64)
+                && until_matched(node_b, "r/x", 1u64) && until_matched(node_a, "r/x", 1u64)
+            retain_to(port_a, "r/x", "one")
+            retain_to(port_a, "r/gone", "soon")
+            let both = until_kept(node_b, "r/x", "one") && until_kept(node_b, "r/gone", "soon")
+            // C joins late: it gets what is retained, and finds B through A.
+            let linked_c = fork { serve_cluster(node_c, mesh_c, stop) }
+            let all = until_linked(node_a, 2u64) && until_linked(node_b, 2u64) && until_linked(node_c, 2u64)
+            let caught_up = until_kept(node_c, "r/x", "one") && until_kept(node_c, "r/gone", "soon")
+            retain_to(port_c, "r/x", "two")
+            let replaced = until_kept(node_a, "r/x", "two") && until_kept(node_b, "r/x", "two")
+            retain_to(port_b, "r/gone", "")
+            let deleted = until_kept(node_a, "r/gone", "-") && until_kept(node_c, "r/gone", "-")
+            let got_b = received(at_b)
+
+            std.tasks.CancelSource.cancel(stop)
+            let _b = std.tasks.Task.join_ok(move on_b)
+            std.tasks.Task.join_ok(move linked_a)
+            std.tasks.Task.join_ok(move linked_b)
+            std.tasks.Task.join_ok(move linked_c)
+            std.tasks.Task.join_ok(move serving_a)
+            std.tasks.Task.join_ok(move serving_b)
+            std.tasks.Task.join_ok(move serving_c)
+            assert pair
+            assert both
+            assert all
+            assert caught_up
+            assert replaced
+            assert deleted
+            // B's subscriber hears each change once.
+            assert got_b.len() == 4u64
+            assert got_b[2u64] == "two" && got_b[3u64] == ""
+        }
+        std.tasks.CancelSource.close(move stop)
+        std.sync.Channel.release(move at_b)
+        std.sync.Channel.release(move none_b)
+        Broker.close(std.sync.Mutex.into_inner(move node_a))
+        Broker.close(std.sync.Mutex.into_inner(move node_b))
+        Broker.close(std.sync.Mutex.into_inner(move node_c))
+    }
+}
+
+/// A certificate for 127.0.0.1 in `dir/peer.crt` and `.key`, signed by itself.
+fn make_peer_cert(dir: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let args = "req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=peer -addext subjectAltName=IP:127.0.0.1 -keyout $dir/peer.key -out $dir/peer.crt"
+    let command = std.sys.command("openssl")
+    for arg in args.split(" ") { command.args.push(arg.clone()) }
+    let _output = std.sys.Process.run(command)?
+}
+
+/// A TLS listener's mesh: it lists `seeds` and trusts the certificate in `dir`.
+fn tls_mesh(node: str, port: u16, seeds: [u16], dir: str) -> Mesh {
+    let mesh = mesh_of(node, port, seeds)
+    // Both sides ask for a certificate, as with `--tls-ca`.
+    mesh.tls = .Some(PeerTls {
+        ca_file: .Some("$dir/peer.crt"), cert_file: .Some("$dir/peer.crt"), key_file: .Some("$dir/peer.key"),
+    })
+    mesh
+}
+
+fn server_context(dir: str) -> Vec<blood_mqtt.transport.TlsContext>
+    needs { blood_mqtt.transport.OpenSsl }
+    fails { blood_mqtt.transport.TlsError }
+{
+    let config = blood_mqtt.transport.TlsConfig.server("$dir/peer.crt", "$dir/peer.key")
+    config.ca_file = .Some("$dir/peer.crt")
+    config.verify_peer = true
+    let contexts: Vec<blood_mqtt.transport.TlsContext> = Vec.new_linear()
+    errdefer Vec.drain_with(move contexts) { move context => blood_mqtt.transport.TlsContext.free(move context) }
+    Vec.push_linear(mut contexts, blood_mqtt.transport.TlsContext.new(config)?)
+    contexts
+}
+
+@timeout(ms: 60000)
+test "cluster: links over TLS with client certificates carry publishes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, blood_mqtt.transport.OpenSsl } {
+        let dir = "/tmp/blood-mqtt-cluster-tls-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        make_peer_cert(dir)?
+        let a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move b)
+        let secure_a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move secure_a)
+        let secure_b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move secure_b)
+        let port_a = std.sys.Net.local_port(a)?
+        let port_b = std.sys.Net.local_port(b)?
+        let tls_a = std.sys.Net.local_port(secure_a)?
+        let tls_b = std.sys.Net.local_port(secure_b)?
+        let contexts = server_context(dir)?
+        let origins: Vec<str> = Vec.new()
+
+        let node_a = std.sync.Mutex.new(meshed_broker("a"))
+        let node_b = std.sync.Mutex.new(meshed_broker("b"))
+        let stop = std.tasks.CancelSource.new()
+        let mesh_a = tls_mesh("a", tls_a, [], dir)
+        let mesh_b = tls_mesh("b", tls_b, [tls_a], dir)
+        let at_a: std.sync.Channel<blood_mqtt.codec.Packet> = std.sync.Channel.unbounded()
+        let none_a: std.sync.Channel<blood_mqtt.client.Command> = std.sync.Channel.unbounded()
+        let options = ServerOptions { poll_ns: 2_000_000u64 }
+
+        scope {
+            let serving_a = fork { serve(a, node_a, options, stop) }
+            let serving_b = fork { serve(b, node_b, options, stop) }
+            let front_a = fork {
+                serve_front(secure_a, std.sys.SocketAddr.localhost(port_a), Vec.view_linear(contexts), 16u64, origins.view_of(), false, stop)
+            }
+            let front_b = fork {
+                serve_front(secure_b, std.sys.SocketAddr.localhost(port_b), Vec.view_linear(contexts), 16u64, origins.view_of(), false, stop)
+            }
+            let linked_a = fork { serve_cluster(node_a, mesh_a, stop) }
+            let linked_b = fork { serve_cluster(node_b, mesh_b, stop) }
+            let on_a = fork {
+                blood_mqtt.client.run_reconnecting(
+                    std.sys.SocketAddr.localhost(port_a), client("on-a", .Some("t/#")),
+                    blood_mqtt.client.Reconnect {}, none_a, at_a, stop,
+                )
+            }
+            let linked = until_linked(node_a, 1u64) && until_linked(node_b, 1u64)
+                && until_matched(node_b, "t/x", 1u64)
+            publish_to(port_b, "t/x", "secret")
+            let got_a = received(at_a)
+
+            std.tasks.CancelSource.cancel(stop)
+            let _a = std.tasks.Task.join_ok(move on_a)
+            std.tasks.Task.join_ok(move linked_a)
+            std.tasks.Task.join_ok(move linked_b)
+            std.tasks.Task.join_ok(move front_a)
+            std.tasks.Task.join_ok(move front_b)
+            std.tasks.Task.join_ok(move serving_a)
+            std.tasks.Task.join_ok(move serving_b)
+            assert linked
+            assert got_a.len() == 1u64 && got_a[0u64] == "secret"
+        }
+        std.tasks.CancelSource.close(move stop)
+        std.sync.Channel.release(move at_a)
+        std.sync.Channel.release(move none_a)
+        Vec.drain_with(move contexts) { move context => blood_mqtt.transport.TlsContext.free(move context) }
+        Broker.close(std.sync.Mutex.into_inner(move node_a))
+        Broker.close(std.sync.Mutex.into_inner(move node_b))
+        let _removed = try std.sys.Fs.remove_tree(dir)
+    }
 }

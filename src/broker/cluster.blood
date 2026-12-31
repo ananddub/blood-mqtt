@@ -1,43 +1,150 @@
-// A lightweight peer mesh. Each node dials every other as an ordinary MQTT
+// A lightweight peer mesh. Each node dials every other as an ordinary MQTT 5.0
 // client and subscribes there to the filters its own clients hold, so that a
 // peer forwards what is published to it and matches.
 //
-//     broker.join_cluster()                  before serving
+//     broker.join_cluster(mesh)              before serving
 //     serve_cluster(shared, mesh, stop)      beside `serve`, until `stop`
 //
-// Every node must list all the others. A message from a peer goes to local
-// subscribers only, never on to another node, and is not retained. A link is
-// told apart by its client id, which starts with `$peer/`.
+// Gossip: a link first says who it is and where its node can be dialled, by
+// subscribing to `$peer/hello/<node>/<secret>/<ip:port>`. The node that hears
+// it dials back and tells all its links, on `$peer/members`, whom it knows, so
+// one seed is enough to find the whole mesh.
 //
-// The links are clean sessions over plain TCP: what is published while one is
-// down does not cross it.
+// A message from a peer goes to local subscribers only, never on to another
+// node. A retained one is not forwarded by interest: it goes to every peer,
+// with the wall-clock time it was published at, and the latest time wins on
+// every node. So do deletions, and a link gets all of both when it comes up.
+//
+// The links are clean sessions: what is published while one is down does not
+// cross it, except for retained messages. A link is told apart by its client
+// id, which starts with `$peer/`.
 namespace blood_mqtt.broker
 
 const PEER_PREFIX: str = "$$peer/"
+const PEER_HELLO: str = "$$peer/hello/"
+const PEER_MEMBERS: str = "$$peer/members"
+/// User property of a retained message between nodes: when it was published.
+const PEER_VERSION: str = "$$peer-at"
+/// User property marking one sent because a link came up, not just published.
+const PEER_SNAPSHOT: str = "$$peer-snapshot"
 /// How long a link waits for a message before looking at the interest again.
 const LINK_SLICE_NS: u64 = 2_000_000u64
 /// Most messages from one peer taken into the broker per hold of the lock.
 const LINK_BATCH: u64 = 256u64
 /// Most filters in one SUBSCRIBE or UNSUBSCRIBE.
 const FILTERS_PER_PACKET: u64 = 100u64
-/// Waited before a link that ended for good is tried afresh.
+/// Waited before a link a peer refused is tried afresh.
 const LINK_RETRY_NS: u64 = 5_000_000_000u64
+/// First and longest wait before dialling a peer again; it doubles between.
+const DIAL_AGAIN_NS: u64 = 100_000_000u64
+const DIAL_AGAIN_MAX_NS: u64 = 2_000_000_000u64
+/// Longest a peer is waited for over dialling and the TLS handshake, and how
+/// often `stop` is looked at meanwhile.
+const HANDSHAKE_NS: u64 = 10_000_000_000u64
+const LINK_STEP_NS: u64 = 50_000_000u64
+/// How often the mesh looks for members it has newly heard of.
+const DISCOVER_NS: u64 = 100_000_000u64
 
 /// The other nodes, and how to log in to them.
 pub struct Mesh {
-    peers: Vec<std.sys.SocketAddr>,
+    /// The seeds, as `ip:port` or `[ipv6]:port`. Others are found through them.
+    peers: Vec<str>,
     /// Unique among the nodes; a second link with the same id takes over the first.
     node: str,
     username: Option<str> = Option.None,
+    /// Also what a hello must carry to be believed.
     password: Option<Vec<u8>> = Option.None,
+    /// Where the others are told to dial this node; `.None` to be found by
+    /// nobody who does not already list it.
+    advertise: Option<str> = Option.None,
+    /// Set when links are made over TLS.
+    tls: Option<PeerTls> = Option.None,
+}
+
+/// What a TLS link trusts and shows. A peer's certificate must name the IP
+/// address it is dialled by, unless `server_name` is given for all of them.
+pub struct PeerTls {
+    ca_file: Option<str> = Option.None,
+    cert_file: Option<str> = Option.None,
+    key_file: Option<str> = Option.None,
+    server_name: Option<str> = Option.None,
+}
+
+/// The address `text` names: `ip:port`, an IPv6 address in brackets.
+pub fn peer_address(text: str) -> std.sys.SocketAddr fails { std.Malformed } {
+    let bracketed = text.starts_with("[")
+    let parts = if bracketed { text.split("]:") } else { text.split(":") }
+    if parts.len() != 2u64 { fail std.Malformed { at: 0u64 } }
+    let ip = host_of(text)
+    let number = try { std.num.parse_u64(parts[1u64])? } catch {
+        std.Malformed { at } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    if number == 0u64 || number > 65535u64 { fail std.Malformed { at: 0u64 } }
+    let port = number.to_u16()
+    if bracketed { return .V6 { ip: std.sys.Ipv6Addr.parse(ip)?, port } }
+    .V4 { ip: std.sys.Ipv4Addr.parse(ip)?, port }
+}
+
+/// The address in `ip:port` or `[ip]:port`, without port or brackets.
+fn host_of(text: str) -> str {
+    let bracketed = text.starts_with("[")
+    let parts = if bracketed { text.split("]:") } else { text.split(":") }
+    if !bracketed { return parts[0u64].clone() }
+    let size = parts[0u64].len()
+    parts[0u64][1u64..size].clone()
 }
 
 // ---- what the broker keeps ----
 
+/// What a node in a mesh remembers of the others.
+struct Gossip {
+    node: str,
+    /// `-` when there is no address to give out.
+    advertise: str,
+    /// The `--peer-auth` password in hex, or `-`.
+    secret: str,
+    /// Address to the node heard of there.
+    known: std.Map<str, str>,
+    /// Node to the address of the one link kept to it.
+    reached: std.Map<str, str>,
+    /// Links that have said hello: these get retained messages.
+    synced: std.Map<u64, bool>,
+    /// Topic to when it was last retained or deleted, in wall-clock ns.
+    versions: std.Map<str, u64>,
+    /// Every address a link has been started for.
+    dialed: Vec<str>,
+    /// Added to `std.perf.now_ns` to give the wall clock.
+    clock_base: u64,
+}
+
+fn Gossip.new() -> Gossip {
+    Gossip {
+        node: "", advertise: "-", secret: "-", known: std.Map.new(), reached: std.Map.new(),
+        synced: std.Map.new(), versions: std.Map.new(), dialed: Vec.new(), clock_base: 0u64,
+    }
+}
+
+fn hex(bytes: [u8]) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    for i in 0u64..bytes.len() {
+        let high = (bytes[i] >> 4u8).to_u64()
+        let low = (bytes[i] & 15u8).to_u64()
+        out = "$out${digits[high..high + 1u64]}${digits[low..low + 1u64]}"
+    }
+    out
+}
+
 /// Starts keeping track of what local clients want, for `serve_cluster`. Call it
-/// before serving, after any restore.
-pub fn Broker.join_cluster(mut b: Broker) {
+/// before serving, after any restore. `wall_ns` is the wall clock now.
+pub fn Broker.join_cluster(mut b: Broker, mesh: Mesh, wall_ns: u64) {
     b.cluster = true
+    b.gossip.node = mesh.node.clone()
+    if mesh.advertise is .Some(addr) { b.gossip.advertise = addr.clone() }
+    if mesh.password is .Some(password) { b.gossip.secret = hex(password.view_of()) }
+    let up = std.perf.now_ns()
+    b.gossip.clock_base = if wall_ns > up { wall_ns - up } else { 0u64 }
     for i in 0u64..b.sessions.len() {
         if is_link(b, i) { continue }
         let wanted = b.router.subscriptions_of(b.sessions[i].key)
@@ -56,6 +163,8 @@ fn plain_filter(filter: str) -> str {
 
 fn add_interest(mut b: Broker, filter: str) {
     let plain = plain_filter(filter)
+    // The mesh's own topics stay on their node.
+    if plain.starts_with(PEER_PREFIX) { return }
     let held = b.interest.lookup(plain) ?? 0u64
     b.interest.insert(plain.clone(), held + 1u64)
     if held == 0u64 { b.interest_version = b.interest_version + 1u64 }
@@ -76,6 +185,7 @@ fn drop_interest(mut b: Broker, filter: str) {
 fn cluster_subscribed(mut b: Broker, i: u64, filter: str) {
     if is_link(b, i) {
         b.links_in.insert(b.sessions[i].key, true)
+        if filter.starts_with(PEER_HELLO) { hello(mut b, i, filter) }
     } else {
         add_interest(mut b, filter)
     }
@@ -89,6 +199,7 @@ fn cluster_unsubscribed(mut b: Broker, i: u64, filter: str) {
 /// Session `i` is about to go, with all its subscriptions.
 fn cluster_forget(mut b: Broker, i: u64) {
     let key = b.sessions[i].key
+    let _synced = b.gossip.synced.remove(key)
     if b.links_in.remove(key) is .Some(_) || is_link(b, i) { return }
     let wanted = b.router.subscriptions_of(key)
     for n in 0u64..wanted.len() { drop_interest(mut b, wanted[n].filter) }
@@ -103,19 +214,212 @@ fn interest_since(b: Broker, seen: u64) -> Option<(u64, Vec<str>)> {
     .Some((b.interest_version, move filters))
 }
 
-/// Routes a message a peer forwarded: to local subscribers only, and not kept.
+/// Routes a message a peer forwarded: to local subscribers only. A retained one
+/// is kept and delivered only if it is newer than what this node has.
 fn publish_from_peer(mut b: Broker, message: blood_mqtt.codec.Publish) {
     let copy = message.clone()
-    copy.retain = false
     copy.dup = false
     copy.packet_id = 0u16
     if copy.qos > 1u8 { copy.qos = 1u8 }
+    let version = 0u64
+    let snapshot = false
+    let properties: Vec<blood_mqtt.codec.Property> = Vec.new()
+    for n in 0u64..message.properties.len() {
+        if message.properties[n] is .UserProperty { name, value } && name == PEER_VERSION {
+            version = try { std.num.parse_u64(value)? } catch {
+                std.Malformed { at } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+        } else if message.properties[n] is .UserProperty { name, value } && name == PEER_SNAPSHOT {
+            snapshot = true
+        } else {
+            properties.push(message.properties[n].clone())
+        }
+    }
+    copy.properties = move properties
+    if copy.retain {
+        let held = b.retained_at.lookup(copy.topic).is_some()
+        let known = b.gossip.versions.lookup(copy.topic)
+        let mine = known ?? 0u64
+        // Version 0 was restored from disk: it only fills a gap.
+        if !(version > mine || (version == 0u64 && known.is_none() && !held)) { return }
+        record_version(mut b, copy.topic, version)
+        // Nothing to delete, and nobody here has seen it.
+        if snapshot && copy.payload.is_empty() && !held { return }
+    }
     b.from_peer = true
     // A name the peer accepted and this node does not is dropped.
     let _routed = try { publish_from(mut b, 0u64, copy)?; true } catch {
         blood_mqtt.codec.CodecError { fault } => false,
     }
     b.from_peer = false
+}
+
+// ---- retained messages ----
+
+fn record_version(mut b: Broker, topic: str, version: u64) {
+    // Deletions are remembered too, but not without bound.
+    if b.gossip.versions.len() / 4u64 >= b.config.max_retained {
+        let kept: std.Map<str, u64> = std.Map.new()
+        for i in 0u64..b.retained.len() {
+            let held = b.retained[i].message.topic
+            if b.gossip.versions.lookup(held) is .Some(at) { kept.insert(held.clone(), at) }
+        }
+        b.gossip.versions = move kept
+    }
+    b.gossip.versions.insert(topic.clone(), version)
+}
+
+/// Sends link session `i` a retained message, or with an empty payload a
+/// deletion, as published at `version`.
+fn send_retained(
+    mut b: Broker,
+    i: u64,
+    message: blood_mqtt.codec.Publish,
+    expires_ns: u64,
+    version: u64,
+    snapshot: bool,
+) {
+    if message.topic.starts_with(PEER_PREFIX) || !may(b, i, AclAccess.Read, message.topic) { return }
+    let copy = message.clone()
+    copy.properties.push(blood_mqtt.codec.Property.UserProperty { name: PEER_VERSION.clone(), value: "$version" })
+    if snapshot {
+        copy.properties.push(blood_mqtt.codec.Property.UserProperty { name: PEER_SNAPSHOT.clone(), value: "1" })
+    }
+    let qos: u8 = if copy.qos > 1u8 { 1u8 } else { copy.qos }
+    let shared = SharedQos0.new()
+    let _accepted = deliver(mut b, i, copy, qos, true, expires_ns, mut shared)
+}
+
+/// A retained message was published here: every peer is to have it.
+fn sync_retained(mut b: Broker, message: blood_mqtt.codec.Publish, expires_ns: u64) {
+    if message.topic.starts_with(PEER_PREFIX) { return }
+    let now = std.perf.now_ns() + b.gossip.clock_base
+    let last = b.gossip.versions.lookup(message.topic) ?? 0u64
+    let version: u64 = if now > last { now } else { last + 1u64 }
+    record_version(mut b, message.topic, version)
+    let links = b.gossip.synced.keys_view()
+    let sessions: Vec<u64> = Vec.new()
+    for n in 0u64..links.len() {
+        if session_keyed(b, links[n]) is .Some(i) { sessions.push(i) }
+    }
+    for n in 0u64..sessions.len() { send_retained(mut b, sessions[n], message, expires_ns, version, false) }
+}
+
+/// Everything retained here, and every deletion remembered, for a link just up.
+fn send_snapshot(mut b: Broker, i: u64) {
+    for j in 0u64..b.retained.len() {
+        let expires_ns = b.retained[j].expires_ns
+        if expired(expires_ns) { continue }
+        let message = b.retained[j].message.clone()
+        let version = b.gossip.versions.lookup(message.topic) ?? 0u64
+        send_retained(mut b, i, message, expires_ns, version, true)
+    }
+    let deleted: Vec<str> = Vec.new()
+    let topics = b.gossip.versions.keys_view()
+    for n in 0u64..topics.len() {
+        if b.retained_at.lookup(topics[n]) is .None { deleted.push(topics[n].clone()) }
+    }
+    for n in 0u64..deleted.len() {
+        let version = b.gossip.versions.lookup(deleted[n]) ?? 0u64
+        let message = blood_mqtt.codec.Publish {
+            topic: deleted[n].clone(), payload: Vec.new(), qos: 1u8, retain: true,
+            dup: false, packet_id: 0u16, properties: Vec.new(),
+        }
+        send_retained(mut b, i, message, 0u64, version, true)
+    }
+}
+
+// ---- gossip ----
+
+/// Link session `i` has said who it is and where to dial its node.
+fn hello(mut b: Broker, i: u64, filter: str) {
+    let parts = filter.split("/")
+    // $peer / hello / node / secret / address
+    if parts.len() != 5u64 { return }
+    if b.gossip.secret != "-" && parts[3u64] != b.gossip.secret { return }
+    let node: str = parts[2u64].clone()
+    let addr: str = parts[4u64].clone()
+    if addr != "-" && node != b.gossip.node { b.gossip.known.insert(move addr, move node) }
+    let key = b.sessions[i].key
+    let fresh = b.gossip.synced.lookup(key).is_none()
+    b.gossip.synced.insert(key, true)
+    tell_members(mut b)
+    if fresh { send_snapshot(mut b, i) }
+}
+
+/// Tells every link whom this node knows, itself first.
+fn tell_members(mut b: Broker) {
+    let text: str = "${b.gossip.node} ${b.gossip.advertise}"
+    let addrs = b.gossip.known.keys_view()
+    for n in 0u64..addrs.len() {
+        if b.gossip.known.get_view(addrs[n]) is .Some(node) { text = "$text\n$node ${addrs[n]}" }
+    }
+    let message = blood_mqtt.codec.Publish {
+        topic: PEER_MEMBERS.clone(), payload: std.bytes.of_str(text), qos: 1u8, retain: false,
+        dup: false, packet_id: 0u16, properties: Vec.new(),
+    }
+    let links = b.gossip.synced.keys_view()
+    let sessions: Vec<u64> = Vec.new()
+    for n in 0u64..links.len() {
+        if session_keyed(b, links[n]) is .Some(i) { sessions.push(i) }
+    }
+    for n in 0u64..sessions.len() {
+        let shared = SharedQos0.new()
+        let _accepted = deliver(mut b, sessions[n], message, 1u8, false, 0u64, mut shared)
+    }
+}
+
+/// Takes in the member list that came over the link to `link`. True if that
+/// link is one too many: it leads here, or to a node another link already has.
+fn learn(mut b: Broker, link: str, list: str) -> bool {
+    let lines = list.split("\n")
+    for n in 0u64..lines.len() {
+        let parts = lines[n].split(" ")
+        if parts.len() != 2u64 { continue }
+        let node: str = parts[0u64].clone()
+        if n == 0u64 {
+            if node == b.gossip.node { return true }
+            if b.gossip.reached.get_view(node) is .Some(other) && other.to_owned() != link { return true }
+            // A node that restarted at this address has a new name.
+            let stale: Vec<str> = Vec.new()
+            let nodes = b.gossip.reached.keys_view()
+            for m in 0u64..nodes.len() {
+                if b.gossip.reached.get_view(nodes[m]) is .Some(at) && at.to_owned() == link {
+                    stale.push(nodes[m].clone())
+                }
+            }
+            for m in 0u64..stale.len() { let _old = b.gossip.reached.remove(stale[m]) }
+            b.gossip.reached.insert(move node, link.clone())
+        } else if node != b.gossip.node && parts[1u64] != "-" && b.gossip.known.get_view(parts[1u64]) is .None {
+            b.gossip.known.insert(parts[1u64].clone(), move node)
+        }
+    }
+    false
+}
+
+/// Notes the seeds, and every address heard of that leads to a node no link has
+/// yet, and returns how many there are in `dialed` so far.
+fn to_dial(mut b: Broker, seeds: [str]) -> u64 {
+    let taken: std.Map<str, bool> = std.Map.new()
+    for n in 0u64..b.gossip.dialed.len() { taken.insert(b.gossip.dialed[n].clone(), true) }
+    for n in 0u64..seeds.len() {
+        if taken.lookup(seeds[n]) is .Some(_) { continue }
+        taken.insert(seeds[n].clone(), true)
+        b.gossip.dialed.push(seeds[n].clone())
+    }
+    let found: Vec<str> = Vec.new()
+    let addrs = b.gossip.known.keys_view()
+    for n in 0u64..addrs.len() {
+        if taken.lookup(addrs[n]) is .Some(_) { continue }
+        if b.gossip.known.get_view(addrs[n]) is .Some(node)
+            && b.gossip.reached.get_view(node.to_owned()) is .None
+        {
+            found.push(addrs[n].clone())
+        }
+    }
+    for n in 0u64..found.len() { b.gossip.dialed.push(found[n].clone()) }
+    b.gossip.dialed.len()
 }
 
 // ---- the links ----
@@ -130,6 +434,8 @@ fn link_options(mesh: Mesh) -> blood_mqtt.client.Options {
             username: mesh.username.clone(),
             password: mesh.password.clone(),
         },
+        // 5.0, so that a message's properties reach the other node.
+        version: blood_mqtt.codec.Version.V5,
     }
 }
 
@@ -182,96 +488,278 @@ fn send_packet(outbox: std.sync.Channel<blood_mqtt.client.Command>, move packet:
     let _sent = outbox.try_send(blood_mqtt.client.Command.Send { packet: move packet })
 }
 
-/// One connection to a peer, kept up until `stop` or an end that retrying at
-/// once would not mend.
+/// How one connection to a peer ended.
+@derive(Copy)
+enum LinkEnd {
+    /// Never got as far as a CONNACK.
+    Down,
+    /// Was up and was lost.
+    Lost,
+    Refused,
+    /// Not wanted: see `learn`.
+    Surplus,
+}
+
+/// What one connection's `take` saw.
+@derive(Copy)
+struct Taken {
+    connected: bool,
+    surplus: bool,
+}
+
+/// Feeds the broker what comes over one link and asks the peer for what local
+/// clients want, until the connection closes `inbox`.
+fn take_link(
+    broker: std.sync.Mutex<Broker>,
+    link: str,
+    mesh: Mesh,
+    outbox: std.sync.Channel<blood_mqtt.client.Command>,
+    inbox: std.sync.Channel<blood_mqtt.codec.Packet>,
+    stop: std.tasks.CancelSource,
+    ended: std.tasks.CancelSource,
+) -> Taken {
+    let asked: std.Map<str, bool> = std.Map.new()
+    let seen = 0u64
+    let connected = false
+    let surplus = false
+    let packet_id: u16 = 0u16
+    let batch: Vec<blood_mqtt.codec.Publish> = Vec.new()
+    let lists: Vec<str> = Vec.new()
+    let secret: str = if mesh.password is .Some(password) { hex(password.view_of()) } else { "-" }
+    let address: str = mesh.advertise.clone() ?? "-"
+    let hello_filter: str = "$PEER_HELLO${mesh.node}/$secret/$address"
+    let over = false
+    while !over {
+        batch.clear()
+        lists.clear()
+        let next = inbox.recv_timeout(LINK_SLICE_NS)
+        loop {
+            match move next {
+                .Ok(packet) => match packet {
+                    blood_mqtt.codec.Packet.Publish { publish } => {
+                        if publish.topic == PEER_MEMBERS {
+                            // A list that is not text is not one of ours.
+                            let read = try std.text.from_utf8_slice(publish.payload.view_of())
+                            if move read is .Ok(list) { lists.push(move list) }
+                        } else {
+                            batch.push(publish.clone())
+                        }
+                    }
+                    blood_mqtt.codec.Packet.Connack { session_present, return_code } => {
+                        connected = true
+                        let greeting: Vec<blood_mqtt.codec.Subscription> = Vec.new()
+                        greeting.push(blood_mqtt.codec.Subscription {
+                            filter: hello_filter.clone(), qos: 1u8,
+                        })
+                        packet_id = next_id(packet_id)
+                        send_packet(outbox, blood_mqtt.codec.Packet.Subscribe { packet_id, subscriptions: move greeting })
+                    }
+                    _ => {}
+                },
+                .Err(error) => {
+                    if error is .Closed { over = true }
+                    break
+                }
+            }
+            if batch.len() >= LINK_BATCH { break }
+            next = inbox.recv_timeout(0u64)
+        }
+        let unwanted = false
+        let update = broker.with { mut b =>
+            for n in 0u64..lists.len() {
+                if learn(mut b, link, lists[n]) { unwanted = true }
+            }
+            for n in 0u64..batch.len() { publish_from_peer(mut b, batch[n]) }
+            if connected { interest_since(b, seen) } else { Option.None }
+        }
+        if unwanted { surplus = true }
+        if surplus || stop.is_cancelled() || std.tasks.scope_cancelled() {
+            std.tasks.CancelSource.cancel(ended)
+        } else if move update is .Some((version, wanted)) {
+            seen = version
+            ask_for(outbox, mut asked, wanted.view_of(), mut packet_id)
+        }
+    }
+    Taken { connected, surplus }
+}
+
+/// Runs a link over the transport provided, until it ends.
 fn run_link(
     broker: std.sync.Mutex<Broker>,
-    addr: std.sys.SocketAddr,
+    link: str,
     mesh: Mesh,
     stop: std.tasks.CancelSource,
-) needs { std.sys.Net, std.tasks.Tasks } {
+) -> LinkEnd needs { blood_mqtt.transport.Transport, std.tasks.Tasks } {
     let outbox: std.sync.Channel<blood_mqtt.client.Command> = std.sync.Channel.unbounded()
     // Bounded, so that a flood from the peer waits in its queue, not in memory.
     let inbox = std.sync.Channel.new<blood_mqtt.codec.Packet>(1024u64)
     let ended = std.tasks.CancelSource.new()
     let options = link_options(mesh)
-    let reconnect = blood_mqtt.client.Reconnect { max_delay_ms: 2_000u64 }
+    let outcome = LinkEnd.Down
     scope {
-        let client = fork {
-            blood_mqtt.client.run_reconnecting(addr, options, reconnect, outbox, inbox, ended)
+        let taking = fork { take_link(broker, link, mesh, outbox, inbox, stop, ended) }
+        let report = blood_mqtt.client.run(options, outbox, inbox, ended)
+        let taken = std.tasks.Task.join_ok(move taking)
+        outcome = if taken.surplus {
+            LinkEnd.Surplus
+        } else if report.end is .Refused { .. } {
+            LinkEnd.Refused
+        } else if taken.connected {
+            LinkEnd.Lost
+        } else {
+            LinkEnd.Down
         }
-        let asked: std.Map<str, bool> = std.Map.new()
-        let seen = 0u64
-        let connected = false
-        let packet_id: u16 = 0u16
-        let batch: Vec<blood_mqtt.codec.Publish> = Vec.new()
-        let over = false
-        while !over && !stop.is_cancelled() && !std.tasks.scope_cancelled() {
-            batch.clear()
-            let next = inbox.recv_timeout(LINK_SLICE_NS)
-            loop {
-                match move next {
-                    .Ok(packet) => match packet {
-                        blood_mqtt.codec.Packet.Publish { publish } => batch.push(publish.clone()),
-                        // A new connection: the peer knows nothing yet.
-                        blood_mqtt.codec.Packet.Connack { session_present, return_code } => {
-                            connected = return_code == 0u8
-                            asked = std.Map.new()
-                            seen = 0u64
-                        }
-                        _ => {}
-                    },
-                    .Err(error) => {
-                        if error is .Closed { over = true }
-                        break
-                    }
-                }
-                if batch.len() >= LINK_BATCH { break }
-                next = inbox.recv_timeout(0u64)
-            }
-            let update = broker.with { mut b =>
-                for n in 0u64..batch.len() { publish_from_peer(mut b, batch[n]) }
-                if connected { interest_since(b, seen) } else { Option.None }
-            }
-            if move update is .Some((version, wanted)) {
-                seen = version
-                ask_for(outbox, mut asked, wanted.view_of(), mut packet_id)
-            }
-        }
-        std.tasks.CancelSource.cancel(ended)
-        let _report = std.tasks.Task.join_ok(move client)
     }
     std.tasks.CancelSource.close(move ended)
     std.sync.Channel.release(move outbox)
     std.sync.Channel.release(move inbox)
+    outcome
 }
 
-/// `run_link` to peer `n`, started afresh after an end such as a refused login.
+/// Dials the peer at `addr`, over TLS if `contexts` holds one, and runs a
+/// link. `ready` is cancelled once there is nothing left to wait for without a
+/// limit: when the link starts, or when it cannot.
+fn open_link(
+    broker: std.sync.Mutex<Broker>,
+    addr: std.sys.SocketAddr,
+    link: str,
+    mesh: Mesh,
+    contexts: [blood_mqtt.transport.TlsContext],
+    stop: std.tasks.CancelSource,
+    ready: std.tasks.CancelSource,
+) -> LinkEnd needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, blood_mqtt.transport.OpenSsl } {
+    let outcome = LinkEnd.Down
+    let timeout = std.os.Timespec { sec: 5i64, nsec: 0i64 }
+    try {
+        let fd = blood_mqtt.transport.dial(addr, .Some(timeout))?
+        if contexts.is_empty() {
+            std.tasks.CancelSource.cancel(ready)
+            provide { blood_mqtt.transport.TcpTransport(move fd) } {
+                outcome = run_link(broker, link, mesh, stop)
+            }
+        } else {
+            let opened = try blood_mqtt.transport.TlsConn.open(move fd, contexts[0u64])
+            std.tasks.CancelSource.cancel(ready)
+            match move opened {
+                .Ok(conn) => provide { blood_mqtt.transport.TlsTransport(move conn) } {
+                    outcome = run_link(broker, link, mesh, stop)
+                },
+                .Err(error) => {
+                    std.sys.Stdio.eprintln("TLS to peer $link failed")
+                    outcome = LinkEnd.Refused
+                }
+            }
+        }
+    } catch {
+        blood_mqtt.transport.TransportError.Closed
+        | blood_mqtt.transport.TransportError.Truncated
+        | blood_mqtt.transport.TransportError.TimedOut
+        | blood_mqtt.transport.TransportError.Failed { .. } => outcome = LinkEnd.Down,
+    }
+    std.tasks.CancelSource.cancel(ready)
+    outcome
+}
+
+/// `open_link`, given up on if the peer takes too long over the handshake or
+/// `stop` is cancelled during it.
+fn dial_link(
+    broker: std.sync.Mutex<Broker>,
+    addr: std.sys.SocketAddr,
+    link: str,
+    mesh: Mesh,
+    contexts: [blood_mqtt.transport.TlsContext],
+    stop: std.tasks.CancelSource,
+) -> LinkEnd needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, blood_mqtt.transport.OpenSsl } {
+    let ready = std.tasks.CancelSource.new()
+    let outcome = LinkEnd.Down
+    scope {
+        let attempt = fork { open_link(broker, addr, link, mesh, contexts, stop, ready) }
+        let waited = 0u64
+        while !ready.is_cancelled() && !stop.is_cancelled() && waited < HANDSHAKE_NS {
+            let _done = std.tasks.CancelToken.wait_timeout(std.tasks.CancelSource.token(ready), LINK_STEP_NS)
+            waited = waited + LINK_STEP_NS
+        }
+        if ready.is_cancelled() {
+            outcome = std.tasks.Task.join_ok(move attempt)
+        } else {
+            // This ends the handshake's wait on the socket.
+            std.tasks.Task.cancel(move attempt)
+        }
+    }
+    std.tasks.CancelSource.close(move ready)
+    outcome
+}
+
+/// A link to the node at `gossip.dialed[n]`, dialled again whenever it ends.
 fn keep_link(
     broker: std.sync.Mutex<Broker>,
     mesh: Mesh,
     n: u64,
     stop: std.tasks.CancelSource,
-) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
-    while !stop.is_cancelled() && !std.tasks.scope_cancelled() {
-        run_link(broker, mesh.peers[n], mesh, stop)
-        if stop.is_cancelled() { break }
-        std.sys.Stdio.eprintln("a peer refused the link or broke the protocol; trying again")
-        let _stopped = std.tasks.CancelToken.wait_timeout(std.tasks.CancelSource.token(stop), LINK_RETRY_NS)
+) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, blood_mqtt.transport.OpenSsl } {
+    let link: str = broker.with { b => b.gossip.dialed[n].clone() }
+    let parsed: Option<std.sys.SocketAddr> = try { Option.Some(peer_address(link)?) } catch {
+        std.Malformed { at } => Option.None,
     }
+    let .Some(addr) = move parsed else { return }
+    let contexts: Vec<blood_mqtt.transport.TlsContext> = Vec.new_linear()
+    let usable = true
+    if mesh.tls is .Some(tls) {
+        let name: str = tls.server_name.clone() ?? host_of(link)
+        let config = blood_mqtt.transport.TlsConfig.client(name)
+        config.ca_file = tls.ca_file.clone()
+        config.cert_file = tls.cert_file.clone()
+        config.key_file = tls.key_file.clone()
+        let made = try blood_mqtt.transport.TlsContext.new(config)
+        match move made {
+            .Ok(context) => Vec.push_linear(mut contexts, move context),
+            .Err(error) => {
+                std.sys.Stdio.eprintln("cannot set up TLS for peer $link")
+                usable = false
+            }
+        }
+    }
+    let delay = DIAL_AGAIN_NS
+    while usable && !stop.is_cancelled() && !std.tasks.scope_cancelled() {
+        let ending = dial_link(broker, addr, link, mesh, Vec.view_linear(contexts), stop)
+        let wait: u64 = match ending {
+            LinkEnd.Surplus => break,
+            LinkEnd.Refused => {
+                std.sys.Stdio.eprintln("peer $link refused the link; trying again")
+                LINK_RETRY_NS
+            }
+            LinkEnd.Lost => {
+                delay = DIAL_AGAIN_NS
+                DIAL_AGAIN_NS
+            }
+            LinkEnd.Down => {
+                let this = delay
+                delay = if delay * 2u64 > DIAL_AGAIN_MAX_NS { DIAL_AGAIN_MAX_NS } else { delay * 2u64 }
+                this
+            }
+        }
+        let _stopped = std.tasks.CancelToken.wait_timeout(std.tasks.CancelSource.token(stop), wait)
+    }
+    Vec.drain_with(move contexts) { move context => blood_mqtt.transport.TlsContext.free(move context) }
 }
 
-/// Keeps a link to every peer of `mesh` until `stop` is cancelled. The broker
-/// must have joined with `Broker.join_cluster`.
+/// Keeps a link to every peer of `mesh`, and to every one they tell of, until
+/// `stop` is cancelled. The broker must have joined with `Broker.join_cluster`.
 pub fn serve_cluster(
     broker: std.sync.Mutex<Broker>,
     mesh: Mesh,
     stop: std.tasks.CancelSource,
-) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, blood_mqtt.transport.OpenSsl } {
     scope {
         let links: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        for n in 0u64..mesh.peers.len() {
-            Vec.push_linear(mut links, fork { keep_link(broker, mesh, n, stop) })
+        let started = 0u64
+        while !stop.is_cancelled() && !std.tasks.scope_cancelled() {
+            let wanted = broker.with { mut b => to_dial(mut b, mesh.peers.view_of()) }
+            for n in started..wanted {
+                Vec.push_linear(mut links, fork { keep_link(broker, mesh, n, stop) })
+            }
+            started = wanted
+            let _stopped = std.tasks.CancelToken.wait_timeout(std.tasks.CancelSource.token(stop), DISCOVER_NS)
         }
         Vec.drain_with(move links) { move link => std.tasks.Task.join_ok(move link) }
     }

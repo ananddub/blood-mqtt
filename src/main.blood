@@ -10,7 +10,9 @@
 // endpoint, WebSocket and TLS listeners. `broker` may be left out before them.
 //
 // `--peers` joins brokers into a mesh (`broker/cluster.blood`): each forwards to
-// the others what their clients subscribe to.
+// the others what their clients subscribe to, and every retained message. One
+// seed finds the rest; a seed with no seed of its own takes `--peer-advertise`.
+// `--peer-tls` puts the links over TLS.
 //
 // Without `--users` anyone who can reach the broker may connect. A password in
 // that file may be plain or a `sha256$<salt>$<hex>` record. `--ws-origin` lists
@@ -50,7 +52,9 @@ broker flags:
   --users <file>         require a login; one username:password to a line
   --data-dir <dir>       keep retained messages and sessions across restarts
   --wal-sync <mode>      when the log is synced: batch (default) or always
-  --peers <list>         other nodes of a mesh, as ip:port, comma-separated
+  --peers <list>         seed nodes of a mesh, as ip:port, comma-separated
+  --peer-advertise <a>   where other nodes dial this one: ip:port, or auto
+  --peer-tls             links between nodes use TLS; peers are TLS ports
   --peer-auth <file>     username:password the links to --peers log in with
   --no-plain             no plain TCP listener; needs --ws-port or --tls-cert
   --max-connections <n>  connections and sessions allowed (default 1024000)
@@ -84,9 +88,12 @@ struct BrokerArgs {
     users_file: Option<str>,
     data_dir: Option<str>,
     no_plain: bool,
-    /// The other nodes of the mesh; empty for a broker on its own.
-    peers: Vec<std.sys.SocketAddr>,
+    /// The seed nodes of the mesh, as written.
+    peers: Vec<str>,
     peer_auth: Option<str>,
+    /// `ip:port` or `auto`; a node with this or `peers` is in a mesh.
+    peer_advertise: Option<str>,
+    peer_tls: bool,
     /// `--wal-sync`: true for `batch`, false for `always`; only with `data_dir`.
     wal_batch: Option<bool>,
     /// The browser origins the WebSocket listener admits; empty admits any.
@@ -155,6 +162,8 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
         no_plain: false,
         peers: Vec.new(),
         peer_auth: .None,
+        peer_advertise: .None,
+        peer_tls: false,
         wal_batch: .None,
         ws_origins: Vec.new(),
     }
@@ -166,9 +175,9 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
     while i < args.len() {
         let flag = args[i].clone()
         let value = i + 1u64
-        // The one flag without a value.
-        if flag == "--no-plain" {
-            found.no_plain = true
+        // The two flags without a value.
+        if flag == "--no-plain" || flag == "--peer-tls" {
+            if flag == "--no-plain" { found.no_plain = true } else { found.peer_tls = true }
             i = value
             continue
         }
@@ -188,12 +197,14 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
             found.data_dir = .Some(text_at(args, value)?)
         } else if flag == "--peers" {
             for entry in text_at(args, value)?.split(",") {
-                let peer: Option<std.sys.SocketAddr> = try { Option.Some(peer_of(entry.trim().clone())?) } catch {
-                    std.Malformed { at } => Option.None,
-                }
-                let .Some(addr) = move peer else { fail std.Malformed { at: value } }
-                found.peers.push(move addr)
+                let peer: str = entry.trim().clone()
+                if !is_peer_address(peer) { fail std.Malformed { at: value } }
+                found.peers.push(move peer)
             }
+        } else if flag == "--peer-advertise" {
+            let addr: str = text_at(args, value)?.clone()
+            if addr != "auto" && !is_peer_address(addr) { fail std.Malformed { at: value } }
+            found.peer_advertise = .Some(move addr)
         } else if flag == "--peer-auth" {
             found.peer_auth = .Some(text_at(args, value)?)
         } else if flag == "--wal-sync" {
@@ -240,8 +251,11 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
     if found.key.is_some() != tls || (!tls && (found.ca.is_some() || found.tls_port.is_some() || found.wss_port.is_some())) {
         fail std.Malformed { at: args.len() }
     }
-    // Peers dial each other's plain listener, and there is no one else to log in to.
-    if (!found.peers.is_empty() && found.no_plain) || (found.peer_auth.is_some() && found.peers.is_empty()) {
+    // Peers dial each other's plain listener, or with `--peer-tls` the TLS one.
+    let meshed = !found.peers.is_empty() || found.peer_advertise.is_some()
+    if (meshed && found.no_plain && !found.peer_tls) || (found.peer_tls && (!meshed || !tls))
+        || (found.peer_auth.is_some() && !meshed)
+    {
         fail std.Malformed { at: args.len() }
     }
     // There is no log without a directory.
@@ -280,23 +294,38 @@ fn address_of(ip: str, port: u16) -> std.sys.SocketAddr fails { std.Malformed } 
     .V4 { ip: std.sys.Ipv4Addr.parse(ip)?, port }
 }
 
-/// `ip:port`, an IPv6 address in brackets.
-fn peer_of(text: str) -> std.sys.SocketAddr fails { std.Malformed } {
-    let bracketed = text.starts_with("[")
-    let parts = if bracketed { text.split("]:") } else { text.split(":") }
-    if parts.len() != 2u64 { fail std.Malformed { at: 0u64 } }
-    let ip: str = if bracketed {
-        let size = parts[0u64].len()
-        parts[0u64][1u64..size].clone()
-    } else {
-        parts[0u64].clone()
+fn is_peer_address(text: str) -> bool {
+    try {
+        let _addr = blood_mqtt.broker.peer_address(text)?
+        true
+    } catch {
+        std.Malformed { at } => false,
     }
-    let number = try { std.num.parse_u64(parts[1u64])? } catch {
-        std.Malformed { at } => 0u64,
-        std.Overflow { .. } => 0u64,
+}
+
+/// What the other nodes are told to dial: `--peer-advertise`, or else `--bind`,
+/// or for a wildcard bind this host's first address, loopback if the seeds are.
+fn advertised(asked: BrokerArgs, port: u16) -> Option<str> needs { std.sys.Net } {
+    if asked.peer_advertise is .Some(addr) && addr != "auto" { return .Some(addr.clone()) }
+    let bind = asked.bind.clone()
+    if bind != "0.0.0.0" && bind != "::" {
+        return if bind.contains(":") { .Some("[$bind]:$port") } else { .Some("$bind:$port") }
     }
-    if number == 0u64 || number > 65535u64 { fail std.Malformed { at: 0u64 } }
-    address_of(ip, number.to_u16())?
+    let local = !asked.peers.is_empty()
+    for n in 0u64..asked.peers.len() {
+        if !asked.peers[n].starts_with("127.") && !asked.peers[n].starts_with("[::1]") { local = false }
+    }
+    if local { return .Some("127.0.0.1:$port") }
+    try {
+        let addrs = std.sys.Net.local_addrs()?
+        for n in 0u64..addrs.len() {
+            let ip = "${addrs[n]}"
+            if !ip.starts_with("127.") { return .Some("$ip:$port") }
+        }
+        Option.None
+    } catch {
+        std.sys.IoError { path, kind } => Option.None,
+    }
 }
 
 /// The `username:password` on the first line of the `--peer-auth` file.
@@ -448,7 +477,8 @@ fn run_broker(asked: BrokerArgs)
     let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     defer { let _closed = try std.sys.SignalWatcher.close(move watcher) }
     // What a peer's link publishes is written when a loop next wakes.
-    let poll_ns: u64 = if asked.peers.is_empty() { 0u64 } else { PEER_POLL_NS }
+    let in_mesh = !asked.peers.is_empty() || asked.peer_advertise.is_some()
+    let poll_ns: u64 = if in_mesh { PEER_POLL_NS } else { 0u64 }
     let options = blood_mqtt.broker.ServerOptions { max_connections: asked.max_connections, poll_ns }
     let shard_config = blood_mqtt.broker.ShardConfig { shards: asked.shards, options }
     let shards = blood_mqtt.broker.shard_count(shard_config)
@@ -504,19 +534,34 @@ fn run_broker(asked: BrokerArgs)
         }
         state.sync_in_batches(asked.wal_batch ?? true)
     }
-    let meshed = !asked.peers.is_empty()
-    if meshed { state.join_cluster() }
+    let meshed = !asked.peers.is_empty() || asked.peer_advertise.is_some()
+    let advertise: Option<str> = if meshed {
+        advertised(asked, if asked.peer_tls { tls_port } else { relay_port })
+    } else {
+        .None
+    }
+    let peer_tls: Option<blood_mqtt.broker.PeerTls> = if asked.peer_tls {
+        .Some(blood_mqtt.broker.PeerTls {
+            ca_file: asked.ca.clone(), cert_file: asked.cert.clone(), key_file: asked.key.clone(),
+        })
+    } else {
+        .None
+    }
     let mesh = blood_mqtt.broker.Mesh {
         peers: asked.peers.clone(),
         // Tells this node's links from those of every other.
         node: "${std.sys.Clock.wall().ns}-${asked.port}",
         username: if login is .Some((name, secret)) { .Some(name.clone()) } else { .None },
         password: if login is .Some((name, secret)) { .Some(secret.clone()) } else { .None },
+        advertise: advertise.clone(),
+        tls: move peer_tls,
     }
+    if meshed { state.join_cluster(mesh, std.sys.Clock.wall().ns.to_u64()) }
     let broker = std.sync.Mutex.new(move state)
     let metrics = broker.with { b => b.metrics() }
     let plain: str = if asked.no_plain { "no plain TCP listener" } else { "broker on $host:${asked.port}" }
     say("$plain (MQTT 3.1.1 and 5.0), $shards event loop(s), Ctrl+C to stop")
+    if meshed { say("in a mesh, reached at ${advertise ?? "no address"}") }
     if asked.data_dir.is_some() { say("data in $snapshot") }
     if asked.metrics_port is .Some(port) { say("metrics on http://$host:$port/metrics") }
     if asked.ws_port is .Some(port) { say("WebSocket on ws://$host:$port") }

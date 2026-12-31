@@ -85,7 +85,9 @@ pub fn Broker.subscribe_as(
                 || (v5 && !extras.options.is_empty() && (extras.options[n] & blood_mqtt.codec.NO_LOCAL) != 0u8)))
         {
             .Some(if v5 { blood_mqtt.codec.REASON_TOPIC_FILTER_INVALID } else { blood_mqtt.codec.SUBACK_FAILURE })
-        } else if !may_subscribe(b, i, if share_name(filter) is .Some(share) { share.filter.clone() } else { filter.clone() }) {
+        // A peer's hello is not a subscription to anything, so no rule covers it.
+        } else if !(b.cluster && is_link(b, i) && filter.starts_with(PEER_HELLO))
+            && !may_subscribe(b, i, if share_name(filter) is .Some(share) { share.filter.clone() } else { filter.clone() }) {
             .Some(if v5 { blood_mqtt.codec.REASON_NOT_AUTHORIZED } else { blood_mqtt.codec.SUBACK_FAILURE })
         } else {
             .None
@@ -111,6 +113,8 @@ pub fn Broker.subscribe_as(
     let answer = blood_mqtt.codec.Packet.Suback { packet_id, return_codes: codes.clone() }
     if !enqueue_packet(mut b, conn, answer) { return .None }
 
+    // A peer gets retained messages from `sync_retained`, not by subscribing.
+    if b.cluster && b.gossip.synced.lookup(key) is .Some(_) { return .Some(codes) }
     for n in 0u64..subscriptions.len() {
         if !replay[n] { continue }
         let filter = subscriptions[n].filter

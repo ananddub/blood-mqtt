@@ -127,18 +127,31 @@ fn resolve_alias(mut b: Broker, i: u64, publish: blood_mqtt.codec.Publish) -> Al
     .Refused(blood_mqtt.codec.REASON_PROTOCOL_ERROR)
 }
 
+/// `retain_message` for one just published, which in a mesh the peers get too.
+fn retain_published(mut b: Broker, message: blood_mqtt.codec.Publish, expires_ns: u64) {
+    retain_message(mut b, message, expires_ns)
+    if b.cluster && !b.from_peer { sync_retained(mut b, message, expires_ns) }
+}
+
+/// Whether link session `key` is not to get `message` by its subscriptions: a
+/// peer's own, a mesh topic, or a retained one, which `sync_retained` sends.
+fn kept_from_link(b: Broker, key: u64, message: blood_mqtt.codec.Publish) -> bool {
+    b.links_in.lookup(key) is .Some(_) && (b.from_peer || message.topic.starts_with(PEER_PREFIX)
+        || (message.retain && b.gossip.synced.lookup(key) is .Some(_)))
+}
+
 /// `message` has a valid topic and a QoS of 0 or 1. `publisher` is the session
 /// it came from, or 0.
 fn route(mut b: Broker, publisher: u64, message: blood_mqtt.codec.Publish) -> Fanout {
     // Without properties there is nothing to filter, and no need for a copy.
     if message.properties.is_empty() {
-        if message.retain { retain_message(mut b, message, 0u64) }
+        if message.retain { retain_published(mut b, message, 0u64) }
         return fan_out(mut b, publisher, message, 0u64)
     }
     let copy = message.clone()
     copy.properties = forwarded(message.properties)
     let expires_ns = expiry_of(copy.properties)
-    if copy.retain { retain_message(mut b, copy, expires_ns) }
+    if copy.retain { retain_published(mut b, copy, expires_ns) }
     fan_out(mut b, publisher, copy, expires_ns)
 }
 
@@ -154,7 +167,7 @@ fn fan_out(mut b: Broker, publisher: u64, copy: blood_mqtt.codec.Publish, expire
     for n in 0u64..resolved.targets.len() {
         let found = resolved.targets[n]
         // What a peer forwarded goes to no other peer.
-        if b.from_peer && b.links_in.lookup(b.sessions[found.session].key) is .Some(_) { continue }
+        if b.cluster && kept_from_link(b, b.sessions[found.session].key, copy) { continue }
         let qos: u8 = if found.qos < copy.qos { found.qos } else { copy.qos }
         // Otherwise only a new subscription gets a message marked as retained.
         let retain = found.retain_as_published && copy.retain

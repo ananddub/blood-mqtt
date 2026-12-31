@@ -21,8 +21,9 @@
 - **Control:** username and password login (passwords plain or salted SHA-256),
   topic ACL, WebSocket origin checking, per-connection publish rate limiting and
   connection limits.
-- **Clustering:** an optional peer mesh (`--peers`) that forwards messages to the
-  nodes with subscribers for them.
+- **Clustering:** an optional peer mesh (`--peers`) found from one seed, with
+  optional TLS between nodes, that forwards messages to the nodes with
+  subscribers for them and keeps retained messages on all.
 - **Operations:** Prometheus `GET /metrics`, one event loop by default or one per
   CPU (`--shards 0`), and a container image with no shell or package manager.
 
@@ -100,7 +101,9 @@ send no username, so they cannot connect to a broker started with `--users`.
 | `--shards <n>` | 1 | Event loops; `0` is one per CPU |
 | `--data-dir <dir>` | off | Keep retained messages and sessions across restarts |
 | `--wal-sync <mode>` | batch | When the log is synced: `batch` or `always`; needs `--data-dir` |
-| `--peers <list>` | off | Other nodes of a mesh, as `ip:port`, comma-separated |
+| `--peers <list>` | off | Seed nodes of a mesh, as `ip:port`, comma-separated |
+| `--peer-advertise <a>` | from `--bind` | Where other nodes dial this one: `ip:port` or `auto` |
+| `--peer-tls` | off | Links between nodes use TLS; needs `--tls-cert` |
 | `--peer-auth <file>` | off | `username:password` the links to the peers log in with |
 | `--no-plain` | off | No plain TCP listener; needs `--ws-port` or `--tls-cert` |
 | `--metrics-port <port>` | off | Prometheus `GET /metrics` |
@@ -275,39 +278,73 @@ is not refused, and the kernel splits connections between the two.
 
 ## Peer mesh
 
-    ./blood_mqtt broker 1883 --bind 10.0.0.1 --peers 10.0.0.2:1883,10.0.0.3:1883
-    ./blood_mqtt broker 1883 --bind 10.0.0.2 --peers 10.0.0.1:1883,10.0.0.3:1883
-    ./blood_mqtt broker 1883 --bind 10.0.0.3 --peers 10.0.0.1:1883,10.0.0.2:1883
+    ./blood_mqtt broker 1883 --bind 10.0.0.1 --peer-advertise auto
+    ./blood_mqtt broker 1883 --bind 10.0.0.2 --peers 10.0.0.1:1883
+    ./blood_mqtt broker 1883 --bind 10.0.0.3 --peers 10.0.0.1:1883
 
-Each node dials every other on its plain MQTT port and subscribes there to the
-topic filters its own clients hold, so a message goes only to nodes that want it.
-A client may connect to any node. A message a node received from a peer is given
-to its own subscribers and never sent on, so **every node must list all the
-others**, and none should list itself.
+One seed is enough: each node tells those it dials where to dial it back, and
+they tell each other, so every node ends up linked to every other. The seed
+needs `--peer-advertise` (or `--peers` of its own) to be part of a mesh, and more
+than one seed may be listed. A node is told apart from the rest even when two
+addresses reach it.
+
+A node gives out `--peer-advertise ip:port`, or else its `--bind` address and
+port. With a wildcard `--bind`, or `auto`, it is the host's first address that is
+not loopback, or `127.0.0.1` when every seed is loopback. Give it explicitly on a
+host with several networks, or behind NAT.
+
+Each node subscribes on the others to the topic filters its own clients hold, so
+a message goes only to nodes that want it, and a message received from a peer is
+never sent on. A retained message goes to every node, whether it is wanted there
+or not, and so does its deletion. A node that joins, or comes back, gets all of
+both. Where nodes differ, the one published latest wins, by their wall clocks:
+keep them in step (NTP).
 
 With `--users`, add `--peer-auth` with a `username:password` line that the other
 nodes accept, and let that user read what is to cross the mesh in their `--acl`.
+Give every node the same line. **Use `--peer-auth` on any network you do not
+trust:** a node only dials an address it is told of by a link that knows that
+password. Without it, any client can name itself a peer and have the node dial
+it.
 
-What a mesh does not do:
+### TLS between nodes
 
-- **Sessions and retained messages stay on their node.** A client that moves to
-  another node starts afresh. The first subscription to a filter on a node brings
-  the peers' retained messages for it, delivered as ordinary messages; later
-  subscribers there do not get them, and a reconnecting link delivers them again.
-- **No delivery across an outage.** Links are clean sessions: what is published
-  while one is down does not cross it. Across a link a message has at most QoS 1,
-  and a full queue drops QoS 0 as for any client.
-- **No encryption.** Links are plain TCP, `--peer-auth` password included, so
-  keep them on a private network. `--no-plain` cannot be used with `--peers`.
+    ./blood_mqtt broker 1883 --bind 10.0.0.1 --tls-cert node.crt --tls-key node.key \
+        --tls-ca ca.crt --peer-tls --peer-advertise auto --no-plain
+    ./blood_mqtt broker 1883 --bind 10.0.0.2 --tls-cert node.crt --tls-key node.key \
+        --tls-ca ca.crt --peer-tls --peers 10.0.0.1:8883 --no-plain
+
+With `--peer-tls` links are made to the other nodes' TLS ports, so list and
+advertise those (`--tls-port`, 8883 by default). A node's certificate must name
+the IP address it is dialled by (a `subjectAltName` of `IP:10.0.0.1`), and be
+signed by `--tls-ca`, or by a CA the system trusts when that is not given. A link
+shows the node's own certificate, so with `--tls-ca` it must be usable as a
+client certificate too. Every node of a mesh needs `--peer-tls`, or none.
+
+### Limits
+
+- **Sessions stay on their node.** A client that moves to another node starts
+  afresh.
+- **No delivery across an outage,** except for retained messages: links are clean
+  sessions. Across a link a message has at most QoS 1, and a full queue drops
+  QoS 0 as for any client.
+- **Joining sends retained messages through one session queue,** so what is over
+  its limits (1000 waiting, 8 MiB) may not arrive at once.
+- Publish times are not saved: after a restart, retained messages read from disk
+  give way to what other nodes published while running, and two nodes that both
+  restarted with different ones each keep their own.
+- Deletions are remembered in memory only. A node that was away while a message
+  was deleted brings it back if every other node has restarted since.
 - **Shared subscriptions are per node.** A group with members on two nodes gets
   each message once on each.
 - A new subscription takes a moment to reach the peers, so a message published on
   another node right after its `SUBACK` may be missed.
 - Delivery across nodes waits for the receiving node's event loop: up to 2 ms
   with one loop, 20 ms with `--shards`.
+- A node that is gone for good is still dialled until the others restart.
 
-Client ids beginning `$peer/` are taken for links: such a client's subscriptions
-are not passed to peers, and it gets nothing that came from one.
+Client ids beginning `$peer/`, and topics under it, belong to the mesh. All nodes
+of a mesh must run the same version.
 
 ## Access rules and rate limits
 
