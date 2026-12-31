@@ -1,0 +1,95 @@
+// Packets and inboxes shared by the broker tests.
+namespace blood_mqtt.broker
+
+fn publication(topic: str, payload: [u8], qos: u8, retain: bool) -> blood_mqtt.codec.Publish {
+    blood_mqtt.codec.Publish {
+        topic: topic.clone(),
+        payload: payload.to_vec(),
+        qos,
+        retain,
+        dup: false,
+        packet_id: if qos == 1u8 { 900u16 } else { 0u16 },
+    }
+}
+
+fn connecting(client_id: str, clean: bool) -> blood_mqtt.codec.Connect {
+    blood_mqtt.codec.Connect {
+        client_id: client_id.clone(),
+        clean_session: clean,
+        keep_alive: 60u16,
+        will: .None,
+        username: .None,
+        password: .None,
+    }
+}
+
+fn with_will(client_id: str, topic: str, retain: bool) -> blood_mqtt.codec.Connect {
+    let connect = connecting(client_id, true)
+    connect.will = .Some(blood_mqtt.codec.Will { topic: topic.clone(), message: [0x21u8], qos: 1u8, retain })
+    connect
+}
+
+fn with_user(client_id: str, name: str, password: [u8]) -> blood_mqtt.codec.Connect {
+    let connect = connecting(client_id, false)
+    connect.username = .Some(name.clone())
+    connect.password = .Some(password.to_vec())
+    connect
+}
+
+fn wanting(filter: str, qos: u8) -> Vec<blood_mqtt.codec.Subscription> {
+    [blood_mqtt.codec.Subscription { filter: filter.clone(), qos }]
+}
+
+/// The next queued packet, never blocking.
+fn take(inbox: std.sync.Channel<Vec<u8>>) -> Option<blood_mqtt.codec.Packet> {
+    match inbox.try_recv() {
+        .Ok(wire) => try {
+            match blood_mqtt.codec.decode(wire, 4096u64)? {
+                blood_mqtt.codec.Decoded.NeedMore => Option.None,
+                blood_mqtt.codec.Decoded.Complete { packet, used } => Option.Some(packet),
+            }
+        } catch {
+            blood_mqtt.codec.CodecError { fault } => Option.None,
+        },
+        .Err(e) => Option.None,
+    }
+}
+
+/// `session_present` when the next packet is an accepting or refusing CONNACK.
+fn connack_is(inbox: std.sync.Channel<Vec<u8>>, present: bool, code: u8) -> bool {
+    match take(inbox) {
+        .Some(packet) => match packet {
+            blood_mqtt.codec.Packet.Connack { session_present, return_code } =>
+                session_present == present && return_code == code,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+/// The packet id of the next packet, if it is this PUBLISH.
+priv fn publish_is(
+    inbox: std.sync.Channel<Vec<u8>>,
+    topic: str,
+    qos: u8,
+    retain: bool,
+    dup: bool,
+) -> Option<u16> {
+    match take(inbox) {
+        .Some(packet) => match packet {
+            blood_mqtt.codec.Packet.Publish { publish } => if publish.topic == topic && publish.qos == qos
+                && publish.retain == retain && publish.dup == dup
+            { .Some(publish.packet_id) } else { .None },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn skip(inbox: std.sync.Channel<Vec<u8>>) {
+    let _packet = take(inbox)
+}
+
+fn inbox() -> std.sync.Channel<Vec<u8>> {
+    std.sync.Channel.new<Vec<u8>>(64u64)
+}

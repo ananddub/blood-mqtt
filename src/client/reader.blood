@@ -102,15 +102,16 @@ fn read_loop(
     let received = blood_mqtt.transport.Inbox.new()
     loop {
         let problem: Option<End> = try {
-            let got = blood_mqtt.transport.recv_as(mut received, max_packet, link.version)?
-            let blood_mqtt.transport.Received { packet, extras, version } = got
-            dispatch(move packet, move extras, link, inbox, notices)
+            try {
+                let got = blood_mqtt.transport.recv_as(mut received, max_packet, link.version)?
+                let blood_mqtt.transport.Received { packet, extras, version } = got
+                dispatch(move packet, move extras, link, inbox, notices)
+            } catch {
+                blood_mqtt.codec.CodecError { fault } => Option.Some(End.Protocol { fault }),
+                _ => ?,
+            }
         } catch {
-            blood_mqtt.transport.TransportError.Closed => Option.Some(End.Closed),
-            blood_mqtt.transport.TransportError.Truncated => Option.Some(End.Closed),
-            blood_mqtt.transport.TransportError.TimedOut => Option.Some(End.Io),
-            blood_mqtt.transport.TransportError.Failed { kind } => Option.Some(End.Io),
-            blood_mqtt.codec.CodecError { fault } => Option.Some(End.Protocol { fault }),
+            error => Option.Some(lost(error)),
         }
         if problem is .Some(why) {
             if !link.goodbye.is_cancelled() { finish(why, link, stop) }

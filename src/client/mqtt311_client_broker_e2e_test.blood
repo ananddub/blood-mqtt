@@ -73,7 +73,7 @@ fn broker_round(listener: std.os.Fd, port: u16, inbox: std.sync.Channel<blood_mq
     ok
 }
 
-test "mqtt e2e: publish reaches a subscriber, also after a broker restart" {
+test "mqtt 3.1.1: e2e: publish reaches a subscriber, also after a broker restart" {
     provide { std.sys.Net.Live, std.tasks.PoolTasks } {
         let listener = listen_on(0u16)
         let port = port_of(listener)
@@ -131,12 +131,17 @@ fn take_one_publish(listener: std.os.Fd, ack: bool) -> Vec<u8> needs { std.sys.N
             }
         }
     } catch {
-        e => {}
+        std.sys.IoError { path, kind } => payload.clear(),
+        blood_mqtt.transport.TransportError.Closed
+        | blood_mqtt.transport.TransportError.Truncated
+        | blood_mqtt.transport.TransportError.TimedOut
+        | blood_mqtt.transport.TransportError.Failed { .. } => payload.clear(),
+        blood_mqtt.codec.CodecError { fault } => payload.clear(),
     }
     payload
 }
 
-test "mqtt e2e: an unacknowledged publish is sent again on the next connection" {
+test "mqtt 3.1.1: e2e: an unacknowledged publish is sent again on the next connection" {
     provide { std.sys.Net.Live, std.tasks.PoolTasks } {
         let listener = listen_on(0u16)
         defer std.sys.Net.close_quiet(move listener)
@@ -167,7 +172,7 @@ test "mqtt e2e: an unacknowledged publish is sent again on the next connection" 
     }
 }
 
-test "mqtt e2e: gives up after max_attempts, keeping what was queued" {
+test "mqtt 3.1.1: e2e: gives up after max_attempts, keeping what was queued" {
     provide { std.sys.Net.Live, std.tasks.PoolTasks } {
         // A port that was just free: nothing listens on it.
         let listener = listen_on(0u16)
@@ -194,7 +199,7 @@ test "mqtt e2e: gives up after max_attempts, keeping what was queued" {
     }
 }
 
-test "mqtt e2e: backoff doubles up to the limit, and only transient ends retry" {
+test "client reconnect: backoff doubles up to the limit, and only transient ends retry" {
     assert next_delay(100u64, 30_000u64) == 200u64
     assert next_delay(20_000u64, 30_000u64) == 30_000u64
     assert next_delay(30_000u64, 30_000u64) == 30_000u64

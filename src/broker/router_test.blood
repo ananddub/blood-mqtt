@@ -1,0 +1,65 @@
+// Topic matching and the router, for every protocol version.
+namespace blood_mqtt.broker
+
+test "topic matching: literals and +" {
+    assert topic_matches("a/b", "a/b")
+    assert !topic_matches("a/b", "a/c")
+    assert !topic_matches("a/b", "a/b/c")
+    assert !topic_matches("a/b/c", "a/b")
+    assert !topic_matches("A", "a")
+    assert topic_matches("a/+/c", "a/b/c")
+    assert topic_matches("a/+/c", "a//c")
+    assert !topic_matches("a/+", "a")
+    assert !topic_matches("a/+", "a/b/c")
+    assert topic_matches("a/+", "a/")
+    assert topic_matches("+/+", "/x")
+    assert !topic_matches("+", "/x")
+}
+
+test "topic matching: # , $ topics and invalid input" {
+    assert topic_matches("#", "a/b/c")
+    assert topic_matches("a/#", "a")
+    assert topic_matches("a/#", "a/b/c")
+    assert !topic_matches("a/#", "ab")
+    assert topic_matches("+/b/#", "a/b")
+    assert !topic_matches("#", "$$SYS/load")
+    assert !topic_matches("+/load", "$$SYS/load")
+    assert topic_matches("$$SYS/#", "$$SYS/load")
+    assert !topic_matches("a#", "a")
+    assert !topic_matches("#", "a/+")
+    assert !topic_matches("#", "")
+}
+
+test "broker router: one match per client at the highest QoS" {
+    let router = Router.new()
+    router.subscribe(1u64, "a/#", 0u8)
+    router.subscribe(1u64, "a/+", 1u8)
+    router.subscribe(2u64, "a/b", 0u8)
+    let found = router.matches("a/b")
+    assert found.len() == 2u64
+    assert found[0u64].client == 1u64 && found[0u64].qos == 1u8
+    assert found[1u64].client == 2u64 && found[1u64].qos == 0u8
+    router.subscribe(1u64, "a/+", 0u8)
+    assert router.matches("a/b")[0u64].qos == 0u8
+    router.remove_client(1u64)
+    assert router.matches("a/b").len() == 1u64
+}
+
+test "broker router: leaving and unsubscribing keep the other clients' routes" {
+    let router = Router.new()
+    for client in 1u64..6u64 { router.subscribe(client, "t", 0u8) }
+    router.subscribe(2u64, "u", 1u8)
+    router.remove_client(2u64)
+    router.remove_client(2u64)
+    assert router.matches("t").len() == 4u64
+    assert router.matches("u").is_empty()
+    // The client that moved into the gap is still found by its own number.
+    assert router.unsubscribe(5u64, "t")
+    assert !router.unsubscribe(5u64, "t")
+    router.remove_client(4u64)
+    let found = router.matches("t")
+    assert found.len() == 2u64
+    assert found[0u64].client + found[1u64].client == 4u64
+    router.subscribe(5u64, "t", 1u8)
+    assert router.matches("t").len() == 3u64
+}

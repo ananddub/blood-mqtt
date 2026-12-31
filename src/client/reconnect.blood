@@ -8,6 +8,7 @@
 // that must survive in `Options`.
 namespace blood_mqtt.client
 
+@derive(Copy)
 pub struct Reconnect {
     /// Delay before the first retry; it doubles up to `max_delay_ms`.
     initial_delay_ms: u64 = 100u64,
@@ -68,7 +69,10 @@ fn connect_once(
             run_session(options, resend, outbox, inbox, notices, stop, user_stop)
         }
     } catch {
-        e => {
+        blood_mqtt.transport.TransportError.Closed
+        | blood_mqtt.transport.TransportError.Truncated
+        | blood_mqtt.transport.TransportError.TimedOut
+        | blood_mqtt.transport.TransportError.Failed { .. } => {
             // Nothing was sent, so everything is still to be resent.
             let unacked: Vec<blood_mqtt.codec.Publish> = Vec.new()
             for i in 0u64..resend.len() { unacked.push(resend[i].clone()) }

@@ -46,8 +46,8 @@ fn settle(move pending: InFlightPublish, mut s: MqttSession) {
     let id = packet_id_of(pending)
     match ack(move pending, mut s, id) {
         Acked.Delivered => {}
-        Acked.NotMine { pending } => {
-            settle(move pending, mut s)
+        Acked.NotMine { pending: other } => {
+            settle(move other, mut s)
             assert false
         }
     }
@@ -61,13 +61,13 @@ fn finish(move s: MqttSession) -> Vec<u8> {
     match result {
         Disconnected.Closed { wire } => wire,
         Disconnected.Busy { session, in_flight } => {
-            finish(move session)
+            let _ = finish(move session)
             assert false
         }
     }
 }
 
-test "mqtt session: open sends CONNECT and disconnect sends DISCONNECT" {
+test "mqtt 3.1.1: session: open sends CONNECT and disconnect sends DISCONNECT" {
     let opened = try { open(connect_for("id"))? } catch {
         blood_mqtt.codec.CodecError { fault } => { assert false }
     }
@@ -79,7 +79,7 @@ test "mqtt session: open sends CONNECT and disconnect sends DISCONNECT" {
     assert std.bytes.eq(finish(move session), [0xE0u8, 0u8])
 }
 
-test "mqtt session qos 0: nothing to track" {
+test "mqtt 3.1.1: session qos 0: nothing to track" {
     let s = start("a")
     match send_qos(mut s, 0u8) {
         Sent.Untracked { wire } =>
@@ -92,7 +92,7 @@ test "mqtt session qos 0: nothing to track" {
     let _bye = finish(move s)
 }
 
-test "mqtt session qos 1: ack frees the publish" {
+test "mqtt 3.1.1: session qos 1: ack frees the publish" {
     let s = start("a")
     match send_qos(mut s, 1u8) {
         Sent.Tracked { wire, pending } => {
@@ -104,7 +104,7 @@ test "mqtt session qos 1: ack frees the publish" {
     let _bye = finish(move s)
 }
 
-test "mqtt session qos 1: a PUBACK for another id keeps the publish pending" {
+test "mqtt 3.1.1: session qos 1: a PUBACK for another id keeps the publish pending" {
     let s = start("a")
     let first = send_tracked(mut s)
     let second = send_tracked(mut s)
@@ -117,7 +117,7 @@ test "mqtt session qos 1: a PUBACK for another id keeps the publish pending" {
     let _bye = finish(move s)
 }
 
-test "mqtt session: disconnect is refused while a publish is in flight" {
+test "mqtt 3.1.1: session: disconnect is refused while a publish is in flight" {
     let s = start("a")
     let pending = send_tracked(mut s)
     let result = try { disconnect(move s)? } catch {
@@ -142,31 +142,31 @@ test "mqtt session: disconnect is refused while a publish is in flight" {
 /// Retries until the session gives up, checking each resend on the way.
 fn exhaust(move pending: InFlightPublish, mut s: MqttSession, resends: u64) -> u64 {
     match retry(move pending, mut s) {
-        Retried.Resend { wire, pending } => {
+        Retried.Resend { wire, pending: next } => {
             // Same packet id as the first send, with DUP set.
             assert std.bytes.eq(wire, [0x3Au8, 7u8, 0u8, 1u8, 0x74u8, 0u8, 1u8, 0x68u8, 0x69u8])
-            exhaust(move pending, mut s, resends + 1u64)
+            exhaust(move next, mut s, resends + 1u64)
         }
         Retried.GaveUp { message } => {
             assert message.packet_id == 1u16
             resends
         }
-        Retried.WrongSession { pending } => {
-            settle(move pending, mut s)
+        Retried.WrongSession { pending: other } => {
+            settle(move other, mut s)
             assert false
             resends
         }
     }
 }
 
-test "mqtt session qos 1: retry resends with DUP, then gives the message back" {
+test "mqtt 3.1.1: session qos 1: retry resends with DUP, then gives the message back" {
     let s = start("a")
     let pending = send_tracked(mut s)
     assert exhaust(move pending, mut s, 0u64) == MAX_RETRIES
     let _bye = finish(move s)
 }
 
-test "mqtt session qos 1: another session cannot ack or retry a publish" {
+test "mqtt 3.1.1: session qos 1: another session cannot ack or retry a publish" {
     let a = start("a")
     let b = start("b")
     let from_a = send_tracked(mut a)
@@ -188,7 +188,7 @@ test "mqtt session qos 1: another session cannot ack or retry a publish" {
     let _bye_b = finish(move b)
 }
 
-test "mqtt session: QoS 2 is refused and leaves the session usable" {
+test "mqtt 3.1.1: session: QoS 2 is refused and leaves the session usable" {
     let s = start("a")
     let refused = try {
         match publish(mut s, "t", [1u8], 2u8, false)? {
@@ -206,7 +206,7 @@ test "mqtt session: QoS 2 is refused and leaves the session usable" {
     let _bye = finish(move s)
 }
 
-test "mqtt session: packet ids wrap past zero and skip ids in flight" {
+test "mqtt 3.1.1: session: packet ids wrap past zero and skip ids in flight" {
     let s = start("a")
     let first = send_tracked(mut s)
     s.next_id = 65535u16

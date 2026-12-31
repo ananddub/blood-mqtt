@@ -1,4 +1,4 @@
-// The server over loopback TCP. Run: blood test -k server
+// MQTT 3.1.1: the server over loopback TCP. Run: blood test -k "server tcp"
 namespace blood_mqtt.broker
 
 const LIMIT: u64 = 65_536u64
@@ -13,7 +13,7 @@ fn hello_from(client_id: str, keep_alive: u16) -> blood_mqtt.codec.Connect {
 fn receive(mut inbox: blood_mqtt.transport.Inbox) -> Option<blood_mqtt.codec.Packet>
     needs { blood_mqtt.transport.Transport }
 {
-    next_packet(mut inbox, LIMIT)
+    blood_mqtt.transport.next_packet(mut inbox, LIMIT)
 }
 
 fn say(packet: blood_mqtt.codec.Packet) needs { blood_mqtt.transport.Transport } {
@@ -90,37 +90,6 @@ fn say_nothing(port: u16) needs { std.sys.Net } fails { blood_mqtt.transport.Tra
     }
 }
 
-@timeout(ms: 30000)
-test "server tcp: keep-alive, will, connect deadline and shutdown" {
-    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
-        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
-        defer std.sys.Net.close_quiet(move listener)
-        let port = std.sys.Net.local_port(listener)?
-        let broker = std.sync.Mutex.new(Broker.new(Config {}))
-        let stop = std.tasks.CancelSource.new()
-        scope {
-            let server = fork {
-                serve(listener, broker, ServerOptions { max_connections: 4u64, connect_timeout_ms: 300u64 }, stop)
-            }
-            let dialled = try {
-                say_nothing(port)?
-                watch_keep_alive(port)?
-                true
-            } catch {
-                blood_mqtt.transport.TransportError.Closed
-                | blood_mqtt.transport.TransportError.Truncated
-                | blood_mqtt.transport.TransportError.TimedOut
-                | blood_mqtt.transport.TransportError.Failed { .. } => false,
-            }
-            std.tasks.CancelSource.cancel(stop)
-            std.tasks.Task.join_ok(move server)
-            assert dialled
-        }
-        std.tasks.CancelSource.close(move stop)
-        Broker.close(std.sync.Mutex.into_inner(move broker))
-    }
-}
-
 /// A persistent subscriber ignores its first delivery, gets it again with DUP,
 /// reconnects and gets it once more. A second client with the same id then
 /// takes over, and a malformed packet publishes its will.
@@ -191,38 +160,6 @@ fn delivery(mut inbox: blood_mqtt.transport.Inbox) -> Option<bool> needs { blood
     }
 }
 
-@timeout(ms: 30000)
-test "server tcp: auth, redelivery, takeover and protocol errors" {
-    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
-        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
-        defer std.sys.Net.close_quiet(move listener)
-        let port = std.sys.Net.local_port(listener)?
-        let users: Vec<User> = [User { name: "ann", password: [7u8] }]
-        let config = Config { users, retry_ns: 200_000_000u64 }
-        let broker = std.sync.Mutex.new(Broker.new(move config))
-        let stop = std.tasks.CancelSource.new()
-        scope {
-            let server = fork {
-                serve(listener, broker, ServerOptions { max_connections: 4u64, redeliver_every_ms: 50u64 }, stop)
-            }
-            let dialled = try {
-                redeliver_and_take_over(port)?
-                true
-            } catch {
-                blood_mqtt.transport.TransportError.Closed
-                | blood_mqtt.transport.TransportError.Truncated
-                | blood_mqtt.transport.TransportError.TimedOut
-                | blood_mqtt.transport.TransportError.Failed { .. } => false,
-            }
-            std.tasks.CancelSource.cancel(stop)
-            std.tasks.Task.join_ok(move server)
-            assert dialled
-        }
-        std.tasks.CancelSource.close(move stop)
-        Broker.close(std.sync.Mutex.into_inner(move broker))
-    }
-}
-
 /// Opens `left` connections, holds them all open at once, then pings each.
 fn hold_open(port: u16, left: u64) needs { std.sys.Net } fails { blood_mqtt.transport.TransportError } {
     if left == 0u64 { return }
@@ -234,34 +171,6 @@ fn hold_open(port: u16, left: u64) needs { std.sys.Net } fails { blood_mqtt.tran
         hold_open(port, left - 1u64)?
         say(blood_mqtt.codec.Packet.Pingreq)
         assert receive(mut inbox) is .Some(_)
-    }
-}
-
-@timeout(ms: 30000)
-test "server tcp: 200 clients at once on one event loop" {
-    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
-        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
-        defer std.sys.Net.close_quiet(move listener)
-        let port = std.sys.Net.local_port(listener)?
-        let broker = std.sync.Mutex.new(Broker.new(Config {}))
-        let stop = std.tasks.CancelSource.new()
-        scope {
-            let server = fork { serve(listener, broker, ServerOptions {}, stop) }
-            let dialled = try {
-                hold_open(port, 200u64)?
-                true
-            } catch {
-                blood_mqtt.transport.TransportError.Closed
-                | blood_mqtt.transport.TransportError.Truncated
-                | blood_mqtt.transport.TransportError.TimedOut
-                | blood_mqtt.transport.TransportError.Failed { .. } => false,
-            }
-            std.tasks.CancelSource.cancel(stop)
-            std.tasks.Task.join_ok(move server)
-            assert dialled
-        }
-        std.tasks.CancelSource.close(move stop)
-        Broker.close(std.sync.Mutex.into_inner(move broker))
     }
 }
 
@@ -293,30 +202,87 @@ fn pipeline(port: u16, count: u16) needs { std.sys.Net } fails { blood_mqtt.tran
     }
 }
 
-@timeout(ms: 30000)
-test "server tcp: more pipelined QoS 1 publishes than the queue holds" {
-    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+/// What the clients of one test do to a running server.
+@derive(Copy)
+enum Scenario {
+    Deadlines,
+    Redelivery,
+    ManyClients { count: u64 },
+    Pipeline { count: u16 },
+}
+
+/// Runs `scenario`; false when a connection failed under it.
+fn play(scenario: Scenario, port: u16) -> bool needs { std.sys.Net } {
+    try {
+        match scenario {
+            Scenario.Deadlines => {
+                say_nothing(port)?
+                watch_keep_alive(port)?
+            }
+            Scenario.Redelivery => redeliver_and_take_over(port)?,
+            Scenario.ManyClients { count } => hold_open(port, count)?,
+            Scenario.Pipeline { count } => pipeline(port, count)?,
+        }
+        true
+    } catch {
+        blood_mqtt.transport.TransportError.Closed
+        | blood_mqtt.transport.TransportError.Truncated
+        | blood_mqtt.transport.TransportError.TimedOut
+        | blood_mqtt.transport.TransportError.Failed { .. } => false,
+    }
+}
+
+/// Serves on a free loopback port while `scenario` runs, then stops the server.
+fn against_server(move config: Config, move options: ServerOptions, scenario: Scenario)
+    needs { std.sys.Net, std.tasks.Tasks }
+{
+    try {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
-        let broker = std.sync.Mutex.new(Broker.new(Config {}))
+        let broker = std.sync.Mutex.new(Broker.new(move config))
         let stop = std.tasks.CancelSource.new()
         scope {
-            let server = fork { serve(listener, broker, ServerOptions { queue: 8u64 }, stop) }
-            let dialled = try {
-                pipeline(port, 500u16)?
-                true
-            } catch {
-                blood_mqtt.transport.TransportError.Closed
-                | blood_mqtt.transport.TransportError.Truncated
-                | blood_mqtt.transport.TransportError.TimedOut
-                | blood_mqtt.transport.TransportError.Failed { .. } => false,
-            }
+            let server = fork { serve(listener, broker, options, stop) }
+            let passed = play(scenario, port)
             std.tasks.CancelSource.cancel(stop)
             std.tasks.Task.join_ok(move server)
-            assert dialled
+            assert passed
         }
         std.tasks.CancelSource.close(move stop)
         Broker.close(std.sync.Mutex.into_inner(move broker))
+    } catch {
+        std.sys.IoError { path, kind } => { assert false }
+    }
+}
+
+@timeout(ms: 30000)
+test "mqtt 3.1.1: server tcp: keep-alive, will, connect deadline and shutdown" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        against_server(Config {}, ServerOptions { max_connections: 4u64, connect_timeout_ms: 300u64 }, Scenario.Deadlines)
+    }
+}
+
+@timeout(ms: 30000)
+test "mqtt 3.1.1: server tcp: auth, redelivery, takeover and protocol errors" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let users: Vec<User> = [User { name: "ann", password: [7u8] }]
+        let config = Config { users, retry_ns: 200_000_000u64 }
+        let options = ServerOptions { max_connections: 4u64, redeliver_every_ms: 50u64 }
+        against_server(move config, move options, Scenario.Redelivery)
+    }
+}
+
+@timeout(ms: 30000)
+test "mqtt 3.1.1: server tcp: 200 clients at once on one event loop" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        against_server(Config {}, ServerOptions {}, Scenario.ManyClients { count: 200u64 })
+    }
+}
+
+@timeout(ms: 30000)
+test "mqtt 3.1.1: server tcp: more pipelined QoS 1 publishes than the queue holds" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        against_server(Config {}, ServerOptions { queue: 8u64 }, Scenario.Pipeline { count: 500u16 })
     }
 }

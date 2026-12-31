@@ -87,6 +87,7 @@ fn greet(
 }
 
 /// What handling the bytes in an inbox led to.
+@derive(Copy)
 enum Step {
     /// There may be more whole packets.
     More,
@@ -279,19 +280,5 @@ fn deliver_ready(mut l: Loop, broker: std.sync.Mutex<Broker>) needs { std.sys.Ne
             // One that is blocked waits for the queue to say it is writable.
             if !l.clients[i].blocked { write_client(mut l, broker, i) }
         }
-    }
-}
-
-fn next_packet(mut inbox: blood_mqtt.transport.Inbox, max_packet: u64) -> Option<blood_mqtt.codec.Packet>
-    needs { blood_mqtt.transport.Transport }
-{
-    try {
-        Option.Some(blood_mqtt.transport.recv_packet(mut inbox, max_packet)?)
-    } catch {
-        blood_mqtt.transport.TransportError.Closed
-        | blood_mqtt.transport.TransportError.Truncated
-        | blood_mqtt.transport.TransportError.TimedOut
-        | blood_mqtt.transport.TransportError.Failed { .. } => Option.None,
-        blood_mqtt.codec.CodecError { fault } => Option.None,
     }
 }

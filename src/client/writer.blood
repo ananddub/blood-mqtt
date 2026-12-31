@@ -19,21 +19,9 @@ fn send_wire(wire: [u8]) -> Option<End> needs { blood_mqtt.transport.Transport }
 fn send_with(packet: blood_mqtt.codec.Packet, version: blood_mqtt.codec.Version, extras: blood_mqtt.codec.Extras) -> Option<End>
     needs { blood_mqtt.transport.Transport }
 {
-    try {
-        blood_mqtt.transport.send_as(packet, version, extras)?
-        Option.None
-    } catch {
-        blood_mqtt.transport.TransportError.Closed => Option.Some(End.Closed),
-        blood_mqtt.transport.TransportError.Truncated => Option.Some(End.Closed),
-        blood_mqtt.transport.TransportError.TimedOut => Option.Some(End.Io),
-        blood_mqtt.transport.TransportError.Failed { kind } => Option.Some(End.Io),
+    try { send_wire(blood_mqtt.codec.encode_as(packet, version, extras)?) } catch {
         blood_mqtt.codec.CodecError { fault } => Option.Some(End.Protocol { fault }),
     }
-}
-
-/// `send_with` for MQTT 3.1.1.
-fn send_direct(packet: blood_mqtt.codec.Packet) -> Option<End> needs { blood_mqtt.transport.Transport } {
-    send_with(packet, blood_mqtt.codec.Version.V311, blood_mqtt.codec.Extras {})
 }
 
 /// What the writer keeps while its session is alive.
@@ -209,7 +197,7 @@ fn send_backlog(mut w: Writer, resend: [blood_mqtt.codec.Publish], link: Link) -
 }
 
 /// Publishes, or holds the message while the broker's window is full.
-fn publish_or_hold(
+priv fn publish_or_hold(
     mut w: Writer,
     move topic: str,
     move payload: Vec<u8>,

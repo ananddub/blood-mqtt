@@ -17,6 +17,7 @@ pub enum Action {
     Expired,
 }
 
+@derive(Copy)
 pub struct KeepAlive {
     writes_seen: u64 = 0u64,
     pongs_seen: u64 = 0u64,

@@ -1,0 +1,8 @@
+{
+  "allow": [
+    "unwired_export"
+  ],
+  "affine": [
+    "blood_mqtt.codec.Reader"
+  ]
+}

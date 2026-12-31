@@ -12,14 +12,13 @@
 namespace blood_mqtt
 
 /// Connections the demo broker serves at once.
-pub const MAX_CLIENTS: u64 = 32_768u64
-const DEFAULT_PORT: u16 = 1883u16
+pub const DEFAULT_PORT: u16 = 1883u16
 
 /// Runs an open broker (`blood_mqtt.broker`, default `Config`) on `listener`
 /// until `stop` is cancelled. Its sessions and retained messages end with it.
 pub fn serve(listener: std.os.Fd, stop: std.tasks.CancelSource) needs { std.sys.Net, std.tasks.Tasks } {
-    let broker = std.sync.Mutex.new(blood_mqtt.broker.Broker.new(blood_mqtt.broker.Config { max_sessions: MAX_CLIENTS }))
-    let options = blood_mqtt.broker.ServerOptions { max_connections: MAX_CLIENTS }
+    let broker = std.sync.Mutex.new(blood_mqtt.broker.Broker.new(blood_mqtt.broker.Config { max_sessions: blood_mqtt.broker.MAX_CONNECTIONS }))
+    let options = blood_mqtt.broker.ServerOptions { max_connections: blood_mqtt.broker.MAX_CONNECTIONS }
     blood_mqtt.broker.serve(listener, broker, options, stop)
     std.sync.Mutex.into_inner(move broker).close()
 }
@@ -28,7 +27,8 @@ pub fn serve(listener: std.os.Fd, stop: std.tasks.CancelSource) needs { std.sys.
 fn port_at(args: [str], i: u64) -> u16 fails { std.Malformed } {
     if i >= args.len() { return DEFAULT_PORT }
     let number = try { std.num.parse_u64(args[i])? } catch {
-        e => 0u64,
+        std.Malformed { at } => 0u64,
+        std.Overflow { .. } => 0u64,
     }
     if number == 0u64 || number > 65535u64 { fail std.Malformed { at: 0u64 } }
     number.to_u16()

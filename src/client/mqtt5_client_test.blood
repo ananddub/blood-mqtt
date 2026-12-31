@@ -1,5 +1,4 @@
-// MQTT 5.0 over loopback TCP: the real client against the real broker, and
-// against a scripted one. Run: blood test -k "mqtt5 client"
+// MQTT 5.0 client. Run: blood test -k "mqtt 5.0: client"
 namespace blood_mqtt.client
 
 fn five(client_id: str) -> Options {
@@ -45,7 +44,7 @@ fn conversation(
     outbox: std.sync.Channel<Command>,
     inbox: std.sync.Channel<blood_mqtt.codec.Packet>,
     notices: std.sync.Channel<Notice>,
-) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+) -> bool needs { std.sys.Net } {
     if noticed(notices, 2u8).is_none() { return false }
     let _a = outbox.send(Command.Send { packet: blood_mqtt.codec.Packet.Subscribe {
         packet_id: 40u16,
@@ -99,7 +98,7 @@ fn take_over(port: u16) -> bool needs { std.sys.Net } {
 }
 
 @timeout(ms: 30000)
-test "mqtt5 client: properties, reason codes and takeover against the broker" {
+test "mqtt 5.0: client: properties, reason codes and takeover against the broker" {
     provide { std.sys.Net.Live, std.tasks.PoolTasks } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         let port = port_of(listener)
@@ -190,18 +189,18 @@ fn narrow_broker(listener: std.os.Fd) -> u64 needs { std.sys.Net } {
             }
         }
     } catch {
-        std.sys.IoError { path, kind } => {}
+        std.sys.IoError { path, kind } => { finished = false }
         blood_mqtt.transport.TransportError.Closed
         | blood_mqtt.transport.TransportError.Truncated
         | blood_mqtt.transport.TransportError.TimedOut
-        | blood_mqtt.transport.TransportError.Failed { .. } => {}
-        blood_mqtt.codec.CodecError { fault } => {}
+        | blood_mqtt.transport.TransportError.Failed { .. } => { finished = false }
+        blood_mqtt.codec.CodecError { fault } => { finished = false }
     }
     if finished { early } else { 99u64 }
 }
 
 @timeout(ms: 30000)
-test "mqtt5 client: follows the broker's Receive Maximum and Server Keep Alive" {
+test "mqtt 5.0: client: follows the broker's Receive Maximum and Server Keep Alive" {
     provide { std.sys.Net.Live, std.tasks.PoolTasks } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         let port = port_of(listener)
@@ -240,7 +239,7 @@ test "mqtt5 client: follows the broker's Receive Maximum and Server Keep Alive" 
     }
 }
 
-test "mqtt5 client: a refusal or disconnect reason decides whether to retry" {
+test "mqtt 5.0: client: a refusal or disconnect reason decides whether to retry" {
     assert is_retryable(End.ServerDisconnect { reason: blood_mqtt.codec.REASON_SERVER_SHUTTING_DOWN })
     assert !is_retryable(End.ServerDisconnect { reason: blood_mqtt.codec.REASON_SESSION_TAKEN_OVER })
     assert is_retryable(End.Refused { return_code: blood_mqtt.codec.REASON_SERVER_BUSY })

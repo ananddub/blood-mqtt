@@ -4,14 +4,14 @@ namespace blood_mqtt.broker
 
 fn refuse(move sink: std.sync.Sink<Vec<u8>>, version: blood_mqtt.codec.Version, code: u8) {
     let return_code: u8 = if version.is_v5() { v5_reason(code) } else { code }
-    try {
-        let wire = blood_mqtt.codec.encode_as(
+    let wire: Option<Vec<u8>> = try {
+        Option.Some(blood_mqtt.codec.encode_as(
             blood_mqtt.codec.Packet.Connack { session_present: false, return_code }, version, blood_mqtt.codec.Extras {},
-        )?
-        let _queued = std.sync.Sink.try_send(sink, move wire)
+        )?)
     } catch {
-        blood_mqtt.codec.CodecError { fault } => {}
+        blood_mqtt.codec.CodecError { fault } => Option.None,
     }
+    if move wire is .Some(bytes) { let _queued = std.sync.Sink.try_send(sink, move bytes) }
     std.sync.Sink.release(move sink)
 }
 
@@ -129,6 +129,7 @@ fn take_over(mut b: Broker, connect: blood_mqtt.codec.Connect) -> Option<u64> {
 }
 
 /// What a CONNECT asks of its session.
+@derive(Copy)
 struct Terms {
     expiry_s: u32,
     receive_max: u64,
@@ -183,7 +184,7 @@ fn resume_delivery(mut b: Broker, i: u64) {
         let .Some(last) = Vec.try_remove(mut b.sessions[i].inflight, b.sessions[i].inflight.len() - 1u64) else { break }
         let waiting = Kept { message: last.message.clone(), expires_ns: last.expires_ns }
         // Index 0 is always in range.
-        try { b.sessions[i].queued.insert(0u64, move waiting)? } catch { std.NotFound => {} }
+        try { b.sessions[i].queued.insert(0u64, move waiting)? } catch { std.NotFound => { assert false } }
     }
     // Unacknowledged messages go again, in order, before anything queued.
     for j in 0u64..b.sessions[i].inflight.len() {

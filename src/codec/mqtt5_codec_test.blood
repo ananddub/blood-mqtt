@@ -1,4 +1,4 @@
-// MQTT 5.0 codec. Run: blood test -k "mqtt5 codec"
+// MQTT 5.0 codec. Run: blood test -k "mqtt 5.0: codec"
 namespace blood_mqtt.codec
 
 /// Encodes, decodes and encodes again: true when both encodings are the same
@@ -8,8 +8,8 @@ fn round_trips(packet: Packet, move extras: Extras) -> bool {
         let wire = encode_as(packet, Version.V5, extras)?
         match decode_as(wire, LIMIT, Version.V5)? {
             Framed.NeedMore => false,
-            Framed.Complete { packet, extras, version, used } =>
-                version.is_v5() && used == wire.len() && same(encode_as(packet, Version.V5, extras)?, wire),
+            Framed.Complete { packet: decoded, extras: found, version, used } =>
+                version.is_v5() && used == wire.len() && same(encode_as(decoded, Version.V5, found)?, wire),
         }
     } catch {
         CodecError { fault } => false,
@@ -46,7 +46,7 @@ fn hi_message() -> Publish {
     }
 }
 
-test "mqtt5 codec: CONNECT bytes and version detection" {
+test "mqtt 5.0: codec: CONNECT bytes and version detection" {
     let connect = Connect {
         client_id: "c", clean_session: true, keep_alive: 30u16, will: .None,
         username: .None, password: .None,
@@ -58,7 +58,7 @@ test "mqtt5 codec: CONNECT bytes and version detection" {
     ])
 }
 
-test "mqtt5 codec: CONNECT with will properties round trips, 3.1.1 decoder refuses it" {
+test "mqtt 5.0: codec: CONNECT with will properties round trips, 3.1.1 decoder refuses it" {
     let connect = Connect {
         client_id: "c", clean_session: false, keep_alive: 0u16,
         will: .Some(Will {
@@ -84,7 +84,7 @@ test "mqtt5 codec: CONNECT with will properties round trips, 3.1.1 decoder refus
     assert level_refused
 }
 
-test "mqtt5 codec: PUBLISH and the acknowledgements round trip" {
+test "mqtt 5.0: codec: PUBLISH and the acknowledgements round trip" {
     assert round_trips(Packet.Publish { publish: hi_message() }, Extras {})
     assert round_trips(Packet.Connack { session_present: true, return_code: 0u8 }, Extras {
         properties: [
@@ -117,12 +117,12 @@ test "mqtt5 codec: PUBLISH and the acknowledgements round trip" {
     })
 }
 
-test "mqtt5 codec: short forms mean success" {
+test "mqtt 5.0: codec: short forms mean success" {
     assert encodes_to(Packet.Puback { packet_id: 7u16 }, Extras {}, [0x40u8, 2u8, 0u8, 7u8])
     assert encodes_to(Packet.Disconnect, Extras {}, [0xE0u8, 0u8])
 }
 
-test "mqtt5 codec: bad properties and reason codes are refused" {
+test "mqtt 5.0: codec: bad properties and reason codes are refused" {
     // A property that PUBACK may not carry (Server Keep Alive).
     assert refused5([0x40u8, 7u8, 0u8, 1u8, 0u8, 3u8, 0x13u8, 0u8, 1u8])
     // Session Expiry twice.

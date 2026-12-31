@@ -1,4 +1,4 @@
-// MQTT 5.0 broker behaviour, without sockets. Run: blood test -k "mqtt5 broker"
+// MQTT 5.0 broker. Run: blood test -k "mqtt 5.0: broker"
 namespace blood_mqtt.broker
 
 const V5: blood_mqtt.codec.Version = blood_mqtt.codec.Version.V5
@@ -72,7 +72,7 @@ fn reason_of(inbox: std.sync.Channel<Vec<u8>>) -> Option<u8> {
     }
 }
 
-test "mqtt5 broker: CONNACK states its limits and assigns a client id" {
+test "mqtt 5.0: broker: CONNACK states its limits and assigns a client id" {
     let broker = Broker.new(Config {})
     let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
     assert broker.connect_as(connecting("", false), V5, inbox.sink()).is_some()
@@ -92,7 +92,7 @@ test "mqtt5 broker: CONNACK states its limits and assigns a client id" {
     std.sync.Channel.release(move inbox)
 }
 
-test "mqtt5 broker: a refusal carries a 5.0 reason code" {
+test "mqtt 5.0: broker: a refusal carries a 5.0 reason code" {
     let broker = Broker.new(Config {})
     let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
     let asking = connecting("a", true)
@@ -107,7 +107,7 @@ test "mqtt5 broker: a refusal carries a 5.0 reason code" {
     std.sync.Channel.release(move inbox)
 }
 
-test "mqtt5 broker: properties reach 5.0 subscribers and not 3.1.1 ones" {
+test "mqtt 5.0: broker: properties reach 5.0 subscribers and not 3.1.1 ones" {
     let broker = Broker.new(Config {})
     let new: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
     let old: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
@@ -133,7 +133,7 @@ test "mqtt5 broker: properties reach 5.0 subscribers and not 3.1.1 ones" {
     std.sync.Channel.release(move old)
 }
 
-test "mqtt5 broker: PUBACK says when nobody subscribed" {
+test "mqtt 5.0: broker: PUBACK says when nobody subscribed" {
     let broker = Broker.new(Config {})
     let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
     let conn = join(mut broker, connecting("p", true), inbox)
@@ -144,7 +144,7 @@ test "mqtt5 broker: PUBACK says when nobody subscribed" {
     std.sync.Channel.release(move inbox)
 }
 
-test "mqtt5 broker: QoS 2 and topic aliases end the connection with a reason" {
+test "mqtt 5.0: broker: QoS 2 and topic aliases end the connection with a reason" {
     let broker = Broker.new(Config {})
     let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
     let first = join(mut broker, connecting("q", true), inbox)
@@ -164,7 +164,7 @@ test "mqtt5 broker: QoS 2 and topic aliases end the connection with a reason" {
     std.sync.Channel.release(move other)
 }
 
-test "mqtt5 broker: subscription options, refusals and UNSUBACK codes" {
+test "mqtt 5.0: broker: subscription options, refusals and UNSUBACK codes" {
     let broker = Broker.new(Config {})
     let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
     let conn = join(mut broker, connecting("s", true), inbox)
@@ -198,7 +198,7 @@ test "mqtt5 broker: subscription options, refusals and UNSUBACK codes" {
     std.sync.Channel.release(move inbox)
 }
 
-test "mqtt5 broker: the client's Receive Maximum holds messages back" {
+test "mqtt 5.0: broker: the client's Receive Maximum holds messages back" {
     let broker = Broker.new(Config {})
     let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
     let asking = connecting("slow", true)
@@ -220,7 +220,7 @@ test "mqtt5 broker: the client's Receive Maximum holds messages back" {
     std.sync.Channel.release(move inbox)
 }
 
-test "mqtt5 broker: a session lasts its expiry interval and no longer" {
+test "mqtt 5.0: broker: a session lasts its expiry interval and no longer" {
     let broker = Broker.new(Config {})
     let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
     let asking = connecting("e", false)
@@ -241,7 +241,7 @@ test "mqtt5 broker: a session lasts its expiry interval and no longer" {
     std.sync.Channel.release(move inbox)
 }
 
-test "mqtt5 broker: a delayed will waits, and DISCONNECT 0x04 publishes it" {
+test "mqtt 5.0: broker: a delayed will waits, and DISCONNECT 0x04 publishes it" {
     let broker = Broker.new(Config {})
     let watcher: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
     let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
@@ -256,11 +256,11 @@ test "mqtt5 broker: a delayed will waits, and DISCONNECT 0x04 publishes it" {
         topic: "will/d", message: [1u8], qos: 0u8, retain: false,
         properties: [blood_mqtt.codec.Property.WillDelay { seconds: 5u32 }],
     })
-    let conn = join(mut broker, delayed.clone(), inbox)
+    let conn = join(mut broker, delayed, inbox)
     broker.drop_connection(conn)
     assert nothing(watcher)
     // Back before the delay ran out: no will.
-    let back = join(mut broker, delayed.clone(), inbox)
+    let back = join(mut broker, delayed, inbox)
     let _sweep = broker.redeliver(std.perf.now_ns() + 6u64 * SECOND_NS)
     assert nothing(watcher)
     broker.drop_connection(back)
@@ -276,7 +276,7 @@ test "mqtt5 broker: a delayed will waits, and DISCONNECT 0x04 publishes it" {
     std.sync.Channel.release(move inbox)
 }
 
-test "mqtt5 broker: message expiry drops old messages and counts down" {
+test "mqtt 5.0: broker: message expiry drops old messages and counts down" {
     let broker = Broker.new(Config {})
     let inbox: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
     let publish = message("kept", [blood_mqtt.codec.Property.MessageExpiry { seconds: 100u32 }])

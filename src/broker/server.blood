@@ -22,6 +22,8 @@
 //   client_io.blood    reading packets from a socket and writing to it
 namespace blood_mqtt.broker
 
+/// Most connections, and sessions, the command-line broker allows.
+pub const MAX_CONNECTIONS: u64 = 32_768u64
 /// How often deadlines and `stop` are looked at.
 const SLICE_NS: u64 = 20_000_000u64
 /// Time a writer gets to flush after the broker has let go of its connection.
@@ -30,7 +32,7 @@ const FLUSH_NS: u64 = 1_000_000_000u64
 @derive(Copy)
 pub struct ServerOptions {
     /// Further clients wait in the listener's backlog.
-    max_connections: u64 = 32_768u64,
+    max_connections: u64 = MAX_CONNECTIONS,
     max_packet: u64 = 1_048_576u64,
     connect_timeout_ms: u64 = 10_000u64,
     /// Writes that may wait for one connection. Each holds one packet, or the
