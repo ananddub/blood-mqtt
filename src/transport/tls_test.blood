@@ -1,0 +1,380 @@
+// Run: blood test -k tls
+// The certificates are made for each test with the `openssl` command, so no
+// key is kept in the repository and none can expire.
+namespace blood_mqtt.transport
+
+/// Runs `openssl` with `args` split at spaces.
+fn openssl(args: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command("openssl")
+    for arg in args.split(" ") { command.args.push(arg.clone()) }
+    let _output = std.sys.Process.run(command)?
+}
+
+/// A self-signed CA in `dir/name.crt` and `.key`.
+fn make_ca(dir: str, name: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    openssl("req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=$name -keyout $dir/$name.key -out $dir/$name.crt")?
+}
+
+/// A certificate for `localhost` and 127.0.0.1 signed by the CA `ca`.
+fn make_leaf(dir: str, name: str, ca: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    openssl("req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=localhost -addext subjectAltName=DNS:localhost,IP:127.0.0.1 -addext basicConstraints=critical,CA:FALSE -CA $dir/$ca.crt -CAkey $dir/$ca.key -keyout $dir/$name.key -out $dir/$name.crt")?
+}
+
+/// `ca` signs `server` and `client`; `other` signs `stranger`.
+fn make_certs(dir: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    make_ca(dir, "ca")?
+    make_ca(dir, "other")?
+    make_leaf(dir, "server", "ca")?
+    make_leaf(dir, "client", "ca")?
+    make_leaf(dir, "stranger", "other")?
+}
+
+fn server_config(dir: str) -> TlsConfig {
+    TlsConfig.server("$dir/server.crt", "$dir/server.key")
+}
+
+fn mutual_server_config(dir: str) -> TlsConfig {
+    TlsConfig { ca_file: .Some("$dir/ca.crt"), verify_peer: true, ..server_config(dir) }
+}
+
+fn client_config(dir: str, name: str) -> TlsConfig {
+    TlsConfig { ca_file: .Some("$dir/ca.crt"), ..TlsConfig.client(name) }
+}
+
+fn with_identity(config: TlsConfig, dir: str, name: str) -> TlsConfig {
+    TlsConfig {
+        role: config.role,
+        ca_file: config.ca_file.clone(),
+        cert_file: .Some("$dir/$name.crt"),
+        key_file: .Some("$dir/$name.key"),
+        server_name: config.server_name.clone(),
+        verify_peer: config.verify_peer,
+        min_version: config.min_version,
+    }
+}
+
+fn fault_of(config: TlsConfig) -> Option<TlsConfigFault> {
+    try {
+        config.validate()?
+        .None
+    } catch {
+        TlsError.Config { fault } => .Some(fault),
+        TlsError.Load { .. } | TlsError.CertificateRejected { .. } | TlsError.Protocol { .. } |
+        TlsError.Socket { .. } | TlsError.OutOfMemory => .None,
+    }
+}
+
+/// Moves what `from` has ready into `to`.
+fn carry(from: TlsEngine, to: TlsEngine) needs { OpenSsl } fails { TlsError } {
+    let wire = std.bytes.Bytes.new()
+    from.drain(mut wire)
+    to.feed(wire.view_of())?
+}
+
+/// Handshakes two engines in memory.
+fn pump(client: TlsEngine, server: TlsEngine) needs { OpenSsl } fails { TlsError } {
+    for _round in 0u64..8u64 {
+        let client_step = client.handshake()?
+        carry(client, server)?
+        let server_step = server.handshake()?
+        carry(server, client)?
+        if client_step == TlsStep.Done && server_step == TlsStep.Done { return }
+    }
+    assert false
+}
+
+/// The error a handshake between the two configurations ends in, if any.
+fn handshake_error(client_config: TlsConfig, server_config: TlsConfig) -> Option<TlsError> needs { OpenSsl } {
+    try {
+        let client_context = TlsContext.new(client_config)?
+        defer TlsContext.free(move client_context)
+        let server_context = TlsContext.new(server_config)?
+        defer TlsContext.free(move server_context)
+        let client = client_context.engine()?
+        defer TlsEngine.free(move client)
+        let server = server_context.engine()?
+        defer TlsEngine.free(move server)
+        pump(client, server)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+fn load_error(config: TlsConfig) -> Option<TlsFile> needs { OpenSsl } {
+    try {
+        let context = TlsContext.new(config)?
+        TlsContext.free(move context)
+        .None
+    } catch {
+        TlsError.Load { file, .. } => .Some(file),
+        TlsError.Config { .. } | TlsError.CertificateRejected { .. } | TlsError.Protocol { .. } |
+        TlsError.Socket { .. } | TlsError.OutOfMemory => .None,
+    }
+}
+
+test "tls config: validate names what is wrong" {
+    assert fault_of(TlsConfig.client("broker.example")) is .None
+    assert fault_of(TlsConfig.server("a.crt", "a.key")) is .None
+    assert fault_of(TlsConfig.server("", "a.key")) is .Some(.BadText)
+    assert fault_of(TlsConfig.client("a\0b")) is .Some(.BadText)
+    assert fault_of(TlsConfig { role: .Server, verify_peer: false }) is .Some(.MissingIdentity)
+    assert fault_of(TlsConfig { key_file: .None, ..TlsConfig.server("a.crt", "a.key") }) is .Some(.HalfIdentity)
+    assert fault_of(TlsConfig { role: .Client, verify_peer: true }) is .Some(.MissingServerName)
+    assert fault_of(TlsConfig { role: .Client, verify_peer: false }) is .None
+    assert fault_of(TlsConfig { verify_peer: true, ..TlsConfig.server("a.crt", "a.key") }) is .Some(.MissingClientCa)
+}
+
+test "tls context: unreadable and mismatched files are reported" {
+    provide { std.sys.Host, OpenSsl } {
+        let temp = std.r#test.TempDir.with_prefix("tls")?
+        let dir = temp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        make_certs(dir)?
+
+        assert load_error(server_config(dir)) is .None
+        assert load_error(TlsConfig.server("$dir/absent.crt", "$dir/server.key")) is .Some(.Certificate)
+        assert load_error(TlsConfig.server("$dir/server.crt", "$dir/client.key")) is .Some(.Key)
+        assert load_error(client_config("$dir/absent", "localhost")) is .Some(.Ca)
+    }
+}
+
+test "tls engine: data crosses both ways, then close_notify" {
+    provide { std.sys.Host, OpenSsl } {
+        let temp = std.r#test.TempDir.with_prefix("tls")?
+        let dir = temp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        make_certs(dir)?
+        let client_context = TlsContext.new(TlsConfig { min_version: .V13, ..client_config(dir, "localhost") })?
+        defer TlsContext.free(move client_context)
+        let server_context = TlsContext.new(server_config(dir))?
+        defer TlsContext.free(move server_context)
+        let client = client_context.engine()?
+        defer TlsEngine.free(move client)
+        let server = server_context.engine()?
+        defer TlsEngine.free(move server)
+        pump(client, server)?
+
+        // More than one record and more than one OpenSSL call.
+        let payload: Vec<u8> = Vec.filled<u8>(40_000u64, 0x5Au8)
+        client.write(payload.view_of())?
+        let wire = std.bytes.Bytes.new()
+        client.drain(mut wire)
+        assert wire.len() > payload.len()
+        server.feed(wire.view_of())?
+        let got = std.bytes.Bytes.new()
+        while server.read(mut got, 65_536u64)? is .Data { .. } {}
+        assert std.bytes.eq(got.view_of(), payload.view_of())
+
+        server.write(std.bytes.of_str("reply").view_of())?
+        server.close_notify()
+        carry(server, client)?
+        let reply = std.bytes.Bytes.new()
+        assert client.read(mut reply, 64u64)? == TlsRead.Data { count: 5u64 }
+        assert client.read(mut reply, 64u64)? == TlsRead.Closed
+    }
+}
+
+test "tls engine: the server is checked by CA, name and address" {
+    provide { std.sys.Host, OpenSsl } {
+        let temp = std.r#test.TempDir.with_prefix("tls")?
+        let dir = temp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        make_certs(dir)?
+
+        assert handshake_error(client_config(dir, "localhost"), server_config(dir)) is .None
+        assert handshake_error(client_config(dir, "127.0.0.1"), server_config(dir)) is .None
+        assert handshake_error(client_config(dir, "other.example"), server_config(dir))
+            is .Some(.CertificateRejected { .. })
+        assert handshake_error(client_config(dir, "127.0.0.2"), server_config(dir))
+            is .Some(.CertificateRejected { .. })
+        // The system's store does not hold the test CA.
+        assert handshake_error(TlsConfig.client("localhost"), server_config(dir))
+            is .Some(.CertificateRejected { .. })
+        assert handshake_error(
+            client_config(dir, "localhost"),
+            TlsConfig.server("$dir/stranger.crt", "$dir/stranger.key"),
+        ) is .Some(.CertificateRejected { .. })
+        assert handshake_error(TlsConfig { role: .Client, verify_peer: false }, server_config(dir)) is .None
+    }
+}
+
+test "tls engine: mutual TLS takes only a client signed by the CA" {
+    provide { std.sys.Host, OpenSsl } {
+        let temp = std.r#test.TempDir.with_prefix("tls")?
+        let dir = temp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        make_certs(dir)?
+
+        let trusted = with_identity(client_config(dir, "localhost"), dir, "client")
+        assert handshake_error(trusted, mutual_server_config(dir)) is .None
+        assert handshake_error(client_config(dir, "localhost"), mutual_server_config(dir))
+            is .Some(.Protocol { .. })
+        let stranger = with_identity(client_config(dir, "localhost"), dir, "stranger")
+        assert handshake_error(stranger, mutual_server_config(dir)) is .Some(.CertificateRejected { .. })
+    }
+}
+
+/// Accepts one connection and sends back each packet until the client closes.
+/// Returns whether everything went through and the close was clean.
+fn echo_once(listener: std.os.Fd, context: TlsContext) -> bool needs { OpenSsl, std.sys.Net } {
+    try { echo(listener, context)? } catch {
+        std.sys.IoError { .. } |
+        TlsError.Config { .. } | TlsError.Load { .. } | TlsError.CertificateRejected { .. }
+        | TlsError.Protocol { .. } | TlsError.Socket { .. } | TlsError.OutOfMemory |
+        TransportError.Closed | TransportError.Truncated | TransportError.TimedOut | TransportError.Failed { .. } |
+        blood_mqtt.codec.CodecError { .. } => false,
+    }
+}
+
+fn echo(listener: std.os.Fd, context: TlsContext) -> bool
+    needs { OpenSsl, std.sys.Net }
+    fails { std.sys.IoError, TlsError, TransportError, blood_mqtt.codec.CodecError }
+{
+    let fd = std.sys.Net.accept(listener)?
+    let conn = TlsConn.open(move fd, context)?
+    provide { TlsTransport(move conn) } {
+        let inbox = Inbox.new()
+        let clean = loop {
+            let packet = try { recv_packet(mut inbox, LIMIT)? } catch {
+                TransportError.Closed => break true,
+                TransportError.Truncated | TransportError.TimedOut | TransportError.Failed { .. } => break false,
+                blood_mqtt.codec.CodecError { .. } => break false,
+            }
+            send_packet(packet)?
+        }
+        Transport.shutdown()?
+        clean
+    }
+}
+
+/// What one task sends while another waits in `recv` for the echoes.
+fn send_and_receive() -> bool needs { Transport, std.tasks.Tasks } {
+    scope {
+        let reader = fork {
+            try {
+                let inbox = Inbox.new()
+                let first = recv_packet(mut inbox, LIMIT)?
+                let second = recv_packet(mut inbox, LIMIT)?
+                let closed = recv_error(mut inbox)
+                is_pingresp(first) && is_puback(second, 7u16) && closed is .Some(.Closed)
+            } catch {
+                TransportError.Closed | TransportError.Truncated | TransportError.TimedOut | TransportError.Failed { .. } |
+                blood_mqtt.codec.CodecError { .. } => false,
+            }
+        }
+        let sent = try {
+            send_packet(blood_mqtt.codec.Packet.Pingresp)?
+            send_packet(blood_mqtt.codec.Packet.Puback { packet_id: 7u16 })?
+            Transport.shutdown()?
+            true
+        } catch {
+            TransportError.Closed | TransportError.Truncated | TransportError.TimedOut | TransportError.Failed { .. } |
+            blood_mqtt.codec.CodecError { .. } => false,
+        }
+        let received = std.tasks.Task.join(move reader) is .Ok(true)
+        sent && received
+    }
+}
+
+/// Whether a send after `shutdown` is refused.
+fn send_is_refused() -> bool needs { Transport } {
+    try {
+        Transport.send(PINGREQ)?
+        false
+    } catch {
+        TransportError.Closed => true,
+        TransportError.Truncated | TransportError.TimedOut | TransportError.Failed { .. } => false,
+    }
+}
+
+fn client_exchange(port: u16, context: TlsContext) -> bool needs { OpenSsl, std.sys.Net, std.tasks.Tasks } {
+    try {
+        let fd = dial(std.sys.SocketAddr.localhost(port), .None)?
+        let conn = TlsConn.open(move fd, context)?
+        provide { TlsTransport(move conn) } {
+            send_and_receive() && send_is_refused()
+        }
+    } catch {
+        TlsError.Config { .. } | TlsError.Load { .. } | TlsError.CertificateRejected { .. }
+        | TlsError.Protocol { .. } | TlsError.Socket { .. } | TlsError.OutOfMemory |
+        TransportError.Closed | TransportError.Truncated | TransportError.TimedOut | TransportError.Failed { .. } => false,
+    }
+}
+
+test "tls transport: packets cross a loopback socket with mutual TLS, then close" {
+    provide { std.sys.Host, OpenSsl, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tls")?
+        let dir = temp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        make_certs(dir)?
+        let server_context = TlsContext.new(mutual_server_config(dir))?
+        defer TlsContext.free(move server_context)
+        let client_context = TlsContext.new(with_identity(client_config(dir, "localhost"), dir, "client"))?
+        defer TlsContext.free(move client_context)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let server = fork { echo_once(listener, server_context) }
+            let client = client_exchange(port, client_context)
+            assert std.tasks.Task.join(move server) is .Ok(true)
+            assert client
+        }
+    }
+}
+
+/// Accepts one connection and ends the socket without `close_notify`. Returns
+/// whether that went as planned.
+fn cut_once(listener: std.os.Fd, context: TlsContext) -> bool needs { OpenSsl, std.sys.Net } {
+    try {
+        let fd = std.sys.Net.accept(listener)?
+        let conn = TlsConn.open(move fd, context)?
+        defer TlsConn.close(move conn)
+        std.sys.Net.shutdown_write(conn.fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } |
+        TlsError.Config { .. } | TlsError.Load { .. } | TlsError.CertificateRejected { .. }
+        | TlsError.Protocol { .. } | TlsError.Socket { .. } | TlsError.OutOfMemory => false,
+    }
+}
+
+fn client_sees_truncation(port: u16, context: TlsContext) -> bool needs { OpenSsl, std.sys.Net } {
+    try {
+        let fd = dial(std.sys.SocketAddr.localhost(port), .None)?
+        let conn = TlsConn.open(move fd, context)?
+        provide { TlsTransport(move conn) } {
+            let inbox = Inbox.new()
+            recv_error(mut inbox) is .Some(.Truncated)
+        }
+    } catch {
+        TlsError.Config { .. } | TlsError.Load { .. } | TlsError.CertificateRejected { .. }
+        | TlsError.Protocol { .. } | TlsError.Socket { .. } | TlsError.OutOfMemory |
+        TransportError.Closed | TransportError.Truncated | TransportError.TimedOut | TransportError.Failed { .. } => false,
+    }
+}
+
+test "tls transport: a socket closed without close_notify is Truncated" {
+    provide { std.sys.Host, OpenSsl, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tls")?
+        let dir = temp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        make_certs(dir)?
+        let server_context = TlsContext.new(server_config(dir))?
+        defer TlsContext.free(move server_context)
+        let client_context = TlsContext.new(client_config(dir, "localhost"))?
+        defer TlsContext.free(move client_context)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let server = fork { cut_once(listener, server_context) }
+            let client = client_sees_truncation(port, client_context)
+            assert std.tasks.Task.join(move server) is .Ok(true)
+            assert client
+        }
+    }
+}

@@ -1,0 +1,324 @@
+// WebSocket (RFC 6455) for MQTT: the HTTP Upgrade handshake and the frame codec.
+//
+// Nothing here does I/O: both work on bytes the caller read and return bytes to
+// send. MQTT packets travel in binary frames, and are not aligned to them, so
+// append each data frame's payload to the connection's `Inbox`.
+namespace blood_mqtt.transport
+
+/// Appended to the client's key before hashing (RFC 6455 section 1.3).
+const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+/// The WebSocket subprotocol MQTT registers.
+const WS_PROTOCOL: str = "mqtt"
+/// Longest request or response head accepted, blank line included.
+const WS_MAX_HEAD: u64 = 8_192u64
+/// Longest payload of a close, ping or pong frame.
+const WS_MAX_CONTROL: u64 = 125u64
+
+@derive(Copy)
+pub enum WsError {
+    /// The head is not HTTP, or is longer than `WS_MAX_HEAD`.
+    BadHead,
+    /// Not a `GET` over HTTP/1.1.
+    BadRequestLine,
+    /// The server answered something other than 101.
+    NotSwitching,
+    /// `Host`, `Upgrade: websocket` or `Connection: Upgrade` is missing.
+    NotUpgrade,
+    /// `Sec-WebSocket-Version` is not 13.
+    BadVersion,
+    /// `Sec-WebSocket-Key` is not 16 bytes in Base64, or is repeated.
+    BadKey,
+    /// `Sec-WebSocket-Accept` does not answer our key.
+    BadAccept,
+    /// The `mqtt` subprotocol was not offered or not selected.
+    BadProtocol,
+    /// The server turned on an extension nobody asked for.
+    BadExtension,
+    /// A reserved bit is set.
+    ReservedBits,
+    ReservedOpcode,
+    /// MQTT allows only binary data frames.
+    TextFrame,
+    /// A client's frame has no mask, or a server's frame has one.
+    BadMask,
+    /// A control frame that is fragmented or longer than 125 bytes.
+    BadControl,
+    /// A length not in its shortest form, or with the top bit set.
+    BadLength,
+    /// The payload is longer than the caller allows.
+    TooLarge,
+}
+
+/// Which end of the connection we are.
+@derive(Copy)
+pub enum WsRole {
+    Client,
+    Server,
+}
+
+@derive(Copy)
+pub enum WsOpcode {
+    Continuation,
+    Binary,
+    Close,
+    Ping,
+    Pong,
+}
+
+pub struct WsFrame {
+    /// False when more fragments of this message follow.
+    fin: bool,
+    opcode: WsOpcode,
+    /// Already unmasked.
+    payload: Vec<u8>,
+}
+
+pub enum WsDecoded {
+    NeedMore,
+    /// `used` is how many input bytes the frame took.
+    Complete { frame: WsFrame, used: u64 },
+}
+
+pub enum WsUpgrade {
+    NeedMore,
+    /// Send `response`. Bytes from `used` on are already frames.
+    Accepted { response: str, used: u64 },
+}
+
+@derive(Copy)
+pub enum WsAnswer {
+    NeedMore,
+    /// Bytes from `used` on are already frames.
+    Accepted { used: u64 },
+}
+
+/// The `Sec-WebSocket-Accept` value for a `Sec-WebSocket-Key`.
+pub fn ws_accept_key(key: str) -> str {
+    let input = std.bytes.Bytes.new()
+    input.push_str(key)
+    input.push_str(WS_GUID)
+    let digest = std.crypto.sha1(input.view_of())
+    std.enc.base64_str(digest, std.enc.Base64.Standard)
+}
+
+/// How long the head is, its blank line included, once all of it is there.
+fn ws_head_len(input: [u8]) -> Option<u64> fails { WsError } {
+    let end = 4u64
+    while end <= input.len() && end <= WS_MAX_HEAD {
+        if std.bytes.eq(input[end - 4u64..end], [13u8, 10u8, 13u8, 10u8]) { return .Some(end) }
+        end = end + 1u64
+    }
+    if input.len() >= WS_MAX_HEAD { fail WsError.BadHead }
+    .None
+}
+
+/// The head's lines: the request or status line, then one per header.
+fn ws_lines(head: [u8]) -> Vec<str> fails { WsError } {
+    let text = try { std.text.from_utf8_slice(head)? } catch {
+        std.Malformed { .. } => fail WsError.BadHead,
+    }
+    let lines: Vec<str> = Vec.new()
+    for line in text.split("\r\n") {
+        if !line.is_empty() { lines.push(line.clone()) }
+    }
+    if lines.is_empty() { fail WsError.BadHead }
+    lines
+}
+
+/// Every value of the header `name`, matched without regard to case.
+fn ws_header(lines: Vec<str>, name: str) -> Vec<str> fails { WsError } {
+    let values: Vec<str> = Vec.new()
+    for i in 1u64..lines.len() {
+        let colon = try { lines[i].find(":")? } catch { NotFound => fail WsError.BadHead }
+        if std.text.eq_ignore_ascii_case(lines[i][0u64..colon], name) {
+            values.push(lines[i][colon + 1u64..lines[i].len()].trim().clone())
+        }
+    }
+    values
+}
+
+/// Whether one of the comma-separated `values` is `token`, ignoring case.
+fn ws_has_token(values: Vec<str>, token: str) -> bool {
+    for i in 0u64..values.len() {
+        for part in values[i].split(",") {
+            if std.text.eq_ignore_ascii_case(part.trim(), token) { return true }
+        }
+    }
+    false
+}
+
+/// The header's value when it appears exactly once, else the empty string.
+fn ws_single(values: Vec<str>) -> str {
+    if values.len() == 1u64 { values[0u64].clone() } else { "" }
+}
+
+fn ws_is_upgrade(lines: Vec<str>) -> bool fails { WsError } {
+    ws_has_token(ws_header(lines, "Upgrade")?, "websocket")
+        && ws_has_token(ws_header(lines, "Connection")?, "Upgrade")
+}
+
+/// Server side: reads a client's upgrade request and builds the 101 answer.
+/// On failure, answer with `ws_rejection` and close.
+pub fn ws_accept(input: [u8]) -> WsUpgrade fails { WsError } {
+    let used = match ws_head_len(input)? {
+        .Some(n) => n,
+        .None => return WsUpgrade.NeedMore,
+    }
+    let lines = ws_lines(input[0u64..used])?
+    if !lines[0u64].starts_with("GET ") || !lines[0u64].ends_with(" HTTP/1.1") {
+        fail WsError.BadRequestLine
+    }
+    if ws_header(lines, "Host")?.is_empty() || !ws_is_upgrade(lines)? { fail WsError.NotUpgrade }
+    if ws_single(ws_header(lines, "Sec-WebSocket-Version")?) != "13" { fail WsError.BadVersion }
+    let key = ws_single(ws_header(lines, "Sec-WebSocket-Key")?)
+    let nonce = try { std.enc.base64_decode_vec(std.bytes.of_str(key).view_of(), std.enc.Base64.Standard)? } catch {
+        std.Malformed { .. } => fail WsError.BadKey,
+    }
+    if nonce.len() != 16u64 { fail WsError.BadKey }
+    if !ws_has_token(ws_header(lines, "Sec-WebSocket-Protocol")?, WS_PROTOCOL) { fail WsError.BadProtocol }
+    let accept = ws_accept_key(key)
+    let response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\nSec-WebSocket-Protocol: ${WS_PROTOCOL}\r\n\r\n"
+    WsUpgrade.Accepted { response: move response, used }
+}
+
+/// The HTTP answer to a request `ws_accept` refused.
+pub fn ws_rejection(error: WsError) -> str {
+    match error {
+        WsError.BadVersion => "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        _ => "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    }
+}
+
+/// The `Sec-WebSocket-Key` for `nonce`, which must be fresh random bytes on
+/// every connection.
+pub fn ws_key(nonce: [u8; 16]) -> str {
+    std.enc.base64_str(nonce, std.enc.Base64.Standard)
+}
+
+/// Client side: the upgrade request. `key` comes from `ws_key`.
+pub fn ws_request(host: str, path: str, key: str) -> str {
+    "GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: ${WS_PROTOCOL}\r\n\r\n"
+}
+
+/// Client side: checks the server's answer to `ws_request` sent with `key`.
+pub fn ws_check_response(input: [u8], key: str) -> WsAnswer fails { WsError } {
+    let used = match ws_head_len(input)? {
+        .Some(n) => n,
+        .None => return WsAnswer.NeedMore,
+    }
+    let lines = ws_lines(input[0u64..used])?
+    if !lines[0u64].starts_with("HTTP/1.1 101 ") { fail WsError.NotSwitching }
+    if !ws_is_upgrade(lines)? { fail WsError.NotUpgrade }
+    if ws_single(ws_header(lines, "Sec-WebSocket-Accept")?) != ws_accept_key(key) { fail WsError.BadAccept }
+    if ws_single(ws_header(lines, "Sec-WebSocket-Protocol")?) != WS_PROTOCOL { fail WsError.BadProtocol }
+    if !ws_header(lines, "Sec-WebSocket-Extensions")?.is_empty() { fail WsError.BadExtension }
+    WsAnswer.Accepted { used }
+}
+
+fn ws_is_control(opcode: WsOpcode) -> bool {
+    match opcode {
+        WsOpcode.Close | WsOpcode.Ping | WsOpcode.Pong => true,
+        WsOpcode.Continuation | WsOpcode.Binary => false,
+    }
+}
+
+fn ws_opcode_bits(opcode: WsOpcode) -> u8 {
+    match opcode {
+        WsOpcode.Continuation => 0x0u8,
+        WsOpcode.Binary => 0x2u8,
+        WsOpcode.Close => 0x8u8,
+        WsOpcode.Ping => 0x9u8,
+        WsOpcode.Pong => 0xAu8,
+    }
+}
+
+fn ws_opcode(bits: u8) -> WsOpcode fails { WsError } {
+    match bits {
+        0x0u8 => WsOpcode.Continuation,
+        0x1u8 => fail WsError.TextFrame,
+        0x2u8 => WsOpcode.Binary,
+        0x8u8 => WsOpcode.Close,
+        0x9u8 => WsOpcode.Ping,
+        0xAu8 => WsOpcode.Pong,
+        _ => fail WsError.ReservedOpcode,
+    }
+}
+
+/// Appends one frame to `into`. A client passes a fresh random `mask` for every
+/// frame; a server passes `.None`.
+pub fn ws_encode_frame(
+    fin: bool,
+    opcode: WsOpcode,
+    payload: [u8],
+    mask: Option<[u8; 4]>,
+    mut into: std.bytes.Bytes,
+) fails { WsError } {
+    let size = payload.len()
+    if ws_is_control(opcode) && (!fin || size > WS_MAX_CONTROL) { fail WsError.BadControl }
+    let first = ws_opcode_bits(opcode)
+    into.push_byte(if fin { first | 0x80u8 } else { first })
+    let masked: u8 = if mask.is_some() { 0x80u8 } else { 0u8 }
+    if size <= WS_MAX_CONTROL {
+        into.push_byte(masked | size.to_u8())
+    } else if size <= 0xFFFFu64 {
+        into.push_byte(masked | 126u8)
+        into.push_u16_be(size.to_u16())
+    } else {
+        into.push_byte(masked | 127u8)
+        into.push_u64_be(size)
+    }
+    if mask is .Some(key) {
+        into.push_bytes(key)
+        for i in 0u64..size { into.push_byte(payload[i] ^ key[i % 4u64]) }
+    } else {
+        into.push_bytes(payload)
+    }
+}
+
+/// The big-endian number in `bytes`, at most 8 of them.
+fn ws_number(bytes: [u8]) -> u64 {
+    let value = 0u64
+    for i in 0u64..bytes.len() { value = (value << 8u64) | bytes[i].to_u64() }
+    value
+}
+
+/// Decodes the frame at the start of `input`, as received by `role`. A payload
+/// over `max_size` fails as soon as its length is read. After a `WsError` the
+/// stream cannot be resynchronized, so drop the connection.
+pub fn ws_decode_frame(input: [u8], role: WsRole, max_size: u64) -> WsDecoded fails { WsError } {
+    if input.len() < 2u64 { return WsDecoded.NeedMore }
+    if input[0u64] & 0x70u8 != 0u8 { fail WsError.ReservedBits }
+    let fin = input[0u64] & 0x80u8 != 0u8
+    let opcode = ws_opcode(input[0u64] & 0x0Fu8)?
+    let masked = input[1u64] & 0x80u8 != 0u8
+    let wants_mask = match role {
+        WsRole.Server => true,
+        WsRole.Client => false,
+    }
+    if masked != wants_mask { fail WsError.BadMask }
+    let short = (input[1u64] & 0x7Fu8).to_u64()
+    if ws_is_control(opcode) && (!fin || short > WS_MAX_CONTROL) { fail WsError.BadControl }
+
+    let at = 2u64
+    let size = short
+    if short >= 126u64 {
+        let width: u64 = if short == 126u64 { 2u64 } else { 8u64 }
+        if input.len() < at + width { return WsDecoded.NeedMore }
+        size = ws_number(input[at..at + width])
+        at = at + width
+        let smallest: u64 = if short == 126u64 { 126u64 } else { 0x1_0000u64 }
+        if size < smallest || size >> 63u64 != 0u64 { fail WsError.BadLength }
+    }
+    if size > max_size { fail WsError.TooLarge }
+
+    let key_len: u64 = if masked { 4u64 } else { 0u64 }
+    if input.len() - at < key_len { return WsDecoded.NeedMore }
+    let key_at = at
+    at = at + key_len
+    if input.len() - at < size { return WsDecoded.NeedMore }
+    let payload: Vec<u8> = input[at..at + size].to_vec()
+    if masked {
+        for i in 0u64..size { payload[i] = payload[i] ^ input[key_at + i % 4u64] }
+    }
+    WsDecoded.Complete { frame: WsFrame { fin, opcode, payload: move payload }, used: at + size }
+}

@@ -1,0 +1,125 @@
+// Topic ACL, rate limiting and flapping protection.
+namespace blood_mqtt.broker
+
+const SECOND: u64 = 1_000_000_000u64
+
+fn rule(move subject: AclSubject, access: AclAccess, effect: AclEffect, filter: str) -> AclRule {
+    AclRule { subject, access, effect, filter: filter.clone() }
+}
+
+test "acl: the first matching rule decides, else the default" {
+    let acl = Acl.new(AclEffect.Deny)
+    acl.add(rule(AclSubject.Anyone, AclAccess.ReadWrite, AclEffect.Deny, "home/safe"))?
+    acl.add(rule(AclSubject.Anyone, AclAccess.ReadWrite, AclEffect.Allow, "home/#"))?
+    assert !acl.permits(.None, "c", AclAccess.Write, "home/safe")
+    assert acl.permits(.None, "c", AclAccess.Write, "home/lamp")
+    assert acl.permits(.None, "c", AclAccess.Read, "home")
+    assert !acl.permits(.None, "c", AclAccess.Read, "work/lamp")
+    let open = Acl.new(AclEffect.Allow)
+    assert open.permits(.None, "c", AclAccess.Write, "anything")
+}
+
+test "acl: rules per user, client and access" {
+    let acl = Acl.new(AclEffect.Deny)
+    acl.add(rule(AclSubject.User("ann"), AclAccess.Write, AclEffect.Allow, "ann/+"))?
+    acl.add(rule(AclSubject.Client("s1"), AclAccess.Read, AclEffect.Allow, "cmd/s1"))?
+    assert acl.permits(.Some("ann"), "x", AclAccess.Write, "ann/a")
+    assert !acl.permits(.Some("ann"), "x", AclAccess.Read, "ann/a")
+    assert !acl.permits(.Some("bob"), "x", AclAccess.Write, "ann/a")
+    assert !acl.permits(.None, "ann", AclAccess.Write, "ann/a")
+    assert !acl.permits(.Some("ann"), "x", AclAccess.Write, "ann/a/b")
+    assert acl.permits(.None, "s1", AclAccess.Read, "cmd/s1")
+    assert !acl.permits(.None, "s2", AclAccess.Read, "cmd/s1")
+    assert !acl.permits(.None, "s1", AclAccess.Write, "cmd/s1")
+}
+
+test "acl: a subscription needs a rule covering all of its filter" {
+    let acl = Acl.new(AclEffect.Deny)
+    acl.add(rule(AclSubject.Anyone, AclAccess.Read, AclEffect.Deny, "a/secret/#"))?
+    acl.add(rule(AclSubject.Anyone, AclAccess.Read, AclEffect.Allow, "a/+/temp"))?
+    acl.add(rule(AclSubject.Anyone, AclAccess.Read, AclEffect.Allow, "b/#"))?
+    assert acl.permits_filter(.None, "c", "a/+/temp")
+    assert acl.permits_filter(.None, "c", "a/x/temp")
+    assert !acl.permits_filter(.None, "c", "a/#")
+    assert !acl.permits_filter(.None, "c", "a/+/+")
+    assert !acl.permits_filter(.None, "c", "a/secret/temp")
+    assert acl.permits_filter(.None, "c", "b")
+    assert acl.permits_filter(.None, "c", "b/+/#")
+    assert !acl.permits_filter(.None, "c", "#")
+    assert !acl.permits_filter(.None, "c", "+")
+    // A wide filter passes where allowed, and each delivery is still checked.
+    let wide = Acl.new(AclEffect.Allow)
+    wide.add(rule(AclSubject.Anyone, AclAccess.Read, AclEffect.Deny, "a/secret/#"))?
+    assert wide.permits_filter(.None, "c", "a/#")
+    assert !wide.permits(.None, "c", AclAccess.Read, "a/secret/key")
+}
+
+test "acl: $$ topics and invalid input" {
+    let acl = Acl.new(AclEffect.Deny)
+    acl.add(rule(AclSubject.Anyone, AclAccess.ReadWrite, AclEffect.Allow, "#"))?
+    assert !acl.permits(.None, "c", AclAccess.Read, "$$SYS/load")
+    assert !acl.permits_filter(.None, "c", "$$SYS/#")
+    assert !acl.permits(.None, "c", AclAccess.Write, "a/+")
+    assert !acl.permits(.None, "c", AclAccess.Write, "")
+    assert !acl.permits_filter(.None, "c", "a#")
+    let shut = Acl.new(AclEffect.Allow)
+    shut.add(rule(AclSubject.Anyone, AclAccess.ReadWrite, AclEffect.Deny, "#"))?
+    assert !shut.permits(.None, "c", AclAccess.Read, "$$SYS/load")
+    let refused = try { shut.add(rule(AclSubject.Anyone, AclAccess.Read, AclEffect.Allow, "a/#/b"))? ; false } catch {
+        std.Malformed { .. } => true,
+    }
+    assert refused
+}
+
+test "token bucket: burst, refill and cap" {
+    let bucket = TokenBucket.new(3u64, 2u64, 0u64)
+    assert bucket.take(3u64, 0u64)
+    assert !bucket.take(1u64, 0u64)
+    assert !bucket.take(1u64, SECOND / 2u64 - 1u64)
+    assert bucket.take(1u64, SECOND / 2u64)
+    assert !bucket.take(4u64, 100u64 * SECOND)
+    assert bucket.take(3u64, 100u64 * SECOND)
+    // Time going backwards adds nothing.
+    assert !bucket.take(1u64, SECOND)
+    // A very long wait does not overflow.
+    assert bucket.take(3u64, std.u64.MAX)
+}
+
+test "rate limiter: one allowance per client, and a bounded table" {
+    let limiter = RateLimiter.new(1u64, 1u64, 2u64)
+    assert limiter.allow("a", 1u64, 0u64)
+    assert !limiter.allow("a", 1u64, 0u64)
+    assert limiter.allow("b", 1u64, 0u64)
+    assert !limiter.allow("c", 1u64, 0u64)
+    assert limiter.allow("c", 1u64, SECOND)
+    assert limiter.tracked() == 1u64
+}
+
+test "flapping: too many connections are banned for a while" {
+    let guard = FlapGuard.new(2u64, 10u64 * SECOND, 60u64 * SECOND, 8u64)
+    assert guard.admit("a", 0u64)
+    assert guard.admit("a", SECOND)
+    assert !guard.admit("a", 2u64 * SECOND)
+    assert !guard.admit("a", 61u64 * SECOND)
+    assert guard.admit("b", 2u64 * SECOND)
+    assert guard.admit("a", 62u64 * SECOND)
+}
+
+test "flapping: the window slides" {
+    let guard = FlapGuard.new(2u64, 10u64 * SECOND, 60u64 * SECOND, 8u64)
+    assert guard.admit("a", 0u64)
+    assert guard.admit("a", 9u64 * SECOND)
+    assert guard.admit("a", 10u64 * SECOND)
+    assert !guard.admit("a", 11u64 * SECOND)
+}
+
+test "flapping: a full table lets new clients in and keeps bans" {
+    let guard = FlapGuard.new(1u64, SECOND, 60u64 * SECOND, 1u64)
+    assert guard.admit("a", 0u64)
+    assert !guard.admit("a", 0u64)
+    assert guard.admit("b", 2u64 * SECOND)
+    assert guard.admit("b", 2u64 * SECOND)
+    assert !guard.admit("a", 3u64 * SECOND)
+    guard.prune(100u64 * SECOND)
+    assert guard.tracked() == 0u64
+}

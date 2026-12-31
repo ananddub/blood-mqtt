@@ -1,0 +1,157 @@
+// The broker's counters and gauges, their Prometheus text form, and just enough
+// HTTP to serve them at `/metrics`. It does no I/O: the caller reads a request,
+// writes back what `metrics_http_response` returns, and closes the connection.
+namespace blood_mqtt.broker
+
+/// Shared by every thread that records something: all updates go through a
+/// shared borrow. Each value is atomic on its own; a `snapshot` taken during
+/// updates need not be consistent across values.
+pub struct BrokerMetrics {
+    priv active_connections: std.sync.Atomic<u64>,
+    priv messages_in: std.sync.Atomic<u64>,
+    priv messages_out: std.sync.Atomic<u64>,
+    priv dropped_qos0: std.sync.Atomic<u64>,
+    priv bytes_queued: std.sync.Atomic<u64>,
+}
+
+/// The values at one moment.
+@derive(Copy)
+pub struct MetricsSnapshot {
+    active_connections: u64,
+    messages_in: u64,
+    messages_out: u64,
+    dropped_qos0: u64,
+    bytes_queued: u64,
+}
+
+pub fn BrokerMetrics.new() -> BrokerMetrics {
+    BrokerMetrics {
+        active_connections: std.sync.Atomic.new(0u64),
+        messages_in: std.sync.Atomic.new(0u64),
+        messages_out: std.sync.Atomic.new(0u64),
+        dropped_qos0: std.sync.Atomic.new(0u64),
+        bytes_queued: std.sync.Atomic.new(0u64),
+    }
+}
+
+pub fn BrokerMetrics.connection_opened(m: BrokerMetrics) {
+    metrics_add(m.active_connections, 1u64)
+}
+
+pub fn BrokerMetrics.connection_closed(m: BrokerMetrics) {
+    metrics_sub(m.active_connections, 1u64)
+}
+
+/// PUBLISH messages received from clients.
+pub fn BrokerMetrics.add_messages_in(m: BrokerMetrics, n: u64) {
+    metrics_add(m.messages_in, n)
+}
+
+/// PUBLISH messages queued for clients.
+pub fn BrokerMetrics.add_messages_out(m: BrokerMetrics, n: u64) {
+    metrics_add(m.messages_out, n)
+}
+
+/// QoS 0 messages discarded because a queue was full.
+pub fn BrokerMetrics.add_dropped_qos0(m: BrokerMetrics, n: u64) {
+    metrics_add(m.dropped_qos0, n)
+}
+
+pub fn BrokerMetrics.add_bytes_queued(m: BrokerMetrics, n: u64) {
+    metrics_add(m.bytes_queued, n)
+}
+
+/// Bytes that left a queue. The gauge stops at 0.
+pub fn BrokerMetrics.sub_bytes_queued(m: BrokerMetrics, n: u64) {
+    metrics_sub(m.bytes_queued, n)
+}
+
+pub fn BrokerMetrics.snapshot(m: BrokerMetrics) -> MetricsSnapshot {
+    MetricsSnapshot {
+        active_connections: m.active_connections.load(std.sync.Ordering.Relaxed),
+        messages_in: m.messages_in.load(std.sync.Ordering.Relaxed),
+        messages_out: m.messages_out.load(std.sync.Ordering.Relaxed),
+        dropped_qos0: m.dropped_qos0.load(std.sync.Ordering.Relaxed),
+        bytes_queued: m.bytes_queued.load(std.sync.Ordering.Relaxed),
+    }
+}
+
+// The values publish no other memory, so relaxed ordering is enough.
+fn metrics_add(cell: std.sync.Atomic<u64>, n: u64) {
+    let _previous = cell.fetch_add(n, std.sync.Ordering.Relaxed)
+}
+
+/// Subtracts without going below 0, so that an unmatched call cannot wrap.
+fn metrics_sub(cell: std.sync.Atomic<u64>, n: u64) {
+    let seen = cell.load(std.sync.Ordering.Relaxed)
+    loop {
+        let next = seen - std.num.min(seen, n)
+        let (found, swapped) = cell.compare_exchange(seen, next, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed)
+        if swapped { return }
+        seen = found
+    }
+}
+
+/// The Prometheus text exposition format, version 0.0.4.
+pub fn prometheus_text(s: MetricsSnapshot) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    metrics_family(mut out, "blood_mqtt_active_connections", "gauge", "Open client connections.", s.active_connections)
+    metrics_family(mut out, "blood_mqtt_messages_in_total", "counter", "PUBLISH messages received.", s.messages_in)
+    metrics_family(mut out, "blood_mqtt_messages_out_total", "counter", "PUBLISH messages queued for clients.", s.messages_out)
+    metrics_family(mut out, "blood_mqtt_dropped_qos0_total", "counter", "QoS 0 messages dropped.", s.dropped_qos0)
+    metrics_family(mut out, "blood_mqtt_bytes_queued", "gauge", "Bytes waiting in connection queues.", s.bytes_queued)
+    // Everything pushed is a string or decimal digits.
+    try { out.to_str()? } catch { std.Malformed { at } => assert false }
+}
+
+fn metrics_family(mut out: std.bytes.Bytes, name: str, kind: str, help: str, value: u64) {
+    out.push_str("# HELP $name $help\n# TYPE $name $kind\n$name ")
+    out.push_u64(value)
+    out.push_str("\n")
+}
+
+/// A whole HTTP/1.1 response that closes the connection. `status` is the code
+/// and reason, such as "200 OK". `send_body` is false to answer HEAD.
+pub fn http_response(status: str, content_type: str, body: str, send_body: bool) -> Vec<u8> {
+    let length = body.len()
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: ")
+    out.push_u64(length)
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    if send_body { out.push_str(body) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Answers a request, of which only the first line is read: GET or HEAD of
+/// `/metrics`, with or without a query. Anything else gets 400, 404 or 405.
+pub fn metrics_http_response(m: BrokerMetrics, request: [u8]) -> Vec<u8> {
+    let plain = "text/plain; charset=utf-8"
+    // An empty line has no parts to speak of, so it is a bad request below.
+    let line = metrics_request_line(request) ?? ""
+    let parts = line.split(" ")
+    if parts.len() != 3u64 || !parts[2u64].starts_with("HTTP/1.") {
+        return http_response("400 Bad Request", plain, "bad request\n", true)
+    }
+    let head = parts[0u64] == "HEAD"
+    if !head && parts[0u64] != "GET" {
+        return http_response("405 Method Not Allowed", plain, "method not allowed\n", true)
+    }
+    if parts[1u64] != "/metrics" && !parts[1u64].starts_with("/metrics?") {
+        return http_response("404 Not Found", plain, "not found\n", !head)
+    }
+    let body = prometheus_text(m.snapshot())
+    http_response("200 OK", "text/plain; version=0.0.4; charset=utf-8", body, !head)
+}
+
+/// The text before the first CRLF; `.None` if it has not all arrived or is not
+/// UTF-8.
+fn metrics_request_line(request: [u8]) -> Option<str> {
+    for i in 1u64..request.len() {
+        if request[i - 1u64] == 13u8 && request[i] == 10u8 {
+            return try { Option.Some(std.text.from_utf8_slice(request[0u64..i - 1u64])?) } catch {
+                std.Malformed { at } => Option.None,
+            }
+        }
+    }
+    .None
+}

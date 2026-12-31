@@ -1,0 +1,131 @@
+// Topic access control: ordered allow/deny rules for reading and writing, per
+// user or client id, with MQTT `+` and `#` wildcards.
+//
+// The first rule that names the client, the access and the topic decides; with
+// none, the default does. Put narrow rules before wide ones.
+//
+// `permits` judges one topic name: a PUBLISH or a will (`Write`), or a delivery
+// (`Read`). `permits_filter` judges a SUBSCRIBE filter, where a rule decides only
+// if it covers everything the filter can match. A deny rule for part of a wide
+// filter therefore does not refuse the SUBSCRIBE: check each delivery with
+// `permits` too.
+//
+// An allow rule that starts with a wildcard does not cover names starting with
+// `$`, as in routing. A deny rule does, so that "deny #" leaves nothing open.
+namespace blood_mqtt.broker
+
+@derive(Copy)
+pub enum AclAccess {
+    Read,
+    Write,
+    ReadWrite,
+}
+
+@derive(Copy)
+pub enum AclEffect {
+    Allow,
+    Deny,
+}
+
+/// Whom a rule is about. An anonymous client is never a `User`.
+pub enum AclSubject {
+    Anyone,
+    User(str),
+    Client(str),
+}
+
+pub struct AclRule {
+    subject: AclSubject,
+    access: AclAccess,
+    effect: AclEffect,
+    /// A topic filter.
+    filter: str,
+}
+
+pub struct Acl {
+    priv rules: Vec<AclRule>,
+    priv fallback: AclEffect,
+}
+
+/// `fallback` decides when no rule does.
+pub fn Acl.new(fallback: AclEffect) -> Acl {
+    Acl { rules: Vec.new(), fallback }
+}
+
+/// Appends a rule. It fails, adding nothing, if the filter is invalid.
+pub fn Acl.add(mut a: Acl, move rule: AclRule) fails { std.Malformed } {
+    if !blood_mqtt.codec.is_valid_topic_filter(rule.filter) { fail std.Malformed { at: 0u64 } }
+    a.rules.push(move rule)
+}
+
+/// Whether the client may read or write the topic `name`. An invalid name is
+/// refused.
+pub fn Acl.permits(a: Acl, user: Option<str>, client_id: str, access: AclAccess, name: str) -> bool {
+    if !blood_mqtt.codec.is_valid_topic_name(name) { return false }
+    a.decide(user, client_id, access, name)
+}
+
+/// Whether the client may subscribe to `filter`. An invalid filter is refused.
+pub fn Acl.permits_filter(a: Acl, user: Option<str>, client_id: str, filter: str) -> bool {
+    if !blood_mqtt.codec.is_valid_topic_filter(filter) { return false }
+    a.decide(user, client_id, AclAccess.Read, filter)
+}
+
+fn Acl.decide(a: Acl, user: Option<str>, client_id: str, access: AclAccess, topic: str) -> bool {
+    let wanted = topic.split("/")
+    // '$' is 36.
+    let reserved = topic.byte(0u64) == 36u8
+    for i in 0u64..a.rules.len() {
+        if !names_access(a.rules[i].access, access) { continue }
+        if !names_client(a.rules[i].subject, user, client_id) { continue }
+        let allows = match a.rules[i].effect {
+            AclEffect.Allow => true,
+            AclEffect.Deny => false,
+        }
+        if filter_covers(a.rules[i].filter, wanted.view_of(), allows && reserved) { return allows }
+    }
+    match a.fallback {
+        AclEffect.Allow => true,
+        AclEffect.Deny => false,
+    }
+}
+
+fn names_access(rule: AclAccess, wanted: AclAccess) -> bool {
+    match rule {
+        AclAccess.ReadWrite => true,
+        AclAccess.Read => match wanted {
+            AclAccess.Read => true,
+            _ => false,
+        },
+        AclAccess.Write => match wanted {
+            AclAccess.Write => true,
+            _ => false,
+        },
+    }
+}
+
+fn names_client(subject: AclSubject, user: Option<str>, client_id: str) -> bool {
+    match subject {
+        AclSubject.Anyone => true,
+        AclSubject.User(named) => {
+            if user is .Some(name) { return name == named }
+            false
+        }
+        AclSubject.Client(named) => client_id == named,
+    }
+}
+
+/// Whether every name that the levels `wanted` (of a name or a filter) can match
+/// is also matched by `pattern`. With `reserved`, a wildcard at the start of
+/// `pattern` covers nothing.
+fn filter_covers(pattern: str, wanted: [str], reserved: bool) -> bool {
+    let levels = pattern.split("/")
+    for i in 0u64..levels.len() {
+        let wildcard = levels[i] == "#" || levels[i] == "+"
+        if i == 0u64 && wildcard && reserved { return false }
+        if levels[i] == "#" { return true }
+        if i >= wanted.len() || wanted[i] == "#" { return false }
+        if levels[i] != "+" && levels[i] != wanted[i] { return false }
+    }
+    levels.len() == wanted.len()
+}

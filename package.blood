@@ -2,4 +2,9 @@ Package {
     name: "blood-mqtt"
     version: "0.1.0"
     entry: "blood_mqtt.main"
+    // src/transport/tls.blood binds the system's OpenSSL (3.0 or later).
+    ffi: Ffi {
+        symbols: ["SSL_*", "TLS_*", "BIO_*", "ERR_*", "X509_VERIFY_PARAM_*"]
+        common: Link { libs: ["ssl", "crypto"] }
+    }
 }

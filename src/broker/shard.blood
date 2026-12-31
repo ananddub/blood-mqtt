@@ -1,0 +1,250 @@
+// The broker on several cores: one event loop per shard, one `Broker` for all.
+//
+//     provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+//         let config = ShardConfig {}                         // a shard per CPU
+//         let listeners = listen_shards(address, shard_count(config))?
+//         let broker = std.sync.Mutex.new(Broker.new(Config {}))
+//         serve_sharded(listeners, broker, config, stop)      // until `stop`
+//     }
+//
+// Every shard has its own `SO_REUSEPORT` listener on the same address, so the
+// kernel spreads new connections over them, and a connection stays on its shard.
+// Sockets, encoding of writes and buffers are per shard. The broker's state is
+// not split: sessions, subscriptions and retained messages sit behind the one
+// lock, so a message reaches subscribers on any shard.
+//
+// A loop only writes to its own connections. What one shard queues for another
+// shard's connection is picked up when that shard is woken (`std.sys.Waker`):
+// it then looks through the queues of the connections it owns. Its own
+// `check_deadlines` does the same every `SLICE_NS`, so nothing is left behind.
+//
+// `SO_REUSEPORT` is POSIX only: `listen_shards` fails on Windows.
+namespace blood_mqtt.broker
+
+@derive(Copy)
+pub struct ShardConfig {
+    /// Event loops to run; 0 means `std.tasks.Tasks.width()`, one per CPU.
+    shards: u64 = 0u64,
+    /// Applies to every shard, except that `max_connections` is the total.
+    options: ServerOptions = ServerOptions {},
+}
+
+/// How many shards `config` comes to: at least one, and no more than
+/// `max_connections`, so that each may hold a connection.
+pub fn shard_count(config: ShardConfig) -> u64 needs { std.tasks.Tasks } {
+    let asked = if config.shards == 0u64 { std.tasks.Tasks.width() } else { config.shards }
+    std.num.max(std.num.min(asked, config.options.max_connections), 1u64)
+}
+
+/// The options of shard `index` of `shards`: its part of `max_connections`.
+/// A full shard stops accepting, but the kernel still hands its listener new
+/// connections, which wait in that backlog even while another shard has room.
+fn shard_options(options: ServerOptions, shards: u64, index: u64) -> ServerOptions {
+    let part = options
+    let extra: u64 = if index < options.max_connections % shards { 1u64 } else { 0u64 }
+    part.max_connections = options.max_connections / shards + extra
+    part
+}
+
+/// `count` listeners (at least one) sharing `addr`. With port 0 the first picks
+/// a port and the others join it. The caller closes them.
+pub fn listen_shards(addr: std.sys.SocketAddr, count: u64) -> Vec<std.os.Fd>
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let options = std.sys.ListenOptions { reuse_port: true }
+    let listeners: Vec<std.os.Fd> = Vec.new_linear()
+    errdefer close_listeners(move listeners)
+    Vec.push_linear(mut listeners, std.sys.Net.listen(addr, options)?)
+    let bound = addr
+    if addr.port() == 0u16 {
+        let port = std.sys.Net.local_port(Vec.view_linear(listeners)[0u64])?
+        bound = addr.with_port(port)
+    }
+    while Vec.len_linear(listeners) < count {
+        Vec.push_linear(mut listeners, std.sys.Net.listen(bound, options)?)
+    }
+    listeners
+}
+
+pub fn close_listeners(move listeners: Vec<std.os.Fd>) needs { std.sys.Net } {
+    Vec.drain_with(move listeners) { move listener => std.sys.Net.close_quiet(move listener) }
+}
+
+/// What one shard starts with. A poller cannot be moved into a `fork`, so it is
+/// handed over through a channel.
+struct Seat {
+    /// Which listener and waker are this shard's.
+    at: u64,
+    poller: std.sys.Poller,
+}
+
+/// Tells every shard but `own` to look through its queues.
+fn wake_others(wakers: [std.sys.Waker], own: u64) {
+    for i in 0u64..wakers.len() {
+        if i != own { wakers[i].wake() }
+    }
+}
+
+/// Writes to this shard's connections that have something waiting or that the
+/// broker has let go of, whichever shard caused it.
+fn write_waiting(mut l: Loop, broker: std.sync.Mutex<Broker>) needs { std.sys.Net, std.sys.Poll } {
+    let i = l.clients.len()
+    // Downwards: a closed connection is replaced by one already looked at.
+    while i > 0u64 {
+        i = i - 1u64
+        if i >= l.clients.len() || l.clients[i].closing_ns != 0u64 { continue }
+        if Vec.view_linear(l.outboxes)[i].is_closed() {
+            begin_close(mut l, i)
+            write_client(mut l, broker, i)
+        } else if !l.clients[i].blocked && Vec.view_linear(l.outboxes)[i].len() > 0u64 {
+            write_client(mut l, broker, i)
+        }
+    }
+}
+
+/// `event_loop` for one shard of several.
+fn shard_loop(
+    mut l: Loop,
+    listener: std.os.Fd,
+    broker: std.sync.Mutex<Broker>,
+    options: ServerOptions,
+    stop: std.tasks.CancelSource,
+    wakers: [std.sys.Waker],
+    own: u64,
+) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    let redeliver_ns = options.redeliver_every_ms * 1_000_000u64
+    let checked_at = std.perf.now_ns()
+    let redelivered_at = checked_at
+    while !std.tasks.CancelToken.is_cancelled(std.tasks.CancelSource.token(stop)) && !std.tasks.scope_cancelled() {
+        try {
+            let _count = std.sys.Poll.wait(mut l.poller, mut events, .Some(SLICE_NS))?
+        } catch {
+            std.sys.IoError { path, kind } => { break }
+        }
+        let woken = false
+        for n in 0u64..events.len() {
+            let event = events[n]
+            // Waking others in answer to a wake would never end.
+            if event.token.raw == std.sys.WAKE_TOKEN.raw {
+                woken = true
+                continue
+            }
+            if event.token.raw == LISTENER {
+                accept_clients(mut l, listener, options)
+                continue
+            }
+            if event.readable || event.hangup || event.error {
+                read_client(mut l, broker, options, event.token.raw)
+                // Each time, so that another shard's queues do not fill up
+                // while this one has more to read.
+                wake_others(wakers, own)
+            }
+            if event.writable {
+                if l.at.lookup(event.token.raw) is .Some(i) { write_client(mut l, broker, i) }
+            }
+            deliver_backlog(mut l, broker, options)
+        }
+        let now = std.perf.now_ns()
+        // The broker's periodic work needs only one shard to do it.
+        if own == 0u64 && now - redelivered_at >= redeliver_ns {
+            redelivered_at = now
+            let _resent = broker.with { mut b => b.redeliver(now) }
+            wake_others(wakers, own)
+        }
+        if now - checked_at >= SLICE_NS {
+            checked_at = now
+            check_deadlines(mut l, broker)
+            resume_listening(mut l, listener, options)
+        }
+        deliver_ready(mut l, broker)
+        if woken { write_waiting(mut l, broker) }
+    }
+}
+
+/// One shard from start to end: serves `listener` until `stop`, then cuts its
+/// connections and closes `poller`.
+fn run_shard(
+    move poller: std.sys.Poller,
+    listener: std.os.Fd,
+    broker: std.sync.Mutex<Broker>,
+    options: ServerOptions,
+    stop: std.tasks.CancelSource,
+    wakers: [std.sys.Waker],
+    own: u64,
+) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let l = Loop {
+        poller,
+        clients: Vec.new(),
+        at: std.Map.new(),
+        sockets: Vec.new_linear(),
+        outboxes: Vec.new_linear(),
+        by_conn: std.Map.new(),
+        listening: false,
+        last_id: 0u64,
+        scratch: std.bytes.Bytes.with_capacity(READ_BYTES),
+        ready: Vec.new(),
+    }
+    resume_listening(mut l, listener, options)
+    shard_loop(mut l, listener, broker, options, stop, wakers, own)
+    while !l.clients.is_empty() {
+        let last = l.clients.len() - 1u64
+        leave(mut l, broker, last, false)
+        close_client(mut l, last)
+        // Its will may be for a shard that is still running.
+        wake_others(wakers, own)
+    }
+    let Loop { poller: queue, clients, at, sockets, outboxes, by_conn, listening, last_id, scratch, ready } = move l
+    Vec.drain_with(move sockets) { move socket => std.sys.Net.close_quiet(move socket) }
+    Vec.drain_with(move outboxes) { move outbox => std.sync.Channel.release(move outbox) }
+    try { std.sys.Poll.close(mut queue)? } catch {
+        std.sys.IoError { path, kind } => assert false,
+    }
+}
+
+/// Serves on every listener, one shard each, until `stop` is cancelled. All
+/// connections are then cut, as by `serve`. The listeners (from
+/// `listen_shards`) are left non-blocking; `config.shards` is not looked at.
+/// There must be at least one, and no more than `options.max_connections`.
+pub fn serve_sharded(
+    listeners: [std.os.Fd],
+    broker: std.sync.Mutex<Broker>,
+    config: ShardConfig,
+    stop: std.tasks.CancelSource,
+) needs { std.sys.Net, std.tasks.Tasks } {
+    let shards = listeners.len()
+    assert shards > 0u64 && shards <= std.num.max(config.options.max_connections, 1u64)
+    provide { std.sys.Poll.Live } {
+        let seats = std.sync.Channel.new<Seat>(shards)
+        let wakers: Vec<std.sys.Waker> = Vec.new_linear()
+        try {
+            for at in 0u64..shards {
+                std.sys.Net.set_nonblocking(listeners[at], true)?
+                let poller = std.sys.Poll.open()?
+                Vec.push_linear(mut wakers, poller.waker(std.sys.WAKE_TOKEN)?)
+                // There is room for every seat.
+                assert seats.try_send(Seat { at, poller: move poller }).is_ok()
+            }
+        } catch {
+            // As in `serve`: returning would look like a clean stop.
+            std.sys.IoError { path, kind } => assert false,
+        }
+        broker.with { mut b => b.watch(true) }
+        scope {
+            let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for n in 0u64..shards {
+                Vec.push_linear(mut running, fork {
+                    let .Ok(seat) = seats.try_recv() else { assert false }
+                    let Seat { at, poller } = move seat
+                    let options = shard_options(config.options, shards, at)
+                    run_shard(move poller, listeners[at], broker, options, stop, Vec.view_linear(wakers), at)
+                })
+            }
+            Vec.drain_with(move running) { move shard => std.tasks.Task.join_ok(move shard) }
+        }
+        std.sync.Channel.release(move seats)
+        broker.with { mut b => b.watch(false) }
+        Vec.drain_with(move wakers) { move waker => waker.release() }
+    }
+}

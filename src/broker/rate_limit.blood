@@ -1,0 +1,167 @@
+// Token-bucket rate limiting and flapping protection. Neither reads the clock:
+// the caller passes a monotonic time (`std.perf.now_ns()`).
+//
+// Both track clients by a key of the caller's choosing, up to `max_tracked` of
+// them. Check a client id only after it has authenticated, or anyone can use up
+// another client's allowance. An empty client id needs another key.
+namespace blood_mqtt.broker
+
+/// Tokens are counted in billionths, so that refilling needs no fractions.
+const TOKEN: u64 = 1_000_000_000u64
+/// The largest burst that can be counted that way.
+const MAX_BURST: u64 = 18_000_000_000u64
+
+@derive(Copy)
+pub struct TokenBucket {
+    priv capacity: u64,
+    priv per_second: u64,
+    priv level: u64,
+    priv filled_ns: u64,
+}
+
+/// A full bucket holding `burst` tokens (at most `MAX_BURST`) that gains
+/// `per_second` of them each second. A burst of 0 allows nothing.
+pub fn TokenBucket.new(burst: u64, per_second: u64, now_ns: u64) -> TokenBucket {
+    let capacity = (if burst < MAX_BURST { burst } else { MAX_BURST }) * TOKEN
+    TokenBucket { capacity, per_second, level: capacity, filled_ns: now_ns }
+}
+
+fn TokenBucket.refill(mut b: TokenBucket, now_ns: u64) {
+    if now_ns <= b.filled_ns { return }
+    let elapsed = now_ns - b.filled_ns
+    b.filled_ns = now_ns
+    if b.per_second == 0u64 { return }
+    let room = b.capacity - b.level
+    // Compared by division first: the product could overflow.
+    if elapsed > room / b.per_second {
+        b.level = b.capacity
+    } else {
+        b.level = b.level + elapsed * b.per_second
+    }
+}
+
+/// Takes `cost` tokens if the bucket has them all; otherwise takes none.
+pub fn TokenBucket.take(mut b: TokenBucket, cost: u64, now_ns: u64) -> bool {
+    b.refill(now_ns)
+    if cost > b.level / TOKEN { return false }
+    b.level = b.level - cost * TOKEN
+    true
+}
+
+/// One token bucket per client.
+pub struct RateLimiter {
+    priv burst: u64,
+    priv per_second: u64,
+    priv max_tracked: u64,
+    priv buckets: std.Map<str, TokenBucket>,
+}
+
+pub fn RateLimiter.new(burst: u64, per_second: u64, max_tracked: u64) -> RateLimiter {
+    RateLimiter { burst, per_second, max_tracked, buckets: std.Map.new() }
+}
+
+/// Whether `key` may spend `cost` tokens now: 1 for a message, or its length to
+/// limit bytes. A new key is refused while `max_tracked` others are still
+/// refilling.
+pub fn RateLimiter.allow(mut r: RateLimiter, key: str, cost: u64, now_ns: u64) -> bool {
+    let bucket = TokenBucket.new(r.burst, r.per_second, now_ns)
+    if r.buckets.lookup(key) is .Some(known) {
+        bucket = known
+    } else {
+        if r.buckets.len() >= r.max_tracked { r.prune(now_ns) }
+        if r.buckets.len() >= r.max_tracked { return false }
+    }
+    let allowed = bucket.take(cost, now_ns)
+    r.buckets.insert(key.clone(), bucket)
+    allowed
+}
+
+/// Forgets the clients whose buckets are full again, which changes no answer.
+/// Do not forget one when it disconnects: reconnecting would refill it.
+pub fn RateLimiter.prune(mut r: RateLimiter, now_ns: u64) {
+    let idle: Vec<str> = Vec.new()
+    let keys = r.buckets.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(bucket) = r.buckets.lookup(keys[i]) else { continue }
+        bucket.refill(now_ns)
+        if bucket.level == bucket.capacity { idle.push(keys[i].clone()) }
+    }
+    for i in 0u64..idle.len() { let _gone = r.buckets.remove(idle[i]) }
+}
+
+pub fn RateLimiter.tracked(r: RateLimiter) -> u64 {
+    r.buckets.len()
+}
+
+struct Flapping {
+    /// When the recent connections were made, oldest first.
+    recent: Vec<u64>,
+    /// 0, or when the ban ends.
+    banned_until_ns: u64,
+}
+
+/// Bans a client that connects more than `max_connects` times within
+/// `window_ns`, for `ban_ns`.
+pub struct FlapGuard {
+    priv max_connects: u64,
+    priv window_ns: u64,
+    priv ban_ns: u64,
+    priv max_tracked: u64,
+    priv clients: std.Map<str, Flapping>,
+}
+
+pub fn FlapGuard.new(max_connects: u64, window_ns: u64, ban_ns: u64, max_tracked: u64) -> FlapGuard {
+    FlapGuard { max_connects, window_ns, ban_ns, max_tracked, clients: std.Map.new() }
+}
+
+/// The times in `times` that are still inside the window.
+fn within(times: [u64], window_ns: u64, now_ns: u64) -> Vec<u64> {
+    let kept: Vec<u64> = Vec.new()
+    for i in 0u64..times.len() {
+        if now_ns < times[i] || now_ns - times[i] < window_ns { kept.push(times[i]) }
+    }
+    kept
+}
+
+/// Counts a connection by `key`; false if it must be refused. Attempts during a
+/// ban do not lengthen it. A new key goes uncounted, and is let in, while
+/// `max_tracked` others are being watched, so that a flood of made-up ids cannot
+/// lock everyone else out.
+pub fn FlapGuard.admit(mut g: FlapGuard, key: str, now_ns: u64) -> bool {
+    if !g.clients.contains(key) {
+        if g.clients.len() >= g.max_tracked { g.prune(now_ns) }
+        if g.clients.len() >= g.max_tracked { return true }
+    }
+    let state = g.clients.remove(key) ?? Flapping { recent: Vec.new(), banned_until_ns: 0u64 }
+    let admitted = false
+    if now_ns >= state.banned_until_ns {
+        state.banned_until_ns = 0u64
+        state.recent = within(state.recent.view_of(), g.window_ns, now_ns)
+        if state.recent.len() < g.max_connects {
+            state.recent.push(now_ns)
+            admitted = true
+        } else {
+            state.recent.clear()
+            state.banned_until_ns = now_ns + g.ban_ns
+        }
+    }
+    g.clients.insert(key.clone(), move state)
+    admitted
+}
+
+/// Forgets the clients with no ban and no connection inside the window.
+pub fn FlapGuard.prune(mut g: FlapGuard, now_ns: u64) {
+    let idle: Vec<str> = Vec.new()
+    let keys = g.clients.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(state) = g.clients.get_view(keys[i]) else { continue }
+        if now_ns >= state.banned_until_ns && within(state.recent.view_of(), g.window_ns, now_ns).is_empty() {
+            idle.push(keys[i].clone())
+        }
+    }
+    for i in 0u64..idle.len() { let _gone = g.clients.remove(idle[i]) }
+}
+
+pub fn FlapGuard.tracked(g: FlapGuard) -> u64 {
+    g.clients.len()
+}

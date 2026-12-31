@@ -1,0 +1,67 @@
+// The broker's metrics and their HTTP form.
+namespace blood_mqtt.broker
+
+/// What `metrics_http_response` answers to `request`.
+fn metrics_reply(m: BrokerMetrics, request: str) -> str {
+    let wire = metrics_http_response(m, std.bytes.of_str(request))
+    try { std.text.from_utf8(wire)? } catch { std.Malformed { at } => assert false }
+}
+
+test "metrics: counters and gauges" {
+    let m = BrokerMetrics.new()
+    m.connection_opened()
+    m.connection_opened()
+    m.connection_closed()
+    m.add_messages_in(3u64)
+    m.add_messages_out(5u64)
+    m.add_dropped_qos0(2u64)
+    m.add_bytes_queued(100u64)
+    m.sub_bytes_queued(40u64)
+    let s = m.snapshot()
+    assert s.active_connections == 1u64
+    assert s.messages_in == 3u64
+    assert s.messages_out == 5u64
+    assert s.dropped_qos0 == 2u64
+    assert s.bytes_queued == 60u64
+}
+
+test "metrics: gauges stop at zero" {
+    let m = BrokerMetrics.new()
+    m.connection_closed()
+    m.add_bytes_queued(10u64)
+    m.sub_bytes_queued(11u64)
+    assert m.snapshot().active_connections == 0u64
+    assert m.snapshot().bytes_queued == 0u64
+}
+
+test "metrics: Prometheus text" {
+    let m = BrokerMetrics.new()
+    m.add_messages_in(7u64)
+    let text = prometheus_text(m.snapshot())
+    assert text.starts_with("# HELP blood_mqtt_active_connections Open client connections.\n# TYPE blood_mqtt_active_connections gauge\nblood_mqtt_active_connections 0\n")
+    assert text.contains("# TYPE blood_mqtt_messages_in_total counter\nblood_mqtt_messages_in_total 7\n")
+    assert text.contains("\nblood_mqtt_messages_out_total 0\n")
+    assert text.contains("\nblood_mqtt_dropped_qos0_total 0\n")
+    assert text.ends_with("# TYPE blood_mqtt_bytes_queued gauge\nblood_mqtt_bytes_queued 0\n")
+}
+
+test "metrics: GET /metrics" {
+    let m = BrokerMetrics.new()
+    let body = prometheus_text(m.snapshot())
+    let length = body.len()
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: $length\r\nConnection: close\r\n\r\n"
+    assert metrics_reply(m, "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n") == "$head$body"
+    assert metrics_reply(m, "GET /metrics?a=1 HTTP/1.0\r\n\r\n") == "$head$body"
+    assert metrics_reply(m, "HEAD /metrics HTTP/1.1\r\n\r\n") == head
+}
+
+test "metrics: other requests" {
+    let m = BrokerMetrics.new()
+    assert metrics_reply(m, "GET / HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404 Not Found\r\n")
+    assert metrics_reply(m, "GET /metricsx HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404 ")
+    assert metrics_reply(m, "HEAD /x HTTP/1.1\r\n\r\n").ends_with("\r\n\r\n")
+    assert metrics_reply(m, "POST /metrics HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 405 ")
+    assert metrics_reply(m, "GET /metrics\r\n\r\n").starts_with("HTTP/1.1 400 ")
+    assert metrics_reply(m, "GET /metrics HTTP/1.1").starts_with("HTTP/1.1 400 ")
+    assert metrics_reply(m, "").starts_with("HTTP/1.1 400 ")
+}
