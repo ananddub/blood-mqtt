@@ -1,3 +1,4 @@
+import { acceptCompletion, autocompletion, clearSnippet, closeCompletion, completionStatus, hasNextSnippetField, hasPrevSnippetField } from '@codemirror/autocomplete'
 import { defaultKeymap, history, historyKeymap } from '@codemirror/commands'
 import { syntaxHighlighting } from '@codemirror/language'
 import { EditorState } from '@codemirror/state'
@@ -5,6 +6,7 @@ import { drawSelection, EditorView, highlightActiveLine, highlightActiveLineGutt
 import { Check, Copy } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { highlight, highlighter, LANGUAGES, type CodeLanguage } from '@/lib/code'
+import { sqlCompletions } from '@/lib/sqlCompletions'
 import { cn } from '@/lib/utils'
 
 const NAMES = { sql: 'SQL', json: 'JSON', text: 'Text' }
@@ -71,6 +73,33 @@ const theme = EditorView.theme(
   { dark: true },
 )
 
+const popupTheme = EditorView.theme(
+  {
+    '.cm-tooltip': { backgroundColor: '#111113', border: '1px solid var(--color-input)', borderRadius: '10px', color: 'var(--color-foreground)', boxShadow: '0 12px 28px -6px rgb(0 0 0 / 0.6)', zIndex: '60' },
+    '.cm-tooltip.cm-tooltip-autocomplete > ul': { fontFamily: 'var(--font-mono)', fontSize: '12px', minWidth: 'min(300px, calc(100vw - 48px))', maxWidth: 'min(420px, calc(100vw - 48px))', maxHeight: '15rem', padding: '4px' },
+    '.cm-tooltip.cm-tooltip-autocomplete > ul > li': { display: 'flex', alignItems: 'center', gap: '8px', padding: '3px 6px', borderRadius: '6px', lineHeight: '20px' },
+    '.cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected]': { backgroundColor: 'rgb(16 185 129 / 0.18)', color: 'var(--color-foreground)', boxShadow: 'inset 2px 0 0 #10b981' },
+    '.cm-completionIcon': { display: 'flex', flexShrink: '0', alignItems: 'center', justifyContent: 'center', width: '16px', height: '16px', padding: '0', borderRadius: '4px', fontSize: '10px', fontWeight: '700', opacity: '1' },
+    '.cm-completionIcon-keyword': { color: '#34d399', backgroundColor: 'rgb(52 211 153 / 0.14)', '&:after': { content: "'K'" } },
+    '.cm-completionIcon-variable': { color: '#5eead4', backgroundColor: 'rgb(94 234 212 / 0.14)', '&:after': { content: "'V'" } },
+    '.cm-completionIcon-function': { color: '#7dd3fc', backgroundColor: 'rgb(125 211 252 / 0.14)', '&:after': { content: "'F'" } },
+    '.cm-completionIcon-class': { color: '#c4b5fd', backgroundColor: 'rgb(196 181 253 / 0.14)', '&:after': { content: "'W'" } },
+    '.cm-completionLabel': { whiteSpace: 'nowrap' },
+    '.cm-completionMatchedText': { color: '#10b981', textDecoration: 'none', fontWeight: '700' },
+    '.cm-completionDetail': { marginLeft: 'auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontStyle: 'normal', fontSize: '11px', color: 'var(--color-muted-foreground)' },
+    '.cm-tooltip.cm-completionInfo': { padding: '6px 10px', maxWidth: 'min(260px, calc(100vw - 48px))', fontSize: '11px', lineHeight: '16px', color: 'var(--color-muted-foreground)' },
+    '.cm-snippetField': { backgroundColor: 'rgb(16 185 129 / 0.16)', borderRadius: '2px' },
+  },
+  { dark: true },
+)
+
+const sqlAssist = [
+  autocompletion({ override: [sqlCompletions] }),
+  // Tab accepts while the list is open, and otherwise still moves focus.
+  keymap.of([{ key: 'Tab', run: acceptCompletion }]),
+  popupTheme,
+]
+
 /** A CodeMirror editor, so the caret and the colours can never drift apart. */
 export function CodeEditor({ label, value, onChange, language, rows = 5, placeholder = '', actions }: {
   label: string
@@ -102,6 +131,7 @@ export function CodeEditor({ label, value, onChange, language, rows = 5, placeho
           EditorView.lineWrapping,
           language === 'text' ? [] : [LANGUAGES[language], syntaxHighlighting(highlighter)],
           theme,
+          language === 'sql' ? sqlAssist : [],
           EditorView.theme({ '.cm-content, .cm-gutter': { minHeight: `${rows * 20 + 16}px` } }),
           hint(placeholder),
           EditorView.contentAttributes.of({ 'aria-label': label, spellcheck: 'false' }),
@@ -112,7 +142,21 @@ export function CodeEditor({ label, value, onChange, language, rows = 5, placeho
       }),
     })
     view.current = editor
-    return () => editor.destroy()
+    // Escape closes the list or leaves the snippet first. This runs before the sheet's own handler, which would close the form.
+    const escape = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || !editor.hasFocus) return
+      const open = completionStatus(editor.state) === 'active'
+      if (!open && !hasNextSnippetField(editor.state) && !hasPrevSnippetField(editor.state)) return
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      if (open) closeCompletion(editor)
+      else clearSnippet(editor)
+    }
+    window.addEventListener('keydown', escape, true)
+    return () => {
+      window.removeEventListener('keydown', escape, true)
+      editor.destroy()
+    }
   }, [label, language, rows, placeholder])
 
   // Changes made outside the editor (a template, Format) stay undoable.

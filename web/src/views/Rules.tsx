@@ -171,7 +171,7 @@ export function Rules({ broker: { token, bridges } }: { broker: BrokerState }) {
               </div>
               <CodeEditor label="SQL" language="sql" rows={6} value={draft.sql} onChange={(sql) => change({ sql })} />
               <p className="text-[11px] text-muted-foreground">
-                Also: IN, IS NULL, LIKE, =~, BETWEEN; SlidingWindow and CountWindow; count, sum, avg, min, max, first, last.
+                Suggestions appear as you type (Ctrl+Space lists all). Also: IN, IS NULL, LIKE, =~, BETWEEN; SlidingWindow and CountWindow; count, sum, avg, min, max, first, last.
               </p>
             </div>
             <label className="flex items-center gap-2 text-xs font-medium">
