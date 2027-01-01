@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { Pills, SearchBox, Select, Toolbar } from '@/components/Page'
 import type { Bridge, Kind } from './api'
 import { KINDS as KIND, sources } from './kinds'
@@ -10,7 +10,7 @@ const KINDS: { value: Kind | 'all'; label: string }[] = [
 ]
 
 /** The search, status and kind toolbar shared by the Bridges and Flow Diagram pages. */
-export function useBridgeFilter(bridges: Bridge[] | undefined) {
+export function useBridgeFilter(bridges: Bridge[] | undefined, extra?: ReactNode) {
   const [query, setQuery] = useState('')
   const [status, setStatus] = useState<Status>('all')
   const [kind, setKind] = useState<Kind | 'all'>('all')
@@ -41,6 +41,7 @@ export function useBridgeFilter(bridges: Bridge[] | undefined) {
         ]}
       />
       <Select label="Kind" value={kind} onChange={setKind} options={KINDS} />
+      {extra}
     </Toolbar>
   )
   return { shown, toolbar, clear, key: `${q}|${status}|${kind}` }
