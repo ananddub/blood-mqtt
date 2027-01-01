@@ -31,7 +31,9 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
  * A right-side form. `onSubmit` saves and the sheet closes; a failure stays on
  * screen. `onDelete` adds a Delete button that asks a second time.
  */
-export function FormSheet({ open, title, description, submit, onSubmit, onDelete, onClose, children }: {
+export function FormSheet({ open, title, description, submit, onSubmit, onDelete, onClose, wide, children }: {
+  /** Room for a code editor. */
+  wide?: boolean
   open: boolean
   title: string
   description: string
@@ -65,7 +67,7 @@ export function FormSheet({ open, title, description, submit, onSubmit, onDelete
   }
   return (
     <Sheet open={open} onClose={onClose}>
-      <SheetContent>
+      <SheetContent className={wide ? 'sm:w-[640px]' : undefined}>
         <SheetHeader title={shown.current.title} description={shown.current.description} />
         <form className="flex min-h-0 flex-1 flex-col" onSubmit={(e: FormEvent) => { e.preventDefault(); run(onSubmit) }}>
           <SheetBody>

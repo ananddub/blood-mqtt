@@ -80,3 +80,15 @@ svg[role="img"]:focus-visible { outline-offset: -2px; }
   .sliding-pill, .card-hover { transition: none !important; }
   .chart-column { animation: none; }
 }
+
+/* Syntax colours for SQL and JSON, in the editors and the read-only blocks. */
+.tok-keyword { color: #34d399; font-weight: 600; }
+.tok-fn { color: #7dd3fc; }
+.tok-field { color: #5eead4; }
+.tok-topic { color: #fbbf24; }
+.tok-string { color: #fdba74; }
+.tok-key { color: #6ee7b7; }
+.tok-number { color: #c4b5fd; }
+.tok-atom { color: #f9a8d4; }
+.tok-operator { color: #f472b6; }
+.tok-punctuation { color: #8b8b94; }

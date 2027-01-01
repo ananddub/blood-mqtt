@@ -1,9 +1,10 @@
-import { Activity, CircleX, Globe, Hash, Layers, LayoutGrid, List, Plug, Search, Send, Target, Trash2, Type } from 'lucide-react'
+import { Activity, CircleX, Globe, Hash, Layers, Plug, Search, Send, Target, Trash2, Type } from 'lucide-react'
 import { useState } from 'react'
 import { BridgeSheet } from '@/components/BridgeSheet'
 import { DeleteBridge } from '@/components/DeleteBridge'
 import { Table } from '@/components/DataTable'
 import { EmptyState, NewBridge, PageHeader } from '@/components/Page'
+import { useStoredView, ViewToggle } from '@/components/ViewToggle'
 import { Button } from '@/components/ui/button'
 import { DotLabel } from '@/components/ui/dot-label'
 import { useBridgeFilter } from '@/lib/bridgeFilter'
@@ -11,46 +12,7 @@ import { KINDS, sourceLabel, sources } from '@/lib/kinds'
 import { BrandIcon, BrandTile } from '@/components/BrandIcon'
 import type { Bridge } from '@/lib/api'
 import type { BrokerState } from '@/lib/useBroker'
-import { useSlidingPill } from '@/lib/useSlidingPill'
 import { cn, fmt } from '@/lib/utils'
-
-type View = 'list' | 'grid'
-const VIEW_KEY = 'bridges-view'
-const VIEWS = [
-  { value: 'list', label: 'List view', icon: List },
-  { value: 'grid', label: 'Grid view', icon: LayoutGrid },
-] as const
-
-function storedView(): View {
-  try {
-    return localStorage.getItem(VIEW_KEY) === 'grid' ? 'grid' : 'list'
-  } catch {
-    return 'list'
-  }
-}
-
-function ViewToggle({ view, onChange }: { view: View; onChange: (view: View) => void }) {
-  const { root, pill } = useSlidingPill<HTMLDivElement>(view)
-  return (
-    <div ref={root} role="group" aria-label="View" className="relative flex h-8 shrink-0 items-center gap-0.5 rounded-lg border border-border bg-muted/50 p-0.5">
-      <span ref={pill} aria-hidden className="sliding-pill rounded-md bg-sidebar-accent shadow-sm" />
-      {VIEWS.map(({ value, label, icon: Icon }) => (
-        <button
-          key={value}
-          type="button"
-          aria-label={label}
-          title={label}
-          aria-pressed={view === value}
-          data-active={view === value}
-          onClick={() => onChange(value)}
-          className={cn('relative flex h-full items-center rounded-md px-2 transition-colors duration-200', view === value ? 'text-foreground' : 'text-muted-foreground hover:text-foreground')}
-        >
-          <Icon aria-hidden className="size-3.5" />
-        </button>
-      ))}
-    </div>
-  )
-}
 
 function ConnectorCard({ bridge: b, stale, onOpen, onDelete }: { bridge: Bridge; stale: boolean; onOpen: () => void; onDelete: () => void }) {
   const route = sourceLabel(b)
@@ -89,15 +51,7 @@ function ConnectorCard({ bridge: b, stale, onOpen, onDelete }: { bridge: Bridge;
 }
 
 export function Bridges({ broker: { bridges, error, refresh }, onAdd }: { broker: BrokerState; onAdd: () => void }) {
-  const [view, setView] = useState(storedView)
-  const pickView = (next: View) => {
-    setView(next)
-    try {
-      localStorage.setItem(VIEW_KEY, next)
-    } catch {
-      // Storage may be unavailable in private browsing.
-    }
-  }
+  const [view, pickView] = useStoredView('bridges-view')
   const { shown, toolbar, clear, key } = useBridgeFilter(bridges, <ViewToggle view={view} onChange={pickView} />)
   const [selected, setSelected] = useState<string>()
   const selectedBridge = bridges?.find((b) => b.name === selected)

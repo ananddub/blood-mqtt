@@ -1,20 +1,58 @@
-import { Activity, CircleX, Hash, Plus, Send, Type, Workflow, Play } from 'lucide-react'
+import { Activity, CircleX, Hash, Plus, Send, Type, Workflow } from 'lucide-react'
 import { useState } from 'react'
 import { Table } from '@/components/DataTable'
-import { Choice, FormSheet, TextArea } from '@/components/FormSheet'
+import { CodeBlock, CodeEditor, CopyButton, InlineCode } from '@/components/Code'
+import { Choice, FormSheet } from '@/components/FormSheet'
+import { RuleTester, type Sample } from '@/components/RuleTester'
+import { useStoredView, ViewToggle } from '@/components/ViewToggle'
 import { EmptyState, PageHeader } from '@/components/Page'
 import { Button } from '@/components/ui/button'
 import { DotLabel } from '@/components/ui/dot-label'
 import { Field } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
-import { api, type Action, type Bridge, type Rule, type RuleTest, type RuleView } from '@/lib/api'
+import { api, type Action, type Bridge, type Rule, type RuleView } from '@/lib/api'
 import { KINDS } from '@/lib/kinds'
 import { BrandIcon } from '@/components/BrandIcon'
 import type { BrokerState } from '@/lib/useBroker'
 import { useResource } from '@/lib/useResource'
-import { fmt } from '@/lib/utils'
+import { cn, fmt } from '@/lib/utils'
 
-const NEW: Rule = { id: '', sql: 'SELECT payload.temp AS temp, clientid\nFROM "sensors/#"\nWHERE payload.temp > 30', enabled: true, actions: [], fallback: [] }
+const SAMPLE: Sample = { topic: 'sensors/kitchen', payload: '{ "temp": 42 }', clientid: 'device-1', username: 'alice' }
+
+// Each starter comes with a sample message it matches, so Test SQL shows output at once.
+const TEMPLATES: { name: string; sql: string; sample: Sample }[] = [
+  { name: 'Filter', sql: 'SELECT payload.temp AS temp, clientid\nFROM "sensors/#"\nWHERE payload.temp > 30', sample: SAMPLE },
+  { name: 'Transform', sql: 'SELECT\n  upper(clientid) AS device,\n  payload.temp * 1.8 + 32 AS fahrenheit,\n  sha256(username) AS user_hash\nFROM "sensors/#"', sample: SAMPLE },
+  { name: 'Case', sql: "SELECT\n  CASE WHEN payload.temp > 40 THEN 'critical' ELSE 'ok' END AS level,\n  topic\nFROM \"sensors/#\"", sample: SAMPLE },
+  { name: 'For each', sql: 'FOREACH payload.readings AS r\nDO r.name AS name, r.value AS value\nINCASE r.value > 0\nFROM "batch/#"', sample: { ...SAMPLE, topic: 'batch/line-1', payload: '{\n  "readings": [\n    { "name": "a", "value": 1 },\n    { "name": "b", "value": 0 }\n  ]\n}' } },
+  { name: 'Window', sql: 'SELECT clientid, count(*) AS messages, avg(payload.temp) AS avg_temp\nFROM "sensors/#"\nGROUP BY clientid, TumblingWindow(ss, 10)', sample: SAMPLE },
+]
+const NEW: Rule = { id: '', sql: TEMPLATES[0].sql, enabled: true, actions: [], fallback: [] }
+
+const failures = (r: RuleView) => r.failed + r.errors + r.invalid
+const status = (r: RuleView) => <DotLabel tone={r.enabled ? 'success' : 'muted'}>{r.enabled ? 'Enabled' : 'Disabled'}</DotLabel>
+
+function RuleCard({ rule: r, onOpen }: { rule: RuleView; onOpen: () => void }) {
+  return (
+    <article className="card-hover relative flex min-w-0 flex-col gap-3 rounded-xl border border-border/80 bg-card p-4">
+      <div className="flex items-center gap-3">
+        {/* The name's hit area stretches over the whole card. */}
+        <button type="button" onClick={onOpen} title={r.id} className="block min-w-0 flex-1 truncate text-left text-sm font-semibold after:absolute after:inset-0 after:rounded-xl">{r.id}</button>
+        <span className="shrink-0 text-xs">{status(r)}</span>
+        <CopyButton text={r.sql} className="relative z-10" />
+      </div>
+      <CodeBlock label={`SQL of ${r.id}`} language="sql" code={r.sql} copy={false} className="[&_pre]:h-34 [&_pre]:overflow-hidden" />
+      <dl className="mt-auto grid grid-cols-[minmax(0,1fr)_4rem_4rem] gap-2 border-t border-border/70 pt-3">
+        {([['Actions', summary(r), ''], ['Passed', fmt(r.passed), ''], ['Failed', fmt(failures(r)), failures(r) ? 'text-danger' : '']] as const).map(([label, value, tone]) => (
+          <div key={label} className="min-w-0">
+            <dt className="truncate text-[11px] text-muted-foreground">{label}</dt>
+            <dd className={cn('truncate text-sm font-medium', tone)} title={value}>{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </article>
+  )
+}
 
 function Actions({ title, hint, value, bridges, onChange }: { title: string; hint: string; value: Action[]; bridges: Bridge[]; onChange: (next: Action[]) => void }) {
   const set = (i: number, patch: Partial<Action>) => onChange(value.map((a, n) => (n === i ? { ...a, ...patch } : a)))
@@ -43,42 +81,6 @@ function Actions({ title, hint, value, bridges, onChange }: { title: string; hin
   )
 }
 
-function Tester({ sql, schema }: { sql: string; schema?: string }) {
-  const [sample, setSample] = useState({ topic: 'sensors/kitchen', payload: '{"temp": 42}', clientid: 'device-1', username: 'alice' })
-  const [result, setResult] = useState<RuleTest>()
-  const [failure, setFailure] = useState('')
-  const run = async () => {
-    setFailure('')
-    setResult(undefined)
-    try {
-      setResult(await api.testRule({ ...sample, sql, schema }))
-    } catch (e) {
-      setFailure(e instanceof Error ? e.message : String(e))
-    }
-  }
-  const input = (key: 'topic' | 'clientid' | 'username', label: string) => (
-    <Field label={label}>
-      {(id) => <Input id={id} className="font-mono text-xs" value={sample[key]} onChange={(e) => setSample({ ...sample, [key]: e.target.value })} />}
-    </Field>
-  )
-  return (
-    <fieldset className="flex flex-col gap-3 rounded-lg border border-dashed border-border p-3">
-      <legend className="px-1 text-xs font-medium">SQL tester</legend>
-      {input('topic', 'Sample topic')}
-      <Field label="Sample payload">{(id) => <TextArea id={id} rows={3} value={sample.payload} onChange={(e) => setSample({ ...sample, payload: e.target.value })} />}</Field>
-      <div className="grid grid-cols-2 gap-3">{input('clientid', 'Client ID')}{input('username', 'Username')}</div>
-      <Button variant="outline" className="h-9" onClick={run}><Play />Test SQL</Button>
-      {failure && <p role="alert" className="text-xs text-danger">{failure}</p>}
-      {result && (result.matched
-        ? <>
-            {result.note && <p role="status" className="text-[11px] text-muted-foreground">{result.note}</p>}
-            <pre aria-label="Rule output" className="overflow-x-auto rounded-md border border-primary/30 bg-primary/5 p-3 text-xs text-primary">{JSON.stringify(result.outputs ?? result.output, null, 2)}</pre>
-          </>
-        : <p role="status" className="text-xs text-warning">No match: {result.reason}</p>)}
-    </fieldset>
-  )
-}
-
 const summary = (r: Rule) => (r.actions ?? []).map((a) => (a.type === 'bridge' ? a.bridge : `→ ${a.topic}`)).join(', ') || '–'
 
 export function Rules({ broker: { token, bridges } }: { broker: BrokerState }) {
@@ -86,6 +88,8 @@ export function Rules({ broker: { token, bridges } }: { broker: BrokerState }) {
   const { data: schemas } = useResource(api.schemas, token)
   const [draft, setDraft] = useState<Rule>()
   const [existing, setExisting] = useState(false)
+  const [sample, setSample] = useState(SAMPLE)
+  const [view, setView] = useStoredView('rules-view')
   const edit = (r: RuleView | undefined) => {
     setExisting(!!r)
     setDraft(r ? { id: r.id, sql: r.sql, enabled: r.enabled, schema: r.schema, actions: r.actions ?? [], fallback: r.fallback ?? [] } : NEW)
@@ -97,6 +101,16 @@ export function Rules({ broker: { token, bridges } }: { broker: BrokerState }) {
       <PageHeader title="Rules" description="SQL rules that filter, transform and route published messages." action={add} />
       {error && <p role="alert" className="text-xs text-danger">{error}</p>}
       {rules?.length ? (
+        <div className="flex shrink-0 justify-end"><ViewToggle view={view} onChange={setView} /></div>
+      ) : null}
+      {rules?.length && view === 'grid' ? (
+        // The negative margin and padding keep card shadows and focus rings inside the scroll box.
+        <div className="-m-1 min-h-80 flex-1 overflow-y-auto p-1">
+          <div className="grid gap-4 lg:grid-cols-2 2xl:grid-cols-3">
+            {rules.map((r) => <RuleCard key={r.id} rule={r} onOpen={() => edit(r)} />)}
+          </div>
+        </div>
+      ) : rules?.length ? (
         <Table
           itemLabel="rules"
           chevron
@@ -112,12 +126,16 @@ export function Rules({ broker: { token, bridges } }: { broker: BrokerState }) {
             key: r.id,
             onClick: () => edit(r),
             cells: [
-              <span className="font-medium" title={r.id}>{r.id}</span>,
-              <code className="block truncate text-xs" title={r.sql}>{r.sql.replace(/\s+/g, ' ')}</code>,
+              <span className="block min-w-0">
+                <span className="block truncate font-medium" title={r.id}>{r.id}</span>
+                {/* The SQL column is hidden on phones. */}
+                <InlineCode code={r.sql} language="sql" className="mt-0.5 font-normal sm:hidden" />
+              </span>,
+              <InlineCode code={r.sql} language="sql" />,
               <span className="block truncate" title={summary(r)}>{summary(r)}</span>,
               <span title={`${r.matched} matched the topic`}>{fmt(r.passed)}</span>,
-              <span className={r.failed + r.errors + r.invalid ? 'text-danger' : undefined} title={r.last_error}>{fmt(r.failed + r.errors + r.invalid)}</span>,
-              <DotLabel tone={r.enabled ? 'success' : 'muted'}>{r.enabled ? 'Enabled' : 'Disabled'}</DotLabel>,
+              <span className={failures(r) ? 'text-danger' : undefined} title={r.last_error}>{fmt(failures(r))}</span>,
+              status(r),
             ],
           }))}
         />
@@ -125,6 +143,7 @@ export function Rules({ broker: { token, bridges } }: { broker: BrokerState }) {
         <EmptyState icon={Workflow} title={rules ? 'No rules yet' : 'No data yet'} text={rules ? 'Create a rule to route messages with SQL.' : 'Sign in and wait for the broker to answer.'} action={rules && add} />
       )}
       <FormSheet
+        wide
         open={!!draft}
         title={existing ? `Rule ${draft?.id}` : 'New rule'}
         description="SELECT or FOREACH … FROM &quot;topic filter&quot; WHERE …"
@@ -141,16 +160,26 @@ export function Rules({ broker: { token, bridges } }: { broker: BrokerState }) {
             {!existing && (
               <Field label="ID" optional>{(id) => <Input id={id} pattern="[A-Za-z0-9_.\-]+" maxLength={64} placeholder="high-temperature" value={draft.id} onChange={(e) => change({ id: e.target.value })} />}</Field>
             )}
-            <Field label="SQL">{(id) => <TextArea id={id} rows={5} required value={draft.sql} onChange={(e) => change({ sql: e.target.value })} />}</Field>
-            <p className="text-[11px] text-muted-foreground">
-              Also: CASE … END, IN, IS NULL, LIKE, =~, BETWEEN; FOREACH payload.list AS x DO … INCASE … FROM …; GROUP BY clientid, TumblingWindow(ss, 10) with count, sum, avg, min, max, first, last.
-            </p>
+            <div className="flex flex-col gap-2">
+              <div role="group" aria-label="SQL templates" className="flex flex-wrap items-center gap-1.5">
+                <span className="mr-1 text-[11px] text-muted-foreground">Templates</span>
+                {TEMPLATES.map((t) => (
+                  <button key={t.name} type="button" aria-pressed={draft.sql === t.sql} onClick={() => { change({ sql: t.sql }); setSample(t.sample) }} className="h-6 rounded-full border border-border px-2.5 text-[11px] font-medium text-muted-foreground transition-colors duration-150 hover:border-primary/50 hover:text-foreground aria-pressed:border-primary/60 aria-pressed:bg-primary/10 aria-pressed:text-primary">
+                    {t.name}
+                  </button>
+                ))}
+              </div>
+              <CodeEditor label="SQL" language="sql" rows={6} value={draft.sql} onChange={(sql) => change({ sql })} />
+              <p className="text-[11px] text-muted-foreground">
+                Also: IN, IS NULL, LIKE, =~, BETWEEN; SlidingWindow and CountWindow; count, sum, avg, min, max, first, last.
+              </p>
+            </div>
             <label className="flex items-center gap-2 text-xs font-medium">
               <input type="checkbox" className="size-4 accent-(--color-primary)" checked={draft.enabled} onChange={(e) => change({ enabled: e.target.checked })} />
               Enabled
             </label>
             <Choice label="Require schema" value={draft.schema ?? ''} onChange={(schema) => change({ schema })} options={[['', 'None'], ...(schemas ?? []).map((s) => [s.name, s.name] as const)]} />
-            <Tester sql={draft.sql} schema={draft.schema} />
+            <RuleTester sql={draft.sql} schema={draft.schema} sample={sample} onChange={setSample} />
             <Actions title="Actions" hint="Run for every message the statement selects." value={draft.actions ?? []} bridges={bridges ?? []} onChange={(actions) => change({ actions })} />
             <Actions title="Fallback / dead letter" hint="Run when a connector gives up. ${error} and ${bridge} name the failure." value={draft.fallback ?? []} bridges={bridges ?? []} onChange={(fallback) => change({ fallback })} />
           </>

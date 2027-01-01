@@ -12,7 +12,7 @@ export function Sheet({ open, onClose, children }: { open: boolean; onClose: () 
   )
 }
 
-export function SheetContent({ children }: { children: ReactNode }) {
+export function SheetContent({ className, children }: { className?: string; children: ReactNode }) {
   // There is no Dialog.Trigger, so remember what to give focus back to.
   const opener = useRef<Element | null>(null)
   const panel = useRef<HTMLDivElement>(null)
@@ -21,7 +21,7 @@ export function SheetContent({ children }: { children: ReactNode }) {
       <D.Overlay className="sheet-overlay fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px]" />
       <D.Content
         ref={panel}
-        className="sheet-panel fixed inset-y-3 right-3 z-50 flex h-[calc(100dvh-1.5rem)] w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-[14px] border border-border bg-popover bg-clip-padding text-[13px] shadow-[0_1px_1px_rgba(0,0,0,0.02),0_8px_24px_rgba(0,0,0,0.12),0_24px_64px_rgba(0,0,0,0.24)] outline-none! sm:w-[512px]"
+        className={cn("sheet-panel fixed inset-y-3 right-3 z-50 flex h-[calc(100dvh-1.5rem)] w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-[14px] border border-border bg-popover bg-clip-padding text-[13px] shadow-[0_1px_1px_rgba(0,0,0,0.02),0_8px_24px_rgba(0,0,0,0.12),0_24px_64px_rgba(0,0,0,0.24)] outline-none! sm:w-[512px]", className)}
         onOpenAutoFocus={(e) => {
           // Focus the panel, not its close button, so no ring shows on open.
           e.preventDefault()
