@@ -1,0 +1,213 @@
+// What the core's loopback API answers with: the broker's state, one client, and
+// the refusal of a request without a good admin token.
+namespace blood_mqtt_core
+
+/// What the core API knows: fixed when it starts.
+pub struct AdminContext {
+    pub jwt: JwtConfig
+    /// Unix seconds.
+    pub started: i64
+}
+
+@derive(std.Json)
+struct Subscription {
+    filter: str
+    qos: u8
+}
+
+/// One client. What belongs to a connection is null for a stored session whose
+/// client is away.
+@derive(std.Json)
+struct Client {
+    client_id: str
+    username: str
+    connected: bool
+    /// `3.1.1` or `5.0`.
+    version: str
+    /// Null too when the broker was not told the address.
+    peer: Option<str>
+    keep_alive: Option<u16>
+    clean_session: Option<bool>
+    queued: u64
+    inflight: u64
+    subscriptions: Vec<Subscription>
+    /// Only `GET /api/clients/{id}` lists them.
+    @std.Json(omit_empty)
+    messages: Option<Vec<Message>>
+}
+
+/// A QoS 1 or 2 message held for a client, as `AdminClientMessage` says.
+@derive(std.Json)
+struct Message {
+    packet_id: u16
+    topic: str
+    qos: u8
+    state: str
+    payload_len: u64
+    payload_preview: str
+}
+
+@derive(std.Json)
+struct Topic {
+    filter: str
+    subscribers: u64
+}
+
+/// The bridge fields are always zero here: `control/` fills them in.
+@derive(std.Json)
+struct Stats {
+    uptime_seconds: i64
+    bridges: u64
+    active_bridges: u64
+    connections: u64
+    sessions: u64
+    retained: u64
+    messages_in: u64
+    messages_out: u64
+    events_dropped: u64
+    events: u64
+    matched: u64
+    forwarded: u64
+    failed: u64
+    unsupported: u64
+    clients: Vec<Client>
+    topics: Vec<Topic>
+}
+
+/// The current Unix time in seconds.
+pub fn unix_now() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+fn version_name(version: blood_mqtt.codec.Version) -> str {
+    if version.is_v5() { "5.0" } else { "3.1.1" }
+}
+
+fn subscriptions_of(held: [blood_mqtt.broker.AdminSubscription]) -> Vec<Subscription> {
+    let out: Vec<Subscription> = []
+    for i in 0u64..held.len() {
+        out.push(Subscription { filter: held[i].filter.clone(), qos: held[i].qos })
+    }
+    out
+}
+
+fn connected_client(seen: blood_mqtt.broker.AdminConnection) -> Client {
+    let username = ""
+    if seen.username is .Some(name) { username = name.clone() }
+    let peer: Option<str> = .None
+    if seen.peer is .Some(address) { peer = .Some("$address") }
+    Client {
+        client_id: seen.client_id.clone(),
+        username,
+        connected: true,
+        version: version_name(seen.version),
+        peer,
+        keep_alive: .Some(seen.keep_alive),
+        clean_session: .Some(seen.clean_session),
+        queued: seen.queued,
+        inflight: seen.inflight,
+        subscriptions: subscriptions_of(seen.subscriptions.view_of()),
+        messages: .None,
+    }
+}
+
+fn stored_client(seen: blood_mqtt.broker.AdminSession) -> Client {
+    let username = ""
+    if seen.username is .Some(name) { username = name.clone() }
+    Client {
+        client_id: seen.client_id.clone(),
+        username,
+        connected: false,
+        version: version_name(seen.version),
+        peer: .None,
+        keep_alive: .None,
+        clean_session: .None,
+        queued: seen.queued,
+        inflight: seen.inflight,
+        subscriptions: subscriptions_of(seen.subscriptions.view_of()),
+        messages: .None,
+    }
+}
+
+fn messages_of(held: [blood_mqtt.broker.AdminClientMessage]) -> Vec<Message> {
+    let out: Vec<Message> = []
+    for i in 0u64..held.len() {
+        out.push(Message {
+            packet_id: held[i].packet_id,
+            topic: held[i].topic.clone(),
+            qos: held[i].qos,
+            state: held[i].state.clone(),
+            payload_len: held[i].payload_len,
+            payload_preview: held[i].payload_preview.clone(),
+        })
+    }
+    out
+}
+
+/// `GET /api/clients/{id}`, `segment` being the client id as it is in the path.
+fn show_client(segment: str, broker: std.sync.Mutex<blood_mqtt.broker.Broker>) -> http.Response {
+    let client_id = ""
+    try { std.url.decode_segment(segment, mut client_id)? } catch {
+        std.Malformed { at } => return http.Response.error_json(400, "bad_client_id", "the client id is not valid in a path"),
+    }
+    let found = broker.with { b => b.admin_client(client_id) }
+    let .Some(client) = found else {
+        return http.Response.error_json(404, "not_found", "there is no client with this id")
+    }
+    let shown = if client.connection is .Some(connection) {
+        connected_client(connection)
+    } else {
+        stored_client(client.session)
+    }
+    shown.messages = .Some(messages_of(client.messages.view_of()))
+    http.Response.json(200, shown)
+}
+
+fn stats_of(
+    ctx: AdminContext,
+    broker: std.sync.Mutex<blood_mqtt.broker.Broker>,
+    now: i64,
+) -> Stats {
+    let seen = broker.with { mut b => b.admin_snapshot() }
+    let clients: Vec<Client> = []
+    for i in 0u64..seen.connections.len() { clients.push(connected_client(seen.connections[i])) }
+    let topics: Vec<Topic> = []
+    for i in 0u64..seen.topics.len() {
+        topics.push(Topic { filter: seen.topics[i].filter.clone(), subscribers: seen.topics[i].subscribers })
+    }
+    let stats = Stats {
+        uptime_seconds: now - ctx.started,
+        bridges: 0u64,
+        active_bridges: 0u64,
+        connections: seen.connections.len(),
+        sessions: seen.sessions.len(),
+        retained: seen.retained_count,
+        messages_in: seen.metrics.messages_in,
+        messages_out: seen.metrics.messages_out,
+        events_dropped: seen.events_dropped,
+        events: 0u64,
+        matched: 0u64,
+        forwarded: 0u64,
+        failed: 0u64,
+        unsupported: 0u64,
+        clients,
+        topics,
+    }
+    stats
+}
+
+fn unauthorized() -> http.Response {
+    http.Response.error_json(401, "unauthorized", "a valid bearer token is required")
+}
+
+/// The refusal for a request without a good admin token, or `.None`.
+fn refusal(header: Option<str>, cfg: JwtConfig, now: i64) -> Option<http.Response> needs { crypto.Crypto } {
+    try {
+        let _ = verify_admin(bearer_token(header)?, cfg, now)?
+    } catch {
+        AuthError.Forbidden => return .Some(http.Response.error_json(403, "forbidden", "the admin role is required")),
+        AuthError.Missing => return .Some(unauthorized()),
+        AuthError.Invalid => return .Some(unauthorized()),
+    }
+    .None
+}

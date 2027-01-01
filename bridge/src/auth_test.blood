@@ -1,0 +1,32 @@
+// Admin token tests, with the helpers that sign test tokens.
+namespace blood_mqtt_core
+
+fn test_jwt_config() -> JwtConfig {
+    JwtConfig { secret: "0123456789abcdef0123456789abcdef", issuer: .None, audience: .None }
+}
+
+fn test_token(role: str, exp: i64) -> str needs { crypto.Crypto } fails { jwt.Error } {
+    jwt.sign_typed(
+        jwt.Header.new(.HS256),
+        AdminClaims { sub: "ops", exp, role: role.clone() },
+        jwt.SigningKey.hs256(std.bytes.of_str(test_jwt_config().secret).view_of())?,
+    )?
+}
+
+test "admin tokens are checked for signature, expiry and role" {
+    provide { crypto.Unaudited } {
+        let cfg = test_jwt_config()
+        assert verify_admin(test_token("admin", 2000)?, cfg, 1000)?.sub == "ops"
+        let admin_token = test_token("admin", 2000)?
+        assert (try { verify_admin(admin_token, cfg, 3000)? }).is_err()
+        let viewer_token = test_token("viewer", 2000)?
+        assert (try { verify_admin(viewer_token, cfg, 1000)? }).is_err()
+        assert (try { verify_admin("not.a.token", cfg, 1000)? }).is_err()
+    }
+}
+
+test "the bearer token is taken from the header" {
+    assert bearer_token(.Some("Bearer abc"))? == "abc"
+    assert (try { bearer_token(.Some("Basic abc"))? }).is_err()
+    assert (try { bearer_token(.None)? }).is_err()
+}

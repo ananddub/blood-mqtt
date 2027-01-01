@@ -1,0 +1,57 @@
+// HS256 bearer token verification for the core's API.
+namespace blood_mqtt_core
+
+/// The `role` claim the admin API requires.
+pub const ADMIN_ROLE: str = "admin"
+
+@derive(std.Json)
+pub struct AdminClaims {
+    pub sub: str
+    /// Unix seconds. A token without it is refused.
+    pub exp: i64
+    pub role: str
+}
+
+@derive(Copy)
+pub enum AuthError {
+    /// No `Authorization: Bearer` header.
+    Missing,
+    /// Bad signature, algorithm, shape, issuer, audience or time window.
+    Invalid,
+    /// A genuine token without the admin role.
+    Forbidden,
+}
+
+/// The token of an `Authorization` header value.
+pub fn bearer_token(header: Option<str>) -> str fails { AuthError } {
+    let .Some(value) = header else { fail AuthError.Missing }
+    if !value.starts_with("Bearer ") { fail AuthError.Missing }
+    value[7u64..value.len()].clone()
+}
+
+/// Verifies a token's signature, issuer, audience and time window at Unix time `now`.
+pub fn verify_claims_of(token: str, cfg: JwtConfig, now: i64) -> AdminClaims needs { crypto.Crypto } fails { AuthError } {
+    try {
+        let key = jwt.VerifyingKey.hs256(std.bytes.of_str(cfg.secret).view_of())?
+        let audience = match cfg.audience {
+            .Some(want) => jwt.Validation.AudiencePolicy.Contains(want.clone()),
+            .None => jwt.Validation.AudiencePolicy.Absent,
+        }
+        let policy = jwt.Validation {
+            allowed_algorithms: jwt.AlgorithmSet.only(.HS256),
+            now,
+            issuer: cfg.issuer.clone(),
+            audience,
+        }
+        jwt.verify_typed<AdminClaims>(token, key, policy)?.payload
+    } catch {
+        _ => fail AuthError.Invalid
+    }
+}
+
+/// Verifies an admin token at Unix time `now`.
+pub fn verify_admin(token: str, cfg: JwtConfig, now: i64) -> AdminClaims needs { crypto.Crypto } fails { AuthError } {
+    let claims = verify_claims_of(token, cfg, now)?
+    if claims.role != ADMIN_ROLE { fail AuthError.Forbidden }
+    claims
+}

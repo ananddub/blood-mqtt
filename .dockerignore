@@ -2,3 +2,13 @@
 .blood
 tmp
 *.log
+**/node_modules
+web/dist
+control/assets
+blood_mqtt
+blood_mqtt_core
+blood_mqtt_platform
+**/.env*
+**/blood-mqtt.toml
+**/*.state.json
+**/*.audit.jsonl

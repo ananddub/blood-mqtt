@@ -7,3 +7,19 @@
 *.o
 *.obj
 /blood_mqtt
+
+# Platform builds (control/, web/, bridge/)
+/blood_mqtt_core
+/blood_mqtt_platform
+/control/assets/
+/control/control
+node_modules/
+/web/dist/
+*.tsbuildinfo
+.env
+.env.*
+
+# Local configuration and what the platform writes beside it
+blood-mqtt.toml
+*.state.json
+*.audit.jsonl

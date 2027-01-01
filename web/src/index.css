@@ -1,0 +1,82 @@
+@import 'tailwindcss';
+
+@theme {
+  --font-sans: 'Inter Variable', ui-sans-serif, system-ui, sans-serif;
+  --color-sidebar: #050506;
+  --color-background: #0b0b0c;
+  --color-card: #111113;
+  --color-muted: rgb(255 255 255 / 0.06);
+  --color-border: rgb(255 255 255 / 0.09);
+  --color-input: rgb(255 255 255 / 0.14);
+  --color-foreground: #ededed;
+  --color-muted-foreground: #a1a1a1;
+  --color-primary: #10b981;
+  --color-primary-foreground: #022c22;
+  --color-series-in: #10b981;
+  --color-series-out: #3987e5;
+  --color-series-clients: #a36bfd;
+  --color-edge: rgb(255 255 255 / 0.08);
+  --color-hover: #19191b;
+  --color-popover: #131315;
+  --color-sidebar-accent: rgb(255 255 255 / 0.1);
+  --color-ring: rgb(16 185 129 / 0.5);
+  --ease-sheet: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-glide: cubic-bezier(0.22, 1, 0.36, 1);
+  --color-warning: #fbbf24;
+  --color-danger: #f87171;
+}
+
+:root { color-scheme: dark; }
+body { @apply bg-background text-foreground text-sm antialiased; font-feature-settings: 'cv11', 'ss01'; font-variant-numeric: tabular-nums; }
+button { cursor: pointer; }
+button:disabled { cursor: default; }
+:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 1px; }
+/* Chart frames clip their overflow, so their ring sits inside. */
+svg[role="img"]:focus-visible { outline-offset: -2px; }
+
+.flow-line { stroke-dasharray: 6 6; animation: flow 1s linear infinite; }
+@keyframes flow { to { stroke-dashoffset: -12; } }
+@media (prefers-reduced-motion: reduce) { .flow-line { animation: none; } }
+* { scrollbar-width: thin; scrollbar-color: var(--color-input) transparent; }
+*::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+*::-webkit-scrollbar-corner { background: transparent; }
+
+::selection { background-color: color-mix(in srgb, var(--color-primary) 35%, transparent); }
+
+/* Sheet: OpenOxide's timing, 300ms in and 200ms out on the same curve. */
+.sheet-overlay[data-state='open'] { animation: fade-in 300ms var(--ease-sheet); }
+.sheet-overlay[data-state='closed'] { animation: fade-out 200ms var(--ease-sheet) forwards; }
+.sheet-panel[data-state='open'] { animation: sheet-in 300ms var(--ease-sheet); }
+.sheet-panel[data-state='closed'] { animation: sheet-out 200ms var(--ease-sheet) forwards; }
+@keyframes fade-in { from { opacity: 0; } }
+@keyframes fade-out { to { opacity: 0; } }
+@keyframes sheet-in { from { translate: calc(100% + 1rem) 0; } }
+@keyframes sheet-out { to { translate: calc(100% + 1rem) 0; } }
+
+/* Menus pop from their trigger: 160ms in, 110ms out. */
+.popup-pop { transform-origin: var(--radix-dropdown-menu-content-transform-origin); }
+.popup-pop[data-state='open'] { animation: popup-in 160ms var(--ease-sheet); }
+.popup-pop[data-state='closed'] { animation: popup-out 110ms var(--ease-sheet) forwards; }
+@keyframes popup-in { from { opacity: 0; transform: translateY(-4px) scale(0.96); } }
+@keyframes popup-out { to { opacity: 0; transform: translateY(-4px) scale(0.96); } }
+
+.sliding-pill { position: absolute; top: 0; left: 0; pointer-events: none; opacity: 0; }
+.sliding-pill[data-ready] {
+  transition: transform 220ms var(--ease-glide), width 220ms var(--ease-glide), height 220ms var(--ease-glide), opacity 150ms ease;
+}
+
+.card-hover { transition: border-color 150ms ease-out, box-shadow 150ms ease-out; }
+.card-hover:hover, .card-hover:focus-within {
+  border-color: var(--color-input);
+  background-image: linear-gradient(to bottom, color-mix(in oklab, var(--color-muted) 50%, transparent), color-mix(in oklab, var(--color-muted) 20%, transparent));
+  box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.4), 0 6px 16px -6px rgb(0 0 0 / 0.5);
+}
+
+.chart-column { transform-box: fill-box; transform-origin: bottom; animation: chart-rise 520ms cubic-bezier(0.22, 0.9, 0.3, 1) backwards; }
+@keyframes chart-rise { from { transform: scaleY(0); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .sheet-overlay, .sheet-panel, .popup-pop { animation-duration: 1ms !important; }
+  .sliding-pill, .card-hover { transition: none !important; }
+  .chart-column { animation: none; }
+}

@@ -1,0 +1,57 @@
+# syntax=docker/dockerfile:1
+# docker build -f Dockerfile.platform -t blood-mqtt-platform .
+# The full platform: the Blood core bridge (bridge/) and the dashboard (web/)
+# built into the Go control plane (control/). The broker alone is ./Dockerfile.
+
+FROM oven/bun:1 AS web
+WORKDIR /web
+COPY web/package.json web/bun.lock ./
+RUN bun install --frozen-lockfile
+COPY web ./
+RUN bun run build
+
+FROM fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c AS core
+
+ARG BLOOD_VERSION=0.0.30
+# Terra's signing key for Fedora 45, which everything after terra-release must match.
+ARG TERRA_FINGERPRINT=C2AC02124AF114F086592E3C8DDE7D14C1C23D8C
+
+# Blood is packaged by Terra (https://terra.fyralabs.com).
+RUN dnf install -y --nogpgcheck --repofrompath 'terra,https://repos.fyralabs.com/terra$releasever' terra-release \
+ && KEY=$(ls /usr/share/pki/rpm-gpg/RPM-GPG-KEY-terra45 /etc/pki/rpm-gpg/RPM-GPG-KEY-terra45 2>/dev/null | head -n1) \
+ && gpg --show-keys --with-colons "$KEY" | grep -q "^fpr:::::::::${TERRA_FINGERPRINT}:" \
+ && mkdir -p /etc/pki/rpm-gpg && ln -sf "$KEY" /etc/pki/rpm-gpg/RPM-GPG-KEY-terra45 \
+ && dnf install -y --setopt=install_weak_deps=False "blood-${BLOOD_VERSION}" clang gcc binutils git musl-gcc musl-libc-static musl-devel \
+ && dnf clean all
+
+WORKDIR /src
+COPY package.blood package.lock blood-lint.json ./
+COPY src ./src
+COPY bridge ./bridge
+
+# `generic` and static musl, as in ./Dockerfile.
+RUN mkdir -p /tmp/musl-sysroot/usr/lib \
+ && ln -sfn /usr/x86_64-linux-musl/lib64 /tmp/musl-sysroot/usr/lib/x86_64-linux-musl \
+ && BLOOD_CPU=generic BLOOD_MUSL_SYSROOT=/tmp/musl-sysroot \
+    BLOOD_BUILD_FLAGS='--lto full --target x86_64-unknown-linux-musl' \
+    bridge/build.sh /out/blood_mqtt_core \
+ && strip --strip-all /out/blood_mqtt_core
+
+FROM golang:1.27.1 AS control
+WORKDIR /src
+COPY control/go.mod control/go.sum ./
+RUN go mod download
+COPY control ./
+COPY --from=core /out/blood_mqtt_core ./assets/core
+COPY --from=web /web/dist ./assets/web
+RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/blood_mqtt_platform . \
+ && mkdir /out/data
+
+# CA certificates for the TLS connectors, and a /tmp the core is unpacked into.
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=control /out/blood_mqtt_platform /blood_mqtt_platform
+# Holds blood-mqtt.toml, and the state and audit files written beside it.
+COPY --from=control --chown=65532:65532 /out/data /data
+EXPOSE 1883 8080
+ENTRYPOINT ["/blood_mqtt_platform"]
+CMD ["/data/blood-mqtt.toml"]

@@ -1,0 +1,479 @@
+// Core mode: the broker as a child of the Go control plane (`control/`).
+//
+//     blood_mqtt_core core <core.toml>
+//
+// It serves MQTT, asks the parent about every login, and sends every published
+// message to the parent over loopback TCP: first a line holding the IPC token,
+// then one JSON object per line. Its loopback admin port also takes the
+// parent's commands: publish, kick and the ban / auto-subscribe policy.
+namespace blood_mqtt_core
+
+/// The loopback port the parent listens on for the event feed.
+pub const IPC_PORT_ENV: str = "BLOOD_MQTT_IPC_PORT"
+
+/// The token the parent expects on the feed and on login questions.
+pub const IPC_TOKEN_ENV: str = "BLOOD_MQTT_IPC_TOKEN"
+
+/// Where the parent answers login questions.
+pub const AUTH_URL_ENV: str = "BLOOD_MQTT_AUTH_URL"
+
+/// A JSON file of access rules, read at start. Unset allows everything.
+pub const ACL_FILE_ENV: str = "BLOOD_MQTT_ACL_FILE"
+
+/// A login is refused when the parent has not answered within this. The event
+/// loop serves nobody else meanwhile.
+const AUTH_TIMEOUT_MS: u64 = 2000u64
+
+/// How often bans and new connections are looked at.
+const SWEEP_MS: i64 = 100
+
+/// The packet id of the SUBACK an auto-subscription sends; the client asked for
+/// nothing, so it matches none of its requests.
+const AUTO_PACKET_ID: u16 = 65535u16
+
+pub struct IpcFeed {
+    pub port: u16
+    pub token: str
+}
+
+@derive(std.Json)
+struct FeedEvent {
+    topic: str
+    /// Standard base64, so that binary payloads survive.
+    payload: str
+    qos: u8
+    client_id: str
+}
+
+@derive(std.Json)
+struct AuthQuestion {
+    username: str
+    /// The CONNECT password in standard base64.
+    password: str
+}
+
+/// The broker's login hook in core mode. Anything but a 200 refuses.
+pub layer ParentAuth(url: str, token: str): blood_mqtt.broker.ExternalAuth needs { http.Client } {
+    fn verify(username: str, secret: [u8]) -> blood_mqtt.broker.AuthVerdict {
+        try {
+            let question = AuthQuestion {
+                username: username.clone(),
+                password: std.enc.base64_str(secret, std.enc.Base64.Standard),
+            }
+            let req = http.ClientRequest.post(url)
+                .with_header("X-Token", token)?
+                .with_json(question)
+                .with_timeout(http.ClientTimeout { total_ms: AUTH_TIMEOUT_MS })
+            let _ = http.Client.execute(req)?.filter_status_ok()?
+            blood_mqtt.broker.AuthVerdict.Accept
+        } catch {
+            _ => blood_mqtt.broker.AuthVerdict.Reject,
+        }
+    }
+}
+
+/// The parent's URL names 127.0.0.1, so there is nothing to look up.
+layer LiteralHost: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } { [host.clone()] }
+}
+
+// ---- access rules ----
+
+@derive(std.Json)
+struct AclEntry {
+    /// `anyone`, `user` or `client`.
+    who: str
+    name: str
+    /// `publish`, `subscribe` or `all`.
+    access: str
+    /// `allow` or `deny`.
+    effect: str
+    topic: str
+}
+
+@derive(std.Json)
+struct AclFile {
+    fallback: str
+    rules: Vec<AclEntry>
+}
+
+fn effect_of(text: str) -> blood_mqtt.broker.AclEffect {
+    if text == "allow" { return .Allow }
+    .Deny
+}
+
+/// The access rules of `text`. Anything unreadable denies everything.
+fn acl_of(text: str) -> blood_mqtt.broker.Acl {
+    try {
+        let file = std.json.decode<AclFile>(text)?
+        let acl = blood_mqtt.broker.Acl.new(effect_of(file.fallback))
+        for i in 0u64..file.rules.len() {
+            let entry = file.rules[i]
+            let subject: blood_mqtt.broker.AclSubject = if entry.who == "user" {
+                .User(entry.name.clone())
+            } else if entry.who == "client" {
+                .Client(entry.name.clone())
+            } else {
+                .Anyone
+            }
+            let access: blood_mqtt.broker.AclAccess = if entry.access == "publish" {
+                .Write
+            } else if entry.access == "subscribe" {
+                .Read
+            } else {
+                .ReadWrite
+            }
+            acl.add(blood_mqtt.broker.AclRule {
+                subject: move subject, access, effect: effect_of(entry.effect), filter: entry.topic.clone(),
+            })?
+        }
+        acl
+    } catch {
+        _ => blood_mqtt.broker.Acl.new(.Deny),
+    }
+}
+
+/// The core's broker: every login is asked about, under `acl` when one is given.
+fn core_broker(move acl: Option<blood_mqtt.broker.Acl>) -> blood_mqtt.broker.Broker {
+    blood_mqtt.broker.Broker.new(blood_mqtt.broker.Config {
+        max_sessions: blood_mqtt.broker.MAX_CONNECTIONS,
+        external_auth: true,
+        acl: move acl,
+    })
+}
+
+// ---- the parent's commands ----
+
+@derive(std.Json)
+pub struct AutoSubscription {
+    /// `${clientid}` and `${username}` are replaced.
+    topic: str
+    qos: u8
+}
+
+/// What the broker enforces on its own, as the parent last set it.
+@derive(std.Json)
+pub struct Policy {
+    banned_clients: Vec<str>
+    banned_ips: Vec<str>
+    subscribe: Vec<AutoSubscription>
+}
+
+fn empty_policy() -> Policy {
+    Policy { banned_clients: [], banned_ips: [], subscribe: [] }
+}
+
+@derive(std.Json)
+struct PublishCommand {
+    topic: str
+    payload: str
+    qos: u8
+    retain: bool
+}
+
+@derive(std.Json)
+struct KickCommand {
+    client_id: str
+}
+
+fn ip_of(peer: Option<std.sys.SocketAddr>) -> str {
+    let .Some(address) = peer else { return "" }
+    match address {
+        .V4 { ip, port } => "$ip",
+        .V6 { ip, port, scope_id } => "$ip",
+    }
+}
+
+fn listed(list: [str], value: str) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == value { return true }
+    }
+    false
+}
+
+/// Drops banned connections and gives new ones their subscriptions. `seen`
+/// holds the connections already dealt with.
+fn enforce(
+    broker: std.sync.Mutex<blood_mqtt.broker.Broker>,
+    policy: Policy,
+    seen: std.Map<u64, bool>,
+) -> std.Map<u64, bool> {
+    let next: std.Map<u64, bool> = std.Map.new()
+    if policy.banned_clients.is_empty() && policy.banned_ips.is_empty() && policy.subscribe.is_empty() {
+        return next
+    }
+    broker.with { mut b =>
+        let now = b.admin_snapshot()
+        for i in 0u64..now.connections.len() {
+            let c = now.connections[i]
+            // No client id until the CONNECT is through.
+            if c.client_id.is_empty() { continue }
+            if listed(policy.banned_clients.view_of(), c.client_id)
+                || listed(policy.banned_ips.view_of(), ip_of(c.peer)) {
+                b.drop_connection(c.conn)
+                continue
+            }
+            next.insert(c.conn, true)
+            if seen.lookup(c.conn) is .Some(_) || policy.subscribe.is_empty() { continue }
+            let username = ""
+            if c.username is .Some(name) { username = name.clone() }
+            let wanted: Vec<blood_mqtt.codec.Subscription> = []
+            for j in 0u64..policy.subscribe.len() {
+                let filter = policy.subscribe[j].topic
+                    .replace("$${clientid}", c.client_id)
+                    .replace("$${username}", username)
+                wanted.push(blood_mqtt.codec.Subscription { filter, qos: policy.subscribe[j].qos })
+            }
+            let _codes = b.subscribe(c.conn, AUTO_PACKET_ID, wanted.view_of())
+        }
+    }
+    next
+}
+
+fn sweep(
+    broker: std.sync.Mutex<blood_mqtt.broker.Broker>,
+    policy: std.sync.Mutex<Policy>,
+    stop: std.tasks.CancelSource,
+) needs { std.tasks.Tasks } {
+    let seen: std.Map<u64, bool> = std.Map.new()
+    while !std.tasks.CancelToken.is_cancelled(std.tasks.CancelSource.token(stop)) {
+        let current = policy.with { p => p.clone() }
+        seen = enforce(broker, current, seen)
+        try { std.tasks.sleep(std.time.millis(SWEEP_MS))? } catch { _ => break }
+    }
+}
+
+fn bad_command() -> http.Response {
+    http.Response.error_json(400, "bad_command", "the command could not be read")
+}
+
+fn core_publish(body: [u8], broker: std.sync.Mutex<blood_mqtt.broker.Broker>) -> http.Response {
+    try {
+        let command = std.json.decode<PublishCommand>(std.text.from_utf8_slice(body)?)?
+        let message = blood_mqtt.codec.Publish {
+            topic: command.topic.clone(),
+            payload: std.enc.base64_decode_vec(command.payload, std.enc.Base64.Standard)?,
+            qos: if command.qos > 1u8 { 1u8 } else { command.qos },
+            retain: command.retain,
+            dup: false,
+            packet_id: 0u16,
+            properties: [],
+        }
+        broker.with { mut b =>
+            let _reached = try b.publish(message)
+        }
+        http.Response.no_content()
+    } catch {
+        _ => bad_command()
+    }
+}
+
+fn core_kick(body: [u8], broker: std.sync.Mutex<blood_mqtt.broker.Broker>) -> http.Response {
+    try {
+        let command = std.json.decode<KickCommand>(std.text.from_utf8_slice(body)?)?
+        let found = broker.with { mut b =>
+            let dropped = false
+            if b.admin_client(command.client_id) is .Some(client) {
+                if client.connection is .Some(c) {
+                    b.drop_connection(c.conn)
+                    dropped = true
+                }
+            }
+            dropped
+        }
+        if !found { return http.Response.error_json(404, "not_found", "this client is not connected") }
+        http.Response.no_content()
+    } catch {
+        _ => bad_command()
+    }
+}
+
+fn core_policy(body: [u8], policy: std.sync.Mutex<Policy>) -> http.Response {
+    try {
+        let wanted = std.json.decode<Policy>(std.text.from_utf8_slice(body)?)?
+        policy.with { mut p => p = wanted.clone() }
+        http.Response.no_content()
+    } catch {
+        _ => bad_command()
+    }
+}
+
+/// The loopback API of the core. Every route needs the admin token the parent signs.
+pub layer CoreApp(
+    ctx: AdminContext,
+    broker: std.sync.Mutex<blood_mqtt.broker.Broker>,
+    policy: std.sync.Mutex<Policy>,
+): http.App needs { crypto.Crypto, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/stats", 0)?
+        b.add(.Get, "/api/clients/{id}", 1, http.RoutePolicy { encoding: http.ParamEncoding.Encoded })?
+        b.add(.Post, "/api/core/publish", 2)?
+        b.add(.Post, "/api/core/kick", 3)?
+        b.add(.Post, "/api/core/policy", 4)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let now = unix_now()
+        let header: Option<str> = .None
+        if req.header("Authorization") is .Some(value) { header = .Some(value.clone()) }
+        if refusal(header, ctx.jwt, now) is .Some(answer) { return answer }
+        if req.route_id == 1 { return show_client(req.param(0) ?? "", broker) }
+        if req.route_id == 2 { return core_publish(req.body_bytes(), broker) }
+        if req.route_id == 3 { return core_kick(req.body_bytes(), broker) }
+        if req.route_id == 4 { return core_policy(req.body_bytes(), policy) }
+        http.Response.json(200, stats_of(ctx, broker, now))
+    }
+}
+
+// ---- the run ----
+
+fn feed_line(event: blood_mqtt.broker.PublishEvent) -> str {
+    let line = std.json.encode(FeedEvent {
+        topic: event.topic.clone(),
+        payload: std.enc.base64_str(event.payload.view_of(), std.enc.Base64.Standard),
+        qos: event.qos,
+        client_id: event.client_id.clone(),
+    })
+    line.push("\n")
+    line
+}
+
+/// Sends `events` to the parent until the channel is closed and empty, or the
+/// parent goes away.
+fn feed_events(events: std.sync.Channel<blood_mqtt.broker.PublishEvent>, feed: IpcFeed)
+    needs { std.sys.Net, std.sys.Stdio }
+{
+    try {
+        let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(feed.port), .None)?
+        defer std.sys.Net.close_quiet(move socket)
+        let hello = feed.token.clone()
+        hello.push("\n")
+        std.sys.Net.send(socket, std.bytes.of_str(hello).view_of())?
+        while true {
+            let next: Option<blood_mqtt.broker.PublishEvent> = try { Option.Some(events.recv()?) } catch {
+                std.sync.ChannelClosed => Option.None,
+            }
+            let .Some(event) = next else { break }
+            std.sys.Net.send(socket, std.bytes.of_str(feed_line(event)).view_of())?
+        }
+    } catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("error: event feed: $kind"),
+    }
+}
+
+/// Serves MQTT, the feed, the sweeper and the parent's commands.
+fn run_core(
+    mqtt: std.os.Fd,
+    admin: std.os.Fd,
+    extra: [std.os.Fd],
+    no_tls: [blood_mqtt.transport.TlsContext],
+    ctx: AdminContext,
+    feed: IpcFeed,
+    auth_url: str,
+    events: std.sync.Channel<blood_mqtt.broker.PublishEvent>,
+    broker: std.sync.Mutex<blood_mqtt.broker.Broker>,
+    policy: std.sync.Mutex<Policy>,
+    stop: std.tasks.CancelSource,
+) -> bool
+    needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, crypto.Crypto, blood_mqtt.broker.Sockets }
+{
+    let failed = false
+    provide { ParentAuth(auth_url, feed.token.clone()), CoreApp(ctx, broker, policy) } {
+        scope {
+            let server = fork {
+                blood_mqtt.broker.serve_wires_with_auth(
+                    mqtt, extra, [blood_mqtt.broker.Wire.Tcp], no_tls, [],
+                    broker, blood_mqtt.broker.ServerOptions {}, stop,
+                )
+            }
+            let feeder = fork {
+                feed_events(events, feed)
+                // Without its parent the core has nothing to do.
+                std.tasks.CancelSource.cancel(stop)
+            }
+            let sweeper = fork { sweep(broker, policy, stop) }
+            try {
+                http.serve_on(admin, http.ServeOptions { addr: http.LOOPBACK }, { _ => .Continue })?
+            } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("error: core API server failed")
+                    failed = true
+                },
+            }
+            std.tasks.CancelSource.cancel(stop)
+            std.tasks.Task.join_ok(move server)
+            std.tasks.Task.join_ok(move sweeper)
+            broker.with { mut b => b.clear_event_sink() }
+            events.close()
+            std.tasks.Task.join_ok(move feeder)
+        }
+    }
+
+    !failed
+}
+
+/// Runs the core until its parent goes away or the process is stopped.
+fn serve_core(path: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, crypto.Crypto, tls.Tls, blood_mqtt.broker.Sockets }
+    fails { StartupError, std.sys.IoError, std.Malformed }
+{
+    let cfg = read_config(path)?
+    let port = try { parse_port(std.sys.Env.var(IPC_PORT_ENV) ?? "", IPC_PORT_ENV)? } catch {
+        ConfigError { reason } => fail StartupError { reason: reason.clone() },
+    }
+    let token = std.sys.Env.var(IPC_TOKEN_ENV) ?? ""
+    let auth_url = std.sys.Env.var(AUTH_URL_ENV) ?? ""
+    let acl: Option<blood_mqtt.broker.Acl> = .None
+    if std.sys.Env.var(ACL_FILE_ENV) is .Some(file) {
+        let text = try { std.sys.Fs.read_text(file)? } catch {
+            _ => fail StartupError { reason: "cannot read the access rules" }
+        }
+        acl = .Some(acl_of(text))
+    }
+
+    let mqtt = std.sys.Net.listen(listen_address(cfg.broker.port, mqtt_is_public(cfg))?, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move mqtt)
+    let admin = http.listen_on(http.LOOPBACK, cfg.admin.port)?
+    defer std.sys.Net.close_quiet(move admin)
+
+    let events = std.sync.Channel.new<blood_mqtt.broker.PublishEvent>(8192u64)
+    let state = core_broker(move acl)
+    state.set_event_sink(events.sink())
+    let broker = std.sync.Mutex.new(move state)
+    let policy = std.sync.Mutex.new(empty_policy())
+    let stop = std.tasks.CancelSource.new()
+    let no_tls: Vec<blood_mqtt.transport.TlsContext> = Vec.new_linear()
+    let extra: Vec<std.os.Fd> = Vec.new_linear()
+    let ctx = AdminContext { jwt: cfg.jwt.clone(), started: unix_now() }
+
+    let failed = false
+    // The parent is asked about logins over plain HTTP on loopback, which the
+    // client refuses unless told otherwise.
+    provide { LiteralHost, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        failed = !run_core(
+            mqtt, admin, extra.view_of(), no_tls.view_of(), ctx, IpcFeed { port, token }, auth_url,
+            events, broker, policy, stop,
+        )
+    }
+
+    Vec.drain_with(move extra) { move listener => std.sys.Net.close_quiet(move listener) }
+    Vec.drain_with(move no_tls) { move context => blood_mqtt.broker.drop_unused(move context) }
+    std.tasks.CancelSource.close(move stop)
+    std.sync.Channel.release(move events)
+    let _policy = std.sync.Mutex.into_inner(move policy)
+    std.sync.Mutex.into_inner(move broker).close()
+    if failed { fail StartupError { reason: "the core API server stopped" } }
+}
+
+test "unreadable access rules deny everything" {
+    let acl = acl_of("not json")
+    assert !acl.permits(.None, "c", .Write, "a")
+}
+
+test "access rules apply in order" {
+    let acl = acl_of(r#"{"fallback":"allow","rules":[{"who":"user","name":"u","access":"publish","effect":"deny","topic":"s/#"}]}"#)
+    assert !acl.permits(.Some("u"), "c", .Write, "s/1")
+    assert acl.permits(.Some("u"), "c", .Read, "s/1")
+    assert acl.permits(.Some("v"), "c", .Write, "s/1")
+}

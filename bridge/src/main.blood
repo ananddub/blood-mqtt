@@ -1,0 +1,63 @@
+// Blood MQTT core: the broker that `control/` runs as its child (core.blood).
+//
+//     blood_mqtt_core core <config.toml>
+namespace blood_mqtt_core
+
+pub struct StartupError {
+    pub reason: str
+}
+
+/// Reads and checks the configuration file at `path`.
+fn read_config(path: str) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { StartupError } {
+    let toml = try { std.sys.Fs.read_text(path)? } catch {
+        _ => fail StartupError { reason: "cannot read the configuration file $path" }
+    }
+    try { parse_config(toml, std.sys.Env.var(JWT_SECRET_ENV))? } catch {
+        ConfigError { reason } => fail StartupError { reason: reason.clone() },
+    }
+}
+
+fn listen_address(port: u16, public_bind: bool) -> std.sys.SocketAddr fails { std.Malformed } {
+    if public_bind { return .V4 { ip: std.sys.Ipv4Addr.parse("0.0.0.0")?, port } }
+    std.sys.SocketAddr.localhost(port)
+}
+
+/// Whether MQTT listens on `0.0.0.0`: `[mqtt] bind` decides when it is set,
+/// otherwise either `public_bind` does.
+fn mqtt_is_public(cfg: AppConfig) -> bool {
+    cfg.broker.bind_any ?? (cfg.admin.public_bind || cfg.broker.public_bind)
+}
+
+pub fn main() fails { StartupError, std.sys.IoError, std.Malformed } {
+    let args: Vec<str> = []
+    provide { std.sys.Host } {
+        args = std.os.args()
+    }
+    if args.len() != 2u64 || args[0] != "core" {
+        provide { std.sys.Host } {
+            std.sys.Stdio.eprintln("usage: blood_mqtt_core core <config.toml>   (run by control/)")
+        }
+        fail StartupError { reason: "usage" }
+    }
+    provide { http.Client.Host, crypto.Unaudited, tls.Unaudited, blood_mqtt.broker.Sockets } {
+        try {
+            serve_core(args[1])?
+        } catch {
+            StartupError { reason } => {
+                std.sys.Stdio.eprintln("error: $reason")
+                fail StartupError { reason: reason.clone() }
+            },
+            _ => ?,
+        }
+    }
+}
+
+test "MQTT follows the admin's public bind unless mqtt.bind says otherwise" {
+    let secret = "[jwt]\nsecret = \"0123456789abcdef0123456789abcdef\"\n"
+    assert !mqtt_is_public(parse_config(secret, .None)?)
+    assert mqtt_is_public(parse_config("${secret}[admin]\npublic_bind = true\n", .None)?)
+    assert mqtt_is_public(parse_config("${secret}[broker]\npublic_bind = true\n", .None)?)
+    assert mqtt_is_public(parse_config("${secret}[mqtt]\nbind = \"0.0.0.0\"\n", .None)?)
+    assert !mqtt_is_public(parse_config("${secret}[admin]\npublic_bind = true\n[mqtt]\nbind = \"127.0.0.1\"\n", .None)?)
+    assert (try { parse_config("${secret}[mqtt]\nbind = \"10.0.0.1\"\n", .None)? }).is_err()
+}

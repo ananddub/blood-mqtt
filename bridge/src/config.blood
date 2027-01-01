@@ -1,0 +1,127 @@
+// TOML configuration of the core: its ports and the JWT secret. `control/` writes it.
+namespace blood_mqtt_core
+
+/// Environment variable that overrides `jwt.secret`.
+pub const JWT_SECRET_ENV: str = "BLOOD_MQTT_JWT_SECRET"
+
+/// The shortest HS256 secret accepted.
+pub const MIN_JWT_SECRET_BYTES: u64 = 32u64
+
+@derive(Copy)
+pub struct AdminConfig {
+    pub port: u16
+    /// Listen on every IPv4 address instead of loopback only.
+    pub public_bind: bool
+}
+
+@derive(Copy)
+pub struct BrokerConfig {
+    pub port: u16
+    /// Listen on every IPv4 address instead of loopback only.
+    pub public_bind: bool
+    /// `[mqtt] bind`: `.Some(true)` for `0.0.0.0`, `.Some(false)` for
+    /// `127.0.0.1`, `.None` when the file does not say.
+    pub bind_any: Option<bool>
+}
+
+pub struct JwtConfig {
+    pub secret: str
+    pub issuer: Option<str>
+    pub audience: Option<str>
+}
+
+pub struct AppConfig {
+    pub admin: AdminConfig
+    pub broker: BrokerConfig
+    pub jwt: JwtConfig
+}
+
+/// Why a configuration was refused. The text never carries a secret or a URL.
+pub struct ConfigError {
+    pub reason: str
+}
+
+fn refuse(reason: str) -> ConfigError {
+    ConfigError { reason: reason.clone() }
+}
+
+fn text(snap: config.Snapshot, key: str) -> Option<str> {
+    if snap.get_str(key) is .Some(v) { return .Some(v.to_owned()) }
+    .None
+}
+
+fn text_or(snap: config.Snapshot, key: str, fallback: str) -> str {
+    text(snap, key) ?? fallback.clone()
+}
+
+fn parse_port(raw: str, key: str) -> u16 fails { ConfigError } {
+    let n = try { std.num.parse_u64(raw)? } catch { _ => fail refuse("$key is not a number") }
+    if n == 0u64 || n > 65535u64 { fail refuse("$key is out of range") }
+    n.to_u16()
+}
+
+fn parse_bind(raw: Option<str>) -> Option<bool> fails { ConfigError } {
+    let .Some(address) = raw else { return .None }
+    if address == "0.0.0.0" { return .Some(true) }
+    if address != "127.0.0.1" { fail refuse("mqtt.bind must be 0.0.0.0 or 127.0.0.1") }
+    .Some(false)
+}
+
+/// Reads a configuration from TOML. `secret_override`, when given, replaces `jwt.secret`.
+pub fn parse_config(toml: str, secret_override: Option<str>) -> AppConfig fails { ConfigError } {
+    let snap = try {
+        config.Loader.new().with_toml_str(toml, "core.toml").finish()?
+    } catch {
+        _ => fail refuse("the file is not valid TOML")
+    }
+    let secret = text_or(snap, "jwt.secret", "")
+    if secret_override is .Some(value) { secret = value.clone() }
+    if secret.len() < MIN_JWT_SECRET_BYTES { fail refuse("jwt.secret must be at least 32 bytes") }
+    AppConfig {
+        admin: AdminConfig {
+            port: parse_port(text_or(snap, "admin.port", "8080"), "admin.port")?,
+            public_bind: text_or(snap, "admin.public_bind", "false") == "true",
+        },
+        broker: BrokerConfig {
+            port: parse_port(text_or(snap, "broker.port", "1883"), "broker.port")?,
+            public_bind: text_or(snap, "broker.public_bind", "false") == "true",
+            bind_any: parse_bind(text(snap, "mqtt.bind"))?,
+        },
+        jwt: JwtConfig {
+            secret,
+            issuer: text(snap, "jwt.issuer"),
+            audience: text(snap, "jwt.audience"),
+        },
+    }
+}
+
+const SAMPLE: str = r#"
+[admin]
+port = 9090
+
+[broker]
+port = 2883
+
+[jwt]
+secret = "0123456789abcdef0123456789abcdef"
+issuer = "core-tests"
+"#
+
+test "a full file is read" {
+    let cfg = parse_config(SAMPLE, .None)?
+    assert cfg.admin.port == 9090u16
+    assert cfg.broker.port == 2883u16
+    assert !cfg.admin.public_bind
+    assert cfg.jwt.issuer == .Some("core-tests")
+    assert cfg.jwt.audience is .None
+}
+
+test "the secret override wins" {
+    let cfg = parse_config("", .Some("ffffffffffffffffffffffffffffffff"))?
+    assert cfg.jwt.secret.starts_with("ffff")
+    assert cfg.admin.port == 8080u16
+}
+
+test "a short secret is refused" {
+    assert (try { parse_config("[jwt]\nsecret = \"short\"\n", .None)? }).is_err()
+}

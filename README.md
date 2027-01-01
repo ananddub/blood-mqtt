@@ -54,6 +54,39 @@ with the broker pinned to 1 CPU core: 100 subscribers, 10 publishers, and
 80 B wire QoS 0 messages (`6.34M msg/s` delivered, `22–27 MiB` peak RAM). Results
 depend on hardware, payload, and subscriber count.
 
+## Two ways to run it
+
+| | Core broker | Full platform |
+|---|---|---|
+| What | the MQTT broker | broker, plus connectors, SQL rule engine, schema registry, auth/ACL, gateways, tracing and a web dashboard |
+| Written in | Blood | Blood (broker), Go (control plane), React (dashboard) |
+| Build | `blood build --release` | `./control/build.sh` |
+| Needs | Blood | Blood, Go 1.27.1 or later, Bun |
+| Result | `./blood_mqtt` (1.36 MB image) | `./blood_mqtt_platform` |
+| Docker | `Dockerfile` | `Dockerfile.platform` |
+
+The core needs nothing from the other folders. Everything here is open source
+under the [MIT licence](LICENSE); there are no paid editions or licence keys.
+
+### Full platform
+
+```bash
+./control/build.sh
+cp control/blood-mqtt.example.toml blood-mqtt.toml   # set jwt.secret (32+ bytes); edit the sample bridges
+./blood_mqtt_platform blood-mqtt.toml                # MQTT on 1883, dashboard on http://127.0.0.1:8080
+```
+
+Or with Docker. In a container set `public_bind = true` under both `[admin]` and
+`[broker]`, and let user `65532` write the mounted directory:
+
+```bash
+docker build -f Dockerfile.platform -t blood-mqtt-platform .
+docker run -d -p 1883:1883 -p 127.0.0.1:8080:8080 -v "$PWD/data:/data" blood-mqtt-platform
+```
+
+See [`control/README.md`](control/README.md) for bridges, rules, access control
+and signing in.
+
 ## Requirements
 
 Building from source needs Blood 0.0.30 or later. TLS is Blood's own `pkg/tls`,
@@ -458,6 +491,9 @@ only by tests here) and keeps the decoder's `Reader` move-only.
 
 ## Layout
 
+    bridge/                      the broker as the platform runs it (see build.sh)
+    control/                     Go control plane
+    web/                         React dashboard, built into control/
     src/main.blood, demo.blood   the command line
     src/broker/                  the peer mesh (cluster) and persistence (persist)
       core/                      broker state, connect, packet handling, metrics
