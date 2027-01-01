@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>A small, fast MQTT 3.1.1 and 5.0 broker and client library written in Blood.</strong><br/>
-  1.5 MB binary · ~1.25 MiB idle in Docker · 2.89M msg/s fan-out in Docker (94 MiB peak RAM)
+  2.5 MB static binary · 700 KiB idle in Docker · 3.81M msg/s fan-out on 1 core (23.8 MiB peak RAM) · 1.36 MB image
 </p>
 
 ---
@@ -32,24 +32,24 @@
 
 | Metric | Result |
 |---|---|
-| QoS 0 fan-out in Docker, 1 CPU core | **2.89M msg/s** (10M / 10M delivered) |
-| Idle memory in Docker (`docker stats`) | **1.25 MiB** |
-| Peak memory in Docker under 10M fan-out | **93.94 MiB** |
-| Idle resident set (`VmRSS`, native) | ~4.33 MiB |
-| Binary (`--release --lto full`) | 1.5 MB |
-| Container image | 15.9 MB |
+| QoS 0 fan-out (`emqtt-bench`, 1 CPU core, 64 B) | **3.81M msg/s** (100 subs × 10 pubs) |
+| Idle memory in Docker (`docker stats`) | **700 KiB** (`292 kB` private heap) |
+| Peak RAM under 1-core 64 B fan-out | **23.8 MiB** (`std.sync.Shared` zero-copy) |
+| Idle resident set (`VmRSS`, static `musl`) | **~2.3 MiB** (~4.1 MiB `glibc`) |
+| Binary (static `musl`, `--release --lto full`) | **2.5 MB** (zero `.so` dependencies) |
+| Container image (compressed / on disk) | **1.36 MB** (`4.02 MB` on disk, `FROM scratch`) |
 
-Idle figures are for one event loop with no clients. `docker stats` counts the
-memory charged to the container; the resident set also includes shared library
-pages. The Docker and resident-set figures were measured before the persistence
-log, hashed passwords and origin check were added.
+The native figures were measured on Blood `0.0.29` (`x86_64-unknown-linux-musl`
+static build with pure-Blood `pkg/tls` and `std.sync.Shared` zero-copy fan-out).
+`docker stats` counts the memory charged to the container; `VmRSS` also includes
+read-only mapped binary pages.
 
 ### Benchmark method
 
-[`emqtt-bench`](https://github.com/emqx/emqtt-bench) against `dubeyanand/blood-mqtt:latest`
-over `--network host`, with the container limited to `--cpus=1 --memory=1g`:
-200 subscribers, 20 publishers, and 50,000 published QoS 0 messages (10,000,000
-deliveries, 100% delivered). Results depend on hardware, payload, and subscriber count.
+[`emqtt-bench`](https://github.com/emqx/emqtt-bench) over `--network host`,
+with the broker pinned to 1 CPU core: 100 subscribers, 10 publishers, and
+64 B QoS 0 messages (`3.81M msg/s` delivered, `23.8 MiB` peak RAM). Results
+depend on hardware, payload, and subscriber count.
 
 ## Requirements
 
@@ -82,7 +82,7 @@ docker run -d --name blood-mqtt -p 1883:1883 -v blood-data:/data \
 Build from source:
 
 ```bash
-git clone https://github.com/Frame-Square/blood-mqtt.git
+git clone https://github.com/ananddub/blood-mqtt.git
 cd blood-mqtt
 docker build -t blood-mqtt .
 ```
