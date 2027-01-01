@@ -11,7 +11,7 @@
 # Platform builds (control/, web/, bridge/)
 /blood_mqtt_core
 /blood_mqtt_platform
-/control/assets/
+/control/internal/assets/files/
 /control/control
 node_modules/
 /web/dist/

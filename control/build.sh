@@ -8,11 +8,12 @@ root="$(dirname "$here")"
 
 (cd "$root/web" && bun install --frozen-lockfile && bun run build)
 
-rm -rf -- "$here/assets"
-mkdir -p "$here/assets"
-"$root/bridge/build.sh" "$here/assets/core"
-cp -r "$root/web/dist" "$here/assets/web"
+files="$here/internal/assets/files" # embedded by internal/assets
+rm -rf -- "$files"
+mkdir -p "$files"
+"$root/bridge/build.sh" "$files/core"
+cp -r "$root/web/dist" "$files/web"
 
 cd "$here"
-go build -trimpath -ldflags "-s -w" -o "$root/blood_mqtt_platform" .
+go build -trimpath -ldflags "-s -w" -o "$root/blood_mqtt_platform" ./cmd/blood-mqtt-platform
 ls -l "$root/blood_mqtt_platform"

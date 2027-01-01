@@ -8,12 +8,31 @@ admin API and the [dashboard](../web).
 ./build.sh                                   # needs blood, bun and go
 cp blood-mqtt.example.toml blood-mqtt.toml   # then set jwt.secret
 ../blood_mqtt_platform blood-mqtt.toml       # MQTT on 1883, dashboard on http://127.0.0.1:8080
-go test ./...                                # run build.sh once first: it fills assets/
+go test ./...                                # run build.sh once first: it fills internal/assets/files/
 ./integration.sh                             # a real server of every connector kind (Docker)
 ```
 
-`go build -o ../blood_mqtt_platform .` alone rebuilds the Go code with whatever
-`assets/` holds; run `build.sh` after changing the web UI or the Blood sources.
+`go build -o ../blood_mqtt_platform ./cmd/blood-mqtt-platform` alone rebuilds the
+Go code with whatever `internal/assets/files/` holds; run `build.sh` after changing the web UI or the Blood sources.
+
+## Layout
+
+| Path | Holds |
+| --- | --- |
+| `cmd/blood-mqtt-platform` | entrypoint: flags and wiring |
+| `internal/api` | REST API, role checks, dashboard serving |
+| `internal/control` | ties the saved state to the rule engine and the broker |
+| `internal/config` | `blood-mqtt.toml`: types, validation, rewriting |
+| `internal/store` | `<config>.state.json`: what the dashboard edits |
+| `internal/core` | broker process supervision, IPC feed, kick and publish |
+| `internal/connectors` | the sink connectors, delivery queues and counters |
+| `internal/rules` | SQL, functions, windows, schemas, rewrites, delayed publish |
+| `internal/auth` | JWT, roles, login chain, access rules, bans |
+| `internal/gateway` | QUIC, STOMP and CoAP listeners |
+| `internal/observability` | OTLP export, tracer, slow subscribers, audit log |
+| `internal/types`, `internal/redact` | shared message and topic types; secret scrubbing |
+| `internal/assets` | embeds the broker core and built dashboard |
+| `internal/testutil` | helpers shared by tests |
 
 ## Signing in
 
