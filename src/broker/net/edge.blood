@@ -3,10 +3,11 @@
 // which does neither, asks its caller for none of that.
 namespace blood_mqtt.broker
 
-/// The one call `std.sys.Net` has no equivalent of. `provide { Sockets }` to
-/// use `serve_wires`.
+/// The calls `std.sys.Net` has no equivalent of. `provide { Sockets }` to use
+/// `serve_wires`.
 pub shareable extern service Sockets {
     fn getpeername(fd: i32, @ptr mut addr: [u8], @ptr mut len: [u8]) -> i32 = "getpeername"
+    fn setsockopt(fd: i32, level: i32, name: i32, @ptr value: [u8], len: u32) -> i32 = "setsockopt"
 }
 
 /// What taking in ciphertext led to.
@@ -23,6 +24,8 @@ struct Unsealed {
 shareable service Edge {
     /// `.None` when the system cannot say.
     fn peer(fd: std.os.Fd) -> Option<std.sys.SocketAddr>;
+    /// Bounds what the kernel holds for an accepted TCP socket.
+    fn tune(fd: std.os.Fd);
     fn engine(context: blood_mqtt.transport.TlsContext) -> Option<blood_mqtt.transport.TlsEngine>;
     /// Takes `cipher` from the peer: what it says goes onto `plain`, what TLS
     /// answers onto `out`.
@@ -44,6 +47,7 @@ shareable service Edge {
 /// Plain sockets only: no TLS, no peer addresses and no log.
 layer BareEdge: Edge {
     fn peer(fd: std.os.Fd) -> Option<std.sys.SocketAddr> { .None }
+    fn tune(fd: std.os.Fd) {}
     fn engine(context: blood_mqtt.transport.TlsContext) -> Option<blood_mqtt.transport.TlsEngine> { .None }
     fn unseal(
         engine: blood_mqtt.transport.TlsEngine,
@@ -68,6 +72,30 @@ const ADDRESS_BYTES: u64 = 28u64
 // The address families of Linux.
 const AF_INET: u8 = 2u8
 const AF_INET6: u8 = 10u8
+// Socket options of Linux.
+const SOL_SOCKET: i32 = 1i32
+const SO_RCVBUF: i32 = 8i32
+const IPPROTO_TCP: i32 = 6i32
+const TCP_NOTSENT_LOWAT: i32 = 25i32
+/// Bytes the kernel queues for a connection beyond those in flight. Without a
+/// bound a slow subscriber's send buffer grows to megabytes, so a flood costs
+/// hundreds of MiB; bytes on their way are not limited, so a distant one is not
+/// slowed.
+const UNSENT_BYTES: u32 = 32_768u32
+/// `SO_RCVBUF`, which Linux doubles. It bounds what waits from a publisher that
+/// is being slowed, and also how fast a distant one can send: about this much
+/// per round trip.
+const RECEIVE_BUFFER: u32 = 262_144u32
+
+/// An `int` socket option's value, little end first.
+fn option_value(value: u32) -> [u8; 4] {
+    [
+        (value & 255u32).to_u8(),
+        ((value >> 8u32) & 255u32).to_u8(),
+        ((value >> 16u32) & 255u32).to_u8(),
+        ((value >> 24u32) & 255u32).to_u8(),
+    ]
+}
 
 /// Reads a `sockaddr`: the family in the machine's order, the port and address
 /// in the network's.
@@ -115,6 +143,15 @@ layer SystemEdge: Edge needs { std.sys.Net, std.sys.Random, std.sys.Clock, LogSi
         let size: [u8; 4] = [28u8, 0u8, 0u8, 0u8]
         if Sockets.getpeername(fd.borrow().raw_fd(), mut raw, mut size) != 0 { return .None }
         socket_address(raw)
+    }
+
+    // A kernel that refuses an option keeps its own default, so the results
+    // are not looked at.
+    fn tune(fd: std.os.Fd) {
+        if std.sys.Net.native_fd(fd) is .None { return }
+        let raw = fd.borrow().raw_fd()
+        let _lowat = Sockets.setsockopt(raw, IPPROTO_TCP, TCP_NOTSENT_LOWAT, option_value(UNSENT_BYTES), 4u32)
+        let _rcvbuf = Sockets.setsockopt(raw, SOL_SOCKET, SO_RCVBUF, option_value(RECEIVE_BUFFER), 4u32)
     }
 
     fn engine(context: blood_mqtt.transport.TlsContext) -> Option<blood_mqtt.transport.TlsEngine> {

@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>A small, fast MQTT 3.1.1 and 5.0 broker and client library written in Blood.</strong><br/>
-  2.5 MB static binary · 700 KiB idle in Docker · 3.81M msg/s fan-out on 1 core (23.8 MiB peak RAM) · 1.36 MB image
+  2.5 MB static binary · 700 KiB idle in Docker · up to 6.34M msg/s fan-out on 1 core (22–27 MiB peak RAM) · 1.36 MB image
 </p>
 
 ---
@@ -32,9 +32,9 @@
 
 | Metric | Result |
 |---|---|
-| QoS 0 fan-out (`emqtt-bench`, 1 CPU core, 64 B) | **3.81M msg/s** (100 subs × 10 pubs) |
+| QoS 0 fan-out (`emqtt-bench`, 1 CPU core, 80 B wire) | **up to 6.34M msg/s** (100 subs × 10 pubs) |
 | Idle memory in Docker (`docker stats`) | **700 KiB** (`292 kB` private heap) |
-| Peak RAM under 1-core 64 B fan-out | **23.8 MiB** (`std.sync.Shared` zero-copy) |
+| Peak RAM under 1-core max-flood fan-out | **22–27 MiB** (`std.sync.Shared` + socket cap) |
 | Idle resident set (`VmRSS`, static `musl`) | **~2.3 MiB** (~4.1 MiB `glibc`) |
 | Binary (static `musl`, `--release --lto full`) | **2.5 MB** (zero `.so` dependencies) |
 | Container image (compressed / on disk) | **1.36 MB** (`4.02 MB` on disk, `FROM scratch`) |
@@ -49,7 +49,7 @@ read-only mapped binary pages.
 
 [`emqtt-bench`](https://github.com/emqx/emqtt-bench) over `--network host`,
 with the broker pinned to 1 CPU core: 100 subscribers, 10 publishers, and
-64 B QoS 0 messages (`3.81M msg/s` delivered, `23.8 MiB` peak RAM). Results
+80 B wire QoS 0 messages (`6.34M msg/s` delivered, `22–27 MiB` peak RAM). Results
 depend on hardware, payload, and subscriber count.
 
 ## Requirements

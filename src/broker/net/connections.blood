@@ -265,6 +265,7 @@ fn accept_clients(
         let .Some(socket) = move accepted else { break }
         taken = taken + 1u64
         let peer = Edge.peer(socket)
+        Edge.tune(socket)
         let counted: Option<str> = .None
         if options.max_per_ip != 0u64 {
             if peer is .Some(address) {

@@ -2,8 +2,8 @@ Package {
     name: "blood-mqtt"
     version: "0.1.0"
     entry: "blood_mqtt.main"
-    // src/broker/net/edge.blood binds `getpeername` from the C library, the one
-    // C symbol used.
-    ffi: Ffi { symbols: ["getpeername"] }
+    // src/broker/net/edge.blood binds `getpeername` and `setsockopt` from the
+    // C library, the only C symbols used.
+    ffi: Ffi { symbols: ["getpeername", "setsockopt"] }
     deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
 }
