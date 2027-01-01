@@ -10,7 +10,7 @@ ARG TERRA_FINGERPRINT=C2AC02124AF114F086592E3C8DDE7D14C1C23D8C
 
 # Blood is packaged by Terra (https://terra.fyralabs.com).
 RUN dnf install -y --nogpgcheck --repofrompath 'terra,https://repos.fyralabs.com/terra$releasever' terra-release \
- && gpg --show-keys --with-colons /etc/pki/rpm-gpg/RPM-GPG-KEY-terra45 | grep -q "^fpr:::::::::${TERRA_FINGERPRINT}:" \
+ && gpg --show-keys --with-colons "$(ls /usr/share/pki/rpm-gpg/RPM-GPG-KEY-terra45 /etc/pki/rpm-gpg/RPM-GPG-KEY-terra45 2>/dev/null | head -n1)" | grep -q "^fpr:::::::::${TERRA_FINGERPRINT}:" \
  && dnf install -y --setopt=install_weak_deps=False "blood-${BLOOD_VERSION}" clang gcc binutils git musl-gcc musl-libc-static musl-devel \
  && dnf clean all
 
