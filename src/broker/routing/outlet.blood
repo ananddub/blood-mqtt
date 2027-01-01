@@ -1,0 +1,80 @@
+// What waits in a connection's channel, and the two kinds of channel there are.
+//
+// A fan-out to several of the server's own connections is encoded once into an
+// atomically reference-counted buffer: each channel holds a reference to it, and
+// a writer sends straight from it. One recipient gets bytes of its own, which
+// costs no atomics. `Broker.connect` takes a channel of plain `Vec<u8>`, so
+// whoever brings one of those is always given their own copy.
+namespace blood_mqtt.broker
+
+/// Encoded packets on their way to one writer. Every `Shared` one is released:
+/// once written, when its queue refuses it, and when its connection goes.
+linear enum Chunk {
+    Owned(Vec<u8>),
+    Shared(std.sync.Shared<std.bytes.Bytes>),
+}
+
+fn Chunk.release(move chunk: Chunk) {
+    match move chunk {
+        Chunk.Owned(wire) => {}
+        Chunk.Shared(bytes) => std.sync.Shared.release(move bytes),
+    }
+}
+
+fn Chunk.len(chunk: Chunk) -> u64 {
+    match chunk {
+        Chunk.Owned(wire) => wire.len(),
+        Chunk.Shared(bytes) => std.sync.Shared.with(bytes, |b| b.len()),
+    }
+}
+
+/// Appends the chunk's bytes to `out` and lets go of it.
+fn Chunk.drain_into(move chunk: Chunk, mut out: std.bytes.Bytes) {
+    match move chunk {
+        Chunk.Owned(wire) => out.push_bytes(wire.view_of()),
+        Chunk.Shared(bytes) => {
+            std.sync.Shared.with(bytes, |b| out.push_bytes(b.view_of()))
+            std.sync.Shared.release(move bytes)
+        }
+    }
+}
+
+/// Where the broker puts what it has for a connection.
+linear enum Outlet {
+    /// The channel a caller of `Broker.connect` brought.
+    Plain(std.sync.Sink<Vec<u8>>),
+    /// The server's own.
+    Chunked(std.sync.Sink<Chunk>),
+}
+
+/// Queues `chunk`, or releases it. False if the queue is full or closed.
+fn Outlet.offer(outlet: Outlet, move chunk: Chunk) -> bool {
+    match outlet {
+        Outlet.Plain(sink) => match move chunk {
+            Chunk.Owned(wire) => std.sync.Sink.try_send(sink, move wire).is_ok(),
+            Chunk.Shared(bytes) => {
+                let wire: Vec<u8> = std.sync.Shared.with(bytes, |b| b.view_of().to_vec())
+                std.sync.Shared.release(move bytes)
+                std.sync.Sink.try_send(sink, move wire).is_ok()
+            }
+        },
+        Outlet.Chunked(sink) => match move std.sync.Sink.try_send(sink, move chunk) {
+            .Ok(_) => true,
+            .Err(.Full { item }) => {
+                Chunk.release(move item)
+                false
+            }
+            .Err(.Closed { item }) => {
+                Chunk.release(move item)
+                false
+            }
+        },
+    }
+}
+
+fn Outlet.release(move outlet: Outlet) {
+    match move outlet {
+        Outlet.Plain(sink) => std.sync.Sink.release(move sink),
+        Outlet.Chunked(sink) => std.sync.Sink.release(move sink),
+    }
+}

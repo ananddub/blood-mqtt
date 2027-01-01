@@ -395,7 +395,7 @@ fn begin_enhanced(
     connect: blood_mqtt.codec.Connect,
     method: str,
     peer: Option<std.sys.SocketAddr>,
-    move sink: std.sync.Sink<Vec<u8>>,
+    move sink: Outlet,
 ) -> Option<u64> {
     let version = blood_mqtt.codec.Version.V5
     if !b.config.checks_credentials() || !supported(b, method) {

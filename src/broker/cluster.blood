@@ -61,12 +61,11 @@ pub struct Mesh {
     tls: Option<PeerTls> = Option.None,
 }
 
-/// What a TLS link trusts and shows. A peer's certificate must name the IP
+/// What a TLS link trusts. A link shows no certificate of its own (`pkg/tls`
+/// has no mutual TLS). A peer's certificate must name the IP
 /// address it is dialled by, unless `server_name` is given for all of them.
 pub struct PeerTls {
     ca_file: Option<str> = Option.None,
-    cert_file: Option<str> = Option.None,
-    key_file: Option<str> = Option.None,
     server_name: Option<str> = Option.None,
 }
 
@@ -627,7 +626,7 @@ fn open_link(
     contexts: [blood_mqtt.transport.TlsContext],
     stop: std.tasks.CancelSource,
     ready: std.tasks.CancelSource,
-) -> LinkEnd needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, blood_mqtt.transport.OpenSsl } {
+) -> LinkEnd needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
     let outcome = LinkEnd.Down
     let timeout = std.os.Timespec { sec: 5i64, nsec: 0i64 }
     try {
@@ -669,7 +668,7 @@ fn dial_link(
     mesh: Mesh,
     contexts: [blood_mqtt.transport.TlsContext],
     stop: std.tasks.CancelSource,
-) -> LinkEnd needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, blood_mqtt.transport.OpenSsl } {
+) -> LinkEnd needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
     let ready = std.tasks.CancelSource.new()
     let outcome = LinkEnd.Down
     scope {
@@ -696,7 +695,7 @@ fn keep_link(
     mesh: Mesh,
     n: u64,
     stop: std.tasks.CancelSource,
-) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, blood_mqtt.transport.OpenSsl } {
+) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots } {
     let link: str = broker.with { b => b.gossip.dialed[n].clone() }
     let parsed: Option<std.sys.SocketAddr> = try { Option.Some(peer_address(link)?) } catch {
         std.Malformed { at } => Option.None,
@@ -708,8 +707,6 @@ fn keep_link(
         let name: str = tls.server_name.clone() ?? host_of(link)
         let config = blood_mqtt.transport.TlsConfig.client(name)
         config.ca_file = tls.ca_file.clone()
-        config.cert_file = tls.cert_file.clone()
-        config.key_file = tls.key_file.clone()
         let made = try blood_mqtt.transport.TlsContext.new(config)
         match move made {
             .Ok(context) => Vec.push_linear(mut contexts, move context),
@@ -749,7 +746,7 @@ pub fn serve_cluster(
     broker: std.sync.Mutex<Broker>,
     mesh: Mesh,
     stop: std.tasks.CancelSource,
-) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, blood_mqtt.transport.OpenSsl } {
+) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots } {
     scope {
         let links: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         let started = 0u64

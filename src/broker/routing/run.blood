@@ -15,6 +15,9 @@ namespace blood_mqtt.broker
 
 /// Past this a run is handed on, and carries on empty.
 const RUN_BYTES: u64 = 16_384u64
+/// The same when the subscribers are lent the bytes, so that each channel
+/// holds as few pieces as it would of copies.
+const LENT_BYTES: u64 = BATCH_BYTES
 /// Most a QoS 0 PUBLISH without properties takes besides its topic and payload:
 /// the type, four bytes of length, two of topic length and 5.0's empty list.
 const RUN_OVERHEAD: u64 = 8u64
@@ -34,12 +37,15 @@ struct Run {
     count: u64,
     /// The least Maximum Packet Size among the subscribers.
     max_packet: u64,
+    /// Several subscribers, all on the server's own channels.
+    lent: bool,
 }
 
 fn Run.new() -> Run {
     Run {
         active: false, publisher: 0u64, topic: "", v311: Vec.new(), v5: Vec.new(),
         bytes311: std.bytes.Bytes.new(), bytes5: std.bytes.Bytes.new(), count: 0u64, max_packet: std.u64.MAX,
+        lent: false,
     }
 }
 
@@ -130,7 +136,7 @@ fn publish_burst(mut b: Broker, conn: u64, topic: str, packets: [u8], burst: Bur
     if !b.run.v311.is_empty() {
         b.run.bytes311.push_bytes(packets)
         b.run.count = b.run.count + burst.count
-        if b.run.bytes311.len() >= RUN_BYTES { spill_run(mut b) }
+        if b.run.bytes311.len() >= run_limit(b) { spill_run(mut b) }
     }
     true
 }
@@ -160,7 +166,8 @@ fn run_publish(mut b: Broker, publisher: u64, message: blood_mqtt.codec.Publish)
     }
     b.run.count = b.run.count + 1u64
     let reached = b.run.v311.len() + b.run.v5.len()
-    if b.run.bytes311.len() >= RUN_BYTES || b.run.bytes5.len() >= RUN_BYTES { spill_run(mut b) }
+    let limit = run_limit(b)
+    if b.run.bytes311.len() >= limit || b.run.bytes5.len() >= limit { spill_run(mut b) }
     .Some(reached)
 }
 
@@ -180,36 +187,81 @@ fn begin_run(mut b: Broker, publisher: u64, topic: str) {
     b.run.publisher = publisher
     b.run.topic = topic.clone()
     b.run.max_packet = std.u64.MAX
+    let lent = true
     for n in 0u64..resolved.targets.len() {
         let i = resolved.targets[n].session
         let conn = b.sessions[i].conn
         // QoS 0 for a client that is away is not kept.
         if conn == 0u64 { continue }
+        if lent && !takes_shared(b, conn) { lent = false }
         b.run.max_packet = std.num.min(b.run.max_packet, b.sessions[i].max_packet)
         if b.sessions[i].version.is_v5() { b.run.v5.push(conn) } else { b.run.v311.push(conn) }
     }
     keep_targets(mut b, move resolved)
+    b.run.lent = lent && b.run.v311.len() + b.run.v5.len() > 1u64
 }
 
-/// Adds what the run holds to each subscriber's batch.
+fn run_limit(b: Broker) -> u64 {
+    if b.run.lent { LENT_BYTES } else { RUN_BYTES }
+}
+
+/// Hands what the run holds to each subscriber: a reference to one buffer, or a
+/// copy added to its batch.
 fn spill_run(mut b: Broker) {
     let count = b.run.count
     if count == 0u64 { return }
     b.run.count = 0u64
-    for n in 0u64..b.run.v311.len() {
-        let at = pending_of(mut b, b.run.v311[n])
-        b.pending[at].bytes.push_bytes(b.run.bytes311.view_of())
-        b.pending[at].count = b.pending[at].count + count
-        if b.pending[at].bytes.len() >= BATCH_BYTES { flush_at(mut b, at) }
+    let lent = b.run.lent
+    if lent && b.run.v311.len() > 1u64 {
+        let bytes = std.mem.replace(mut b.run.bytes311, std.bytes.Bytes.new())
+        lend_to(mut b, blood_mqtt.codec.Version.V311, move bytes, count)
+    } else {
+        copy_to(mut b, blood_mqtt.codec.Version.V311, count)
     }
-    for n in 0u64..b.run.v5.len() {
-        let at = pending_of(mut b, b.run.v5[n])
-        b.pending[at].bytes.push_bytes(b.run.bytes5.view_of())
-        b.pending[at].count = b.pending[at].count + count
-        if b.pending[at].bytes.len() >= BATCH_BYTES { flush_at(mut b, at) }
+    if lent && b.run.v5.len() > 1u64 {
+        let bytes = std.mem.replace(mut b.run.bytes5, std.bytes.Bytes.new())
+        lend_to(mut b, blood_mqtt.codec.Version.V5, move bytes, count)
+    } else {
+        copy_to(mut b, blood_mqtt.codec.Version.V5, count)
     }
     b.run.bytes311.clear()
     b.run.bytes5.clear()
+}
+
+fn copy_to(mut b: Broker, version: blood_mqtt.codec.Version, count: u64) {
+    let v5 = version.is_v5()
+    let subscribers: u64 = if v5 { b.run.v5.len() } else { b.run.v311.len() }
+    for n in 0u64..subscribers {
+        let conn: u64 = if v5 { b.run.v5[n] } else { b.run.v311[n] }
+        let at = pending_of(mut b, conn)
+        if v5 {
+            b.pending[at].bytes.push_bytes(b.run.bytes5.view_of())
+        } else {
+            b.pending[at].bytes.push_bytes(b.run.bytes311.view_of())
+        }
+        b.pending[at].count = b.pending[at].count + count
+        if b.pending[at].bytes.len() >= BATCH_BYTES { flush_at(mut b, at) }
+    }
+}
+
+fn lend_to(mut b: Broker, version: blood_mqtt.codec.Version, move bytes: std.bytes.Bytes, count: u64) {
+    let size = bytes.len()
+    // As in `flush_at`: a queue holds what it counts.
+    let tight: std.bytes.Bytes = if bytes.cap() > 2u64 * size {
+        let exact = std.bytes.Bytes.with_capacity(size)
+        exact.push_bytes(bytes.view_of())
+        exact
+    } else {
+        move bytes
+    }
+    let shared = std.sync.Shared.new(move tight)
+    let v5 = version.is_v5()
+    let subscribers: u64 = if v5 { b.run.v5.len() } else { b.run.v311.len() }
+    for n in 0u64..subscribers {
+        let conn: u64 = if v5 { b.run.v5[n] } else { b.run.v311[n] }
+        lend(mut b, conn, shared.share(), size, count)
+    }
+    std.sync.Shared.release(move shared)
 }
 
 /// Hands on what the run holds and ends it.

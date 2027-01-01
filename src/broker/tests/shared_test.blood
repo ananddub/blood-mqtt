@@ -1,0 +1,95 @@
+// Fan-out by shared buffer, to channels of the server's own kind.
+// Run: blood test -k "shared"
+namespace blood_mqtt.broker
+
+/// Takes what is queued, adding it to `all`; returns how many pieces were lent.
+fn drain_chunks(inbox: std.sync.Channel<Chunk>, mut all: std.bytes.Bytes) -> u64 {
+    let lent = 0u64
+    loop {
+        match inbox.try_recv() {
+            .Ok(chunk) => {
+                if chunk is .Shared(_) { lent = lent + 1u64 }
+                Chunk.drain_into(move chunk, mut all)
+            }
+            .Err(e) => break,
+        }
+    }
+    lent
+}
+
+fn join_chunked(mut b: Broker, client_id: str, version: blood_mqtt.codec.Version, inbox: std.sync.Channel<Chunk>) -> u64 {
+    let conn = connect_to(mut b, connecting(client_id, true), version, .None, false, Outlet.Chunked(inbox.sink())) ?? 0u64
+    assert conn != 0u64
+    let _suback = b.subscribe(conn, 1u16, wanting("s", 0u8))
+    let greeting = std.bytes.Bytes.new()
+    let _lent = drain_chunks(inbox, mut greeting)
+    conn
+}
+
+fn shut(move inbox: std.sync.Channel<Chunk>) {
+    std.sync.Channel.close_drain(move inbox) { move chunk => Chunk.release(move chunk) }
+}
+
+fn publish_batch(mut b: Broker, payloads: [u8]) {
+    b.begin_batch()
+    for i in 0u64..payloads.len() {
+        let _sent = try b.publish(publication("s", [payloads[i]], 0u8, false))
+    }
+    b.end_batch()
+}
+
+test "shared: several of the server's connections are lent one buffer, in order" {
+    let first: std.sync.Channel<Chunk> = std.sync.Channel.unbounded()
+    let second: std.sync.Channel<Chunk> = std.sync.Channel.unbounded()
+    let broker = Broker.new(Config {})
+    let _a = join_chunked(mut broker, "a", blood_mqtt.codec.Version.V311, first)
+    let _b = join_chunked(mut broker, "b", blood_mqtt.codec.Version.V311, second)
+    publish_batch(mut broker, [1u8, 2u8])
+    publish_batch(mut broker, [3u8])
+    let want: [u8] = [0x30u8, 4u8, 0u8, 1u8, 115u8, 1u8, 0x30u8, 4u8, 0u8, 1u8, 115u8, 2u8, 0x30u8, 4u8, 0u8, 1u8, 115u8, 3u8]
+    let got = std.bytes.Bytes.new()
+    assert drain_chunks(first, mut got) == 2u64
+    assert std.bytes.eq(got.view_of(), want)
+    let other = std.bytes.Bytes.new()
+    assert drain_chunks(second, mut other) == 2u64
+    assert std.bytes.eq(other.view_of(), want)
+    Broker.close(move broker)
+    shut(move first)
+    shut(move second)
+}
+
+test "shared: one recipient, or a plain channel among them, is copied for" {
+    let own: std.sync.Channel<Chunk> = std.sync.Channel.unbounded()
+    let plain: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let broker = Broker.new(Config {})
+    let _a = join_chunked(mut broker, "a", blood_mqtt.codec.Version.V5, own)
+    publish_batch(mut broker, [1u8])
+    let got = std.bytes.Bytes.new()
+    assert drain_chunks(own, mut got) == 0u64 && got.len() == 7u64
+    let _b = listening(mut broker, "p", "s", blood_mqtt.codec.Version.V311, plain)
+    publish_batch(mut broker, [2u8])
+    got.clear()
+    assert drain_chunks(own, mut got) == 0u64 && got.len() == 7u64
+    assert drain(plain).len() == 6u64
+    std.sync.Channel.release(move plain)
+    Broker.close(move broker)
+    shut(move own)
+}
+
+test "shared: a full or closed queue and a lost connection let go of the buffer" {
+    let full: std.sync.Channel<Chunk> = std.sync.Channel.new(1u64)
+    let open: std.sync.Channel<Chunk> = std.sync.Channel.unbounded()
+    let broker = Broker.new(Config {})
+    let _a = join_chunked(mut broker, "a", blood_mqtt.codec.Version.V311, full)
+    let b = join_chunked(mut broker, "b", blood_mqtt.codec.Version.V311, open)
+    publish_batch(mut broker, [1u8])
+    publish_batch(mut broker, [2u8])
+    let got = std.bytes.Bytes.new()
+    assert drain_chunks(full, mut got) == 1u64 && got.len() == 6u64
+    // With a piece still queued.
+    broker.drop_connection(b)
+    publish_batch(mut broker, [3u8])
+    shut(move open)
+    shut(move full)
+    Broker.close(move broker)
+}

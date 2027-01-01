@@ -4,7 +4,7 @@ namespace blood_mqtt.broker
 /// The first byte of the status code a listener admitting `origins` answers an
 /// upgrade from `origin` with; 0 when there is no answer.
 fn upgrade_status(origins: [str], origin: str) -> u8
-    needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, blood_mqtt.transport.OpenSsl, Sockets }
+    needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, std.sys.Random, std.sys.Clock, blood_mqtt.broker.Sockets }
 {
     let status: u8 = 0u8
     try {
@@ -59,7 +59,7 @@ fn ask(port: u16, origin: str) -> u8 needs { std.sys.Net } {
 
 @timeout(ms: 30000)
 test "ws origin: only a listed origin is upgraded once a list is configured" {
-    provide { std.sys.Host, std.tasks.PoolTasks, blood_mqtt.transport.OpenSsl, blood_mqtt.broker.Sockets } {
+    provide { std.sys.Host, std.tasks.PoolTasks, blood_mqtt.broker.Sockets } {
         let listed: Vec<str> = ["https://app.example"]
         let any: Vec<str> = Vec.new()
         assert upgrade_status(listed.view_of(), "https://app.example") == 49u8
@@ -70,7 +70,7 @@ test "ws origin: only a listed origin is upgraded once a list is configured" {
 
 /// A certificate for `localhost` in `dir/server.crt` and `.key`, signed by itself.
 fn make_cert(dir: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
-    let args = "req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=localhost -keyout $dir/server.key -out $dir/server.crt"
+    let args = "req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=localhost -addext subjectAltName=DNS:localhost -addext basicConstraints=critical,CA:FALSE -keyout $dir/server.key -out $dir/server.crt"
     let command = std.sys.command("openssl")
     for arg in args.split(" ") { command.args.push(arg.clone()) }
     let _output = std.sys.Process.run(command)?
@@ -78,7 +78,7 @@ fn make_cert(dir: str) needs { std.sys.Process } fails { std.sys.IoError, std.sy
 
 /// Sends what `engine` has to say.
 fn flush_tls(fd: std.os.Fd, engine: blood_mqtt.transport.TlsEngine)
-    needs { std.sys.Net, blood_mqtt.transport.OpenSsl }
+    needs { std.sys.Net }
     fails { std.sys.IoError }
 {
     let wire = std.bytes.Bytes.new()
@@ -90,7 +90,7 @@ fn flush_tls(fd: std.os.Fd, engine: blood_mqtt.transport.TlsEngine)
 /// The first digit of the status a secure WebSocket listener answers an upgrade
 /// from `origin` with, and the first byte of the frame a Ping then gets back.
 fn secure_upgrade(fd: std.os.Fd, engine: blood_mqtt.transport.TlsEngine, origin: str) -> (u8, u8)
-    needs { std.sys.Net, blood_mqtt.transport.OpenSsl }
+    needs { std.sys.Net }
     fails { std.sys.IoError, blood_mqtt.transport.TlsError }
 {
     let received = std.bytes.Bytes.new()
@@ -98,7 +98,7 @@ fn secure_upgrade(fd: std.os.Fd, engine: blood_mqtt.transport.TlsEngine, origin:
         flush_tls(fd, engine)?
         received.clear()
         if std.sys.Net.recv_upto(fd, mut received, 4096u64)? == 0u64 { return (0u8, 0u8) }
-        engine.feed(received.view_of())?
+        engine.feed(received.view_of())
     }
     flush_tls(fd, engine)?
     let request = "GET /mqtt HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: mqtt\r\nOrigin: $origin\r\n\r\n"
@@ -123,7 +123,7 @@ fn secure_upgrade(fd: std.os.Fd, engine: blood_mqtt.transport.TlsEngine, origin:
             blood_mqtt.transport.TlsRead.NeedsInput => {
                 received.clear()
                 if std.sys.Net.recv_upto(fd, mut received, 4096u64)? == 0u64 { break }
-                engine.feed(received.view_of())?
+                engine.feed(received.view_of())
             }
         }
     }
@@ -133,7 +133,7 @@ fn secure_upgrade(fd: std.os.Fd, engine: blood_mqtt.transport.TlsEngine, origin:
 }
 
 fn ask_securely(port: u16, context: blood_mqtt.transport.TlsContext, origin: str) -> (u8, u8)
-    needs { std.sys.Net, blood_mqtt.transport.OpenSsl }
+    needs { std.sys.Net, std.sys.Random, std.sys.Clock }
 {
     try {
         let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
@@ -146,15 +146,15 @@ fn ask_securely(port: u16, context: blood_mqtt.transport.TlsContext, origin: str
         blood_mqtt.transport.TlsError.Config { .. }
         | blood_mqtt.transport.TlsError.Load { .. }
         | blood_mqtt.transport.TlsError.CertificateRejected { .. }
-        | blood_mqtt.transport.TlsError.Protocol { .. }
+        | blood_mqtt.transport.TlsError.Protocol
         | blood_mqtt.transport.TlsError.Socket { .. }
-        | blood_mqtt.transport.TlsError.OutOfMemory => return (0u8, 0u8),
+        | blood_mqtt.transport.TlsError.Entropy => return (0u8, 0u8),
     }
 }
 
 @timeout(ms: 30000)
 test "ws over tls: upgrade, ping and origin check" {
-    provide { std.sys.Host, std.tasks.PoolTasks, blood_mqtt.transport.OpenSsl, blood_mqtt.broker.Sockets } {
+    provide { std.sys.Host, std.tasks.PoolTasks, blood_mqtt.broker.Sockets } {
         let temp = std.r#test.TempDir.with_prefix("wss")?
         let dir = temp.path().clone()
         defer std.r#test.TempDir.close_quiet(move temp)

@@ -1,6 +1,10 @@
-// `Transport` over TLS 1.2/1.3 (and mutual TLS), using the system's OpenSSL.
+// `Transport` over TLS 1.3, using Blood's own `pkg/tls`: no system library.
 //
-// OpenSSL never touches the socket: it reads and writes memory buffers
+// `pkg/tls` is early pre-alpha and UNAUDITED. It has no TLS 1.2, no client
+// certificates (so no mutual TLS), no unverified client mode and no half-close.
+// A configuration that asks for a client certificate is refused.
+//
+// The engine never touches a socket: it reads and writes memory buffers
 // (`TlsEngine`), and `TlsConn` moves those bytes with `std.sys.Net`.
 //
 //     let context = TlsContext.new(TlsConfig.client("broker.example"))?
@@ -10,17 +14,13 @@
 //     provide { TlsTransport(move conn) } { ... }
 //
 // A server builds one context from `TlsConfig.server` and opens each accepted
-// socket with it. For mutual TLS set `ca_file` and `verify_peer` on the server,
-// and `cert_file` and `key_file` on the client.
+// socket with it.
 namespace blood_mqtt.transport
 
 // ---- configuration ----
 
 @derive(Copy, Eq, Show)
 pub enum TlsRole { Client, Server }
-
-@derive(Copy, Eq, Show)
-pub enum TlsVersion { V12, V13 }
 
 @derive(Copy, Eq, Show)
 pub enum TlsConfigFault {
@@ -30,44 +30,36 @@ pub enum TlsConfigFault {
     MissingIdentity,
     /// Only one of `cert_file` and `key_file` is set.
     HalfIdentity,
-    /// A client that verifies the server has no `server_name` to match.
+    /// A client has no `server_name` to match.
     MissingServerName,
-    /// A server that asks for client certificates has no `ca_file` to check
-    /// them against.
-    MissingClientCa,
+    /// Mutual TLS was asked for: a server with a `ca_file` to check clients
+    /// against, or a client with a certificate of its own. `pkg/tls` can do
+    /// neither, so it is refused rather than served without the check.
+    ClientAuthUnsupported,
 }
 
 /// Paths name PEM files. Keys must not be encrypted.
 pub struct TlsConfig {
     pub role: TlsRole,
-    /// Trust anchors for the peer's certificate. A client without one trusts
-    /// the system's store.
+    /// Client: trust anchors for the server's certificate, instead of the
+    /// system's store. A server must not set it (see `ClientAuthUnsupported`).
     pub ca_file: Option<str> = .None,
-    /// Our certificate, followed by any intermediates.
+    /// Server only: our certificate, followed by any intermediates.
     pub cert_file: Option<str> = .None,
     pub key_file: Option<str> = .None,
     /// Client only: the DNS name or IP address the server's certificate must
     /// carry. A DNS name is also sent as SNI.
     pub server_name: Option<str> = .None,
-    /// Client: check the server's certificate and name. Turn off only for
-    /// tests. Server: require a client certificate (mutual TLS).
-    pub verify_peer: bool,
-    pub min_version: TlsVersion = .V12,
 }
 
 /// A client that verifies `server_name` against the system's trust store.
 pub fn TlsConfig.client(server_name: str) -> TlsConfig {
-    TlsConfig { role: .Client, server_name: .Some(server_name.clone()), verify_peer: true }
+    TlsConfig { role: .Client, server_name: .Some(server_name.clone()) }
 }
 
-/// A server that does not ask for client certificates.
+/// A server. It does not ask for client certificates.
 pub fn TlsConfig.server(cert_file: str, key_file: str) -> TlsConfig {
-    TlsConfig {
-        role: .Server,
-        cert_file: .Some(cert_file.clone()),
-        key_file: .Some(key_file.clone()),
-        verify_peer: false,
-    }
+    TlsConfig { role: .Server, cert_file: .Some(cert_file.clone()), key_file: .Some(key_file.clone()) }
 }
 
 priv fn bad_text(value: Option<str>) -> bool {
@@ -90,14 +82,11 @@ pub fn TlsConfig.validate(config: TlsConfig) fails { TlsError } {
     match config.role {
         .Server => {
             if config.cert_file.is_none() { fail TlsError.Config { fault: .MissingIdentity } }
-            if config.verify_peer && config.ca_file.is_none() {
-                fail TlsError.Config { fault: .MissingClientCa }
-            }
+            if config.ca_file.is_some() { fail TlsError.Config { fault: .ClientAuthUnsupported } }
         }
         .Client => {
-            if config.verify_peer && config.server_name.is_none() {
-                fail TlsError.Config { fault: .MissingServerName }
-            }
+            if config.cert_file.is_some() { fail TlsError.Config { fault: .ClientAuthUnsupported } }
+            if config.server_name.is_none() { fail TlsError.Config { fault: .MissingServerName } }
         }
     }
 }
@@ -110,217 +99,141 @@ pub enum TlsFile { Ca, Certificate, Key }
 @derive(Copy, Eq, Show)
 pub enum TlsError {
     Config { fault: TlsConfigFault },
-    /// OpenSSL refused a file, or the key does not match the certificate.
-    /// `code` is OpenSSL's error code.
-    Load { file: TlsFile, code: u64 },
-    /// The peer's certificate was not accepted. `code` is an OpenSSL
-    /// `X509_V_ERR_*` value.
-    CertificateRejected { code: i64 },
-    /// Any other TLS failure, including an alert from the peer. `code` is
-    /// OpenSSL's error code, or 0 when it has none.
-    Protocol { code: u64 },
+    /// A file cannot be read or used, or the key does not match the certificate.
+    Load { file: TlsFile },
+    /// The peer's certificate was not accepted.
+    CertificateRejected { fault: tls.CertError },
+    /// Any other TLS failure, including an alert from the peer.
+    Protocol,
     /// The socket failed or closed during the handshake.
     Socket { kind: std.sys.IoKind },
-    /// OpenSSL could not allocate an object.
-    OutOfMemory,
+    /// The system gave no randomness for a handshake.
+    Entropy,
 }
 
-// ---- OpenSSL ----
-
-@repr(transparent) @derive(Copy)
-pub struct SslMethod { priv raw: u64 }
-@repr(transparent) @derive(Copy)
-pub struct SslCtx { priv raw: u64 }
-@repr(transparent) @derive(Copy)
-pub struct Ssl { priv raw: u64 }
-@repr(transparent) @derive(Copy)
-pub struct Bio { priv raw: u64 }
-@repr(transparent) @derive(Copy)
-pub struct BioMethod { priv raw: u64 }
-@repr(transparent) @derive(Copy)
-pub struct VerifyParam { priv raw: u64 }
-@repr(transparent) @derive(Copy)
-pub struct CaNames { priv raw: u64 }
-
-/// The parts of libssl used here. `provide { OpenSsl }` to use it.
-pub shareable extern service OpenSsl {
-    fn client_method() -> Option<SslMethod> = "TLS_client_method"
-    fn server_method() -> Option<SslMethod> = "TLS_server_method"
-
-    fn ctx_new(method: SslMethod) -> Option<SslCtx> = "SSL_CTX_new"
-    fn ctx_free(ctx: SslCtx) = "SSL_CTX_free"
-    fn ctx_ctrl(ctx: SslCtx, cmd: i32, larg: i64, parg: u64) -> i64 = "SSL_CTX_ctrl"
-    /// `callback` 0 keeps OpenSSL's own verification.
-    fn ctx_set_verify(ctx: SslCtx, mode: i32, callback: u64) = "SSL_CTX_set_verify"
-    fn ctx_load_ca(ctx: SslCtx, path: std.ffi.CStr) -> i32 = "SSL_CTX_load_verify_file"
-    fn ctx_default_ca(ctx: SslCtx) -> i32 = "SSL_CTX_set_default_verify_paths"
-    fn ctx_use_chain(ctx: SslCtx, path: std.ffi.CStr) -> i32 = "SSL_CTX_use_certificate_chain_file"
-    fn ctx_use_key(ctx: SslCtx, path: std.ffi.CStr, kind: i32) -> i32 = "SSL_CTX_use_PrivateKey_file"
-    fn ctx_check_key(ctx: SslCtx) -> i32 = "SSL_CTX_check_private_key"
-    fn ctx_passphrase(ctx: SslCtx, text: std.ffi.CStr) = "SSL_CTX_set_default_passwd_cb_userdata"
-    fn ctx_session_id(ctx: SslCtx, id: [u8]) -> i32 = "SSL_CTX_set_session_id_context"
-    fn load_ca_names(path: std.ffi.CStr) -> Option<CaNames> = "SSL_load_client_CA_file"
-    /// Takes ownership of `names`.
-    fn ctx_set_ca_names(ctx: SslCtx, names: CaNames) = "SSL_CTX_set_client_CA_list"
-
-    fn ssl_new(ctx: SslCtx) -> Option<Ssl> = "SSL_new"
-    fn ssl_free(ssl: Ssl) = "SSL_free"
-    fn ssl_ctrl_name(ssl: Ssl, cmd: i32, larg: i64, name: std.ffi.CStr) -> i64 = "SSL_ctrl"
-    fn verify_param(ssl: Ssl) -> Option<VerifyParam> = "SSL_get0_param"
-    fn param_ip(param: VerifyParam, ip: std.ffi.CStr) -> i32 = "X509_VERIFY_PARAM_set1_ip_asc"
-    fn param_host(param: VerifyParam, name: [u8]) -> i32 = "X509_VERIFY_PARAM_set1_host"
-    /// The SSL object takes ownership of both.
-    fn set_bio(ssl: Ssl, rbio: Bio, wbio: Bio) = "SSL_set_bio"
-    fn set_connect_state(ssl: Ssl) = "SSL_set_connect_state"
-    fn set_accept_state(ssl: Ssl) = "SSL_set_accept_state"
-    fn do_handshake(ssl: Ssl) -> i32 = "SSL_do_handshake"
-    fn ssl_read(ssl: Ssl, @ptr mut out: [u8], len: i32) -> i32 = "SSL_read"
-    fn ssl_write(ssl: Ssl, @ptr bytes: [u8], len: i32) -> i32 = "SSL_write"
-    fn ssl_shutdown(ssl: Ssl) -> i32 = "SSL_shutdown"
-    fn shutdown_state(ssl: Ssl) -> i32 = "SSL_get_shutdown"
-    /// Plaintext already decrypted and not yet read.
-    fn ssl_pending(ssl: Ssl) -> i32 = "SSL_pending"
-    fn get_error(ssl: Ssl, result: i32) -> i32 = "SSL_get_error"
-    fn verify_result(ssl: Ssl) -> i64 = "SSL_get_verify_result"
-
-    fn bio_mem() -> Option<BioMethod> = "BIO_s_mem"
-    fn bio_new(method: BioMethod) -> Option<Bio> = "BIO_new"
-    fn bio_read(bio: Bio, @ptr mut out: [u8], len: i32) -> i32 = "BIO_read"
-    fn bio_write(bio: Bio, @ptr bytes: [u8], len: i32) -> i32 = "BIO_write"
-    fn bio_pending(bio: Bio) -> u64 = "BIO_ctrl_pending"
-
-    fn last_error() -> u64 = "ERR_get_error"
-    fn clear_errors() = "ERR_clear_error"
+priv fn from_engine(error: tls.Error) -> TlsError {
+    match error {
+        tls.Error.Cert { fault, .. } => TlsError.CertificateRejected { fault },
+        _ => TlsError.Protocol,
+    }
 }
-
-// Values from <openssl/ssl.h>.
-const CTRL_SET_MIN_PROTO_VERSION: i32 = 123
-const CTRL_SET_TLSEXT_HOSTNAME: i32 = 55
-const CTRL_MODE: i32 = 33
-/// Frees a connection's record buffers while it is idle, about 34 KiB.
-const MODE_RELEASE_BUFFERS: i64 = 16i64
-const TLS1_2: i64 = 771i64
-const TLS1_3: i64 = 772i64
-const VERIFY_NONE: i32 = 0
-/// `SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT`; clients ignore the latter.
-const VERIFY_REQUIRED: i32 = 3
-const FILETYPE_PEM: i32 = 1
-const ERROR_WANT_READ: i32 = 2
-const ERROR_ZERO_RETURN: i32 = 6
-const SENT_SHUTDOWN: i32 = 1
-
-/// Most plaintext or ciphertext moved by one OpenSSL call.
-const TLS_CHUNK: u64 = 16_384u64
 
 // ---- context ----
+
+priv linear enum TlsSide {
+    Server { server: tls.TlsServer },
+    Client { client: tls.Client },
+}
 
 /// Loaded certificates and settings, shared by any number of connections and
 /// tasks. Release it with `TlsContext.free`.
 pub struct TlsContext {
-    /// Behind a `Shared` so the context can cross tasks but cannot be copied or
-    /// dropped without being freed.
-    ctx: std.sync.Shared<std.sync.Mutex<SslCtx>>,
-    role: TlsRole,
-    verify_peer: bool,
-    server_name: Option<str>,
+    /// Behind a `Shared` so that tasks can borrow the context.
+    side: std.sync.Shared<std.sync.Mutex<TlsSide>>,
 }
 
-priv fn c_text(text: str) -> std.ffi.CStr needs { std.mem.Arena } fails { TlsError } {
-    try { std.ffi.CStr.from_str(text)? } catch {
-        std.Malformed { .. } => fail TlsError.Config { fault: .BadText },
+priv fn read_pem(path: str, file: TlsFile) -> Vec<u8> needs { std.sys.Fs } fails { TlsError } {
+    try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail TlsError.Load { file },
     }
 }
 
-priv fn load_files(ctx: SslCtx, config: TlsConfig) needs { OpenSsl, std.mem.Arena } fails { TlsError } {
-    // Without this, an encrypted key would prompt for a passphrase on the terminal.
-    OpenSsl.ctx_passphrase(ctx, c_text("")?)
-    if config.ca_file is .Some(path) {
-        if OpenSsl.ctx_load_ca(ctx, c_text(path)?) != 1 {
-            fail TlsError.Load { file: .Ca, code: OpenSsl.last_error() }
-        }
-        if config.role == TlsRole.Server && config.verify_peer {
-            let .Some(names) = OpenSsl.load_ca_names(c_text(path)?) else {
-                fail TlsError.Load { file: .Ca, code: OpenSsl.last_error() }
-            }
-            OpenSsl.ctx_set_ca_names(ctx, names)
-        }
-    } else if config.role == TlsRole.Client && config.verify_peer {
-        if OpenSsl.ctx_default_ca(ctx) != 1 {
-            fail TlsError.Load { file: .Ca, code: OpenSsl.last_error() }
-        }
+priv fn server_side(cert_file: str, key_file: str) -> TlsSide needs { std.sys.Fs } fails { TlsError } {
+    let chain_pem = read_pem(cert_file, .Certificate)?
+    let key_pem = read_pem(key_file, .Key)?
+    defer std.crypto.Wipe.wipe_in_place(mut key_pem)
+    // The chain is checked on its own first, so that an error names its file.
+    try {
+        tls.cfg_validate_chain(tls.cfg_chain_pem(chain_pem.view_of())?)?
+    } catch {
+        _ => fail TlsError.Load { file: .Certificate },
     }
-    if config.cert_file is .Some(path) {
-        if OpenSsl.ctx_use_chain(ctx, c_text(path)?) != 1 {
-            fail TlsError.Load { file: .Certificate, code: OpenSsl.last_error() }
-        }
+    let server = try {
+        let identity = tls.ServerIdentity.from_pem(chain_pem.view_of(), key_pem.view_of(), [])?
+        let identities: Vec<tls.ServerIdentity> = Vec.new_linear()
+        Vec.push_linear(mut identities, move identity)
+        tls.TlsServer.from_config(tls.ServerConfig { identities: move identities, fallback: .Some(0u64) })?
+    } catch {
+        _ => fail TlsError.Load { file: .Key },
     }
-    if config.key_file is .Some(path) {
-        if OpenSsl.ctx_use_key(ctx, c_text(path)?, FILETYPE_PEM) != 1 || OpenSsl.ctx_check_key(ctx) != 1 {
-            fail TlsError.Load { file: .Key, code: OpenSsl.last_error() }
-        }
-    }
+    TlsSide.Server { server: move server }
 }
 
-priv fn configure(ctx: SslCtx, config: TlsConfig) needs { OpenSsl } fails { TlsError } {
-    let min = match config.min_version {
-        .V12 => TLS1_2,
-        .V13 => TLS1_3,
+priv fn client_side(server_name: str, ca_file: Option<str>) -> TlsSide
+    needs { std.sys.Fs, std.sys.TlsRoots }
+    fails { TlsError }
+{
+    let name = try { tls.ServerName.parse(server_name)? } catch {
+        _ => fail TlsError.Config { fault: .BadText },
     }
-    if OpenSsl.ctx_ctrl(ctx, CTRL_SET_MIN_PROTO_VERSION, min, 0u64) != 1i64 {
-        fail TlsError.Protocol { code: OpenSsl.last_error() }
+    let roots = if ca_file is .Some(path) {
+        let pem = read_pem(path, .Ca)?
+        try { tls.TrustStore.from_pem(pem.view_of())? } catch {
+            _ => fail TlsError.Load { file: .Ca },
+        }
+    } else {
+        try { tls.TrustStore.system()? } catch {
+            _ => fail TlsError.Load { file: .Ca },
+        }
     }
-    // Returns the modes now set, so there is nothing to check.
-    let _modes = OpenSsl.ctx_ctrl(ctx, CTRL_MODE, MODE_RELEASE_BUFFERS, 0u64)
-    OpenSsl.ctx_set_verify(ctx, if config.verify_peer { VERIFY_REQUIRED } else { VERIFY_NONE }, 0u64)
-    // A server that verifies clients must name its sessions, or resuming fails.
-    if OpenSsl.ctx_session_id(ctx, std.bytes.of_str("blood-mqtt").view_of()) != 1 {
-        fail TlsError.Protocol { code: OpenSsl.last_error() }
-    }
-    provide { std.mem.Arena } { load_files(ctx, config)? }
+    if roots.len() == 0u64 { fail TlsError.Load { file: .Ca } }
+    TlsSide.Client { client: tls.Client.from_config(tls.ClientConfig { server_name: move name, roots: move roots }) }
 }
 
 /// Validates `config` and reads its files.
-pub fn TlsContext.new(config: TlsConfig) -> TlsContext needs { OpenSsl } fails { TlsError } {
+pub fn TlsContext.new(config: TlsConfig) -> TlsContext needs { std.sys.Fs, std.sys.TlsRoots } fails { TlsError } {
     config.validate()?
-    OpenSsl.clear_errors()
-    let found = match config.role {
-        .Client => OpenSsl.client_method(),
-        .Server => OpenSsl.server_method(),
+    let side = match config.role {
+        .Server => {
+            let cert: str = config.cert_file.clone() ?? ""
+            let key: str = config.key_file.clone() ?? ""
+            server_side(cert, key)?
+        }
+        .Client => {
+            let name: str = config.server_name.clone() ?? ""
+            client_side(name, config.ca_file)?
+        }
     }
-    let .Some(method) = found else { fail TlsError.OutOfMemory }
-    let .Some(ctx) = OpenSsl.ctx_new(method) else { fail TlsError.OutOfMemory }
-    errdefer OpenSsl.ctx_free(ctx)
-    configure(ctx, config)?
-    TlsContext {
-        ctx: std.sync.Shared.new_mutex<SslCtx>(ctx),
-        role: config.role,
-        verify_peer: config.verify_peer,
-        server_name: config.server_name.clone(),
-    }
+    TlsContext { side: std.sync.Shared.new_mutex<TlsSide>(move side) }
 }
 
 /// Connections already opened from `context` stay valid.
-pub fn TlsContext.free(move context: TlsContext) needs { OpenSsl } {
-    let TlsContext { ctx, .. } = move context
-    std.sync.Shared.with_mutex<SslCtx, ()>(ctx, |mut raw: SslCtx| { OpenSsl.ctx_free(raw) })
-    std.sync.Shared.release_mutex(move ctx)
+pub fn TlsContext.free(move context: TlsContext) {
+    let TlsContext { side } = move context
+    std.sync.Shared.release_with<std.sync.Mutex<TlsSide>>(move side, |move m: std.sync.Mutex<TlsSide>| {
+        match move std.sync.Mutex.into_inner(move m) {
+            .Server { server } => server.close(),
+            .Client { client } => client.close(),
+        }
+    })
 }
 
 // ---- engine ----
 
-/// The OpenSSL objects of one connection. `ssl` owns both buffers.
-@derive(Copy)
-struct TlsHandles {
-    ssl: Ssl,
-    /// Ciphertext from the peer, waiting for OpenSSL.
-    rbio: Bio,
-    /// Ciphertext from OpenSSL, waiting to be sent.
-    wbio: Bio,
+priv linear enum TlsState {
+    ClientShake { hs: tls.TlsHandshake },
+    ServerShake { hs: tls.ServerHandshake },
+    Open { session: tls.Session },
+    /// The handshake failed: there is nothing left to wipe.
+    Dead,
+}
+
+/// The state of one connection and the ciphertext around it.
+priv struct TlsCore {
+    state: TlsState,
+    /// Ciphertext from the peer, not yet opened.
+    rx: std.bytes.Bytes,
+    /// Ciphertext for the peer, not yet drained.
+    tx: std.bytes.Bytes,
+    /// Plaintext opened and not yet read.
+    plain: std.bytes.Bytes,
+    /// We have sent `close_notify`, which also ends reading.
+    closed: bool,
 }
 
 /// One end of a TLS connection, with no socket: the caller moves ciphertext
 /// with `feed` and `drain`.
-pub linear struct TlsEngine { handles: TlsHandles }
+pub linear struct TlsEngine { core: std.sync.Shared<std.sync.Mutex<TlsCore>> }
 
 @derive(Copy, Eq, Show)
 pub enum TlsStep {
@@ -337,174 +250,244 @@ pub enum TlsRead {
     Closed,
 }
 
-priv fn new_bio() -> Option<Bio> needs { OpenSsl } {
-    let .Some(method) = OpenSsl.bio_mem() else { return .None }
-    OpenSsl.bio_new(method)
+priv fn seed() -> [u8; 32] needs { std.sys.Random } fails { TlsError } {
+    let drawn = try { std.sys.Random.bytes(32u64)? } catch {
+        std.os.Errno { .. } => fail TlsError.Entropy,
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = drawn[i] }
+    std.crypto.Wipe.wipe_in_place(mut drawn)
+    out
 }
 
-priv fn expect_name(ssl: Ssl, name: str) needs { OpenSsl, std.mem.Arena } fails { TlsError } {
-    let .Some(param) = OpenSsl.verify_param(ssl) else { fail TlsError.OutOfMemory }
-    // An IP address is matched against the certificate's IPs and sends no SNI.
-    if OpenSsl.param_ip(param, c_text(name)?) == 1 { return }
-    OpenSsl.clear_errors()
-    if OpenSsl.param_host(param, std.bytes.of_str(name).view_of()) != 1 {
-        fail TlsError.Protocol { code: OpenSsl.last_error() }
-    }
-    if OpenSsl.ssl_ctrl_name(ssl, CTRL_SET_TLSEXT_HOSTNAME, 0i64, c_text(name)?) != 1i64 {
-        fail TlsError.Protocol { code: OpenSsl.last_error() }
-    }
-}
-
-pub fn TlsContext.engine(context: TlsContext) -> TlsEngine needs { OpenSsl } fails { TlsError } {
-    OpenSsl.clear_errors()
-    let found = std.sync.Shared.with_mutex<SslCtx, Option<Ssl>>(context.ctx, |mut raw: SslCtx| {
-        OpenSsl.ssl_new(raw)
+priv fn new_core(context: TlsContext) -> TlsCore
+    needs { std.sys.Random, std.sys.Clock }
+    fails { TlsError }
+{
+    let random = seed()?
+    let now = std.sys.Clock.wall()
+    let state = std.sync.Shared.with_mutex<TlsSide, TlsState>(context.side, |mut side: TlsSide| {
+        match side {
+            .Server { server } => TlsState.ServerShake { hs: server.handshake(random) },
+            .Client { client } => TlsState.ClientShake { hs: client.handshake(random, now) },
+        }
     })
-    let .Some(ssl) = found else { fail TlsError.OutOfMemory }
-    errdefer OpenSsl.ssl_free(ssl)
-    // Until `set_bio`, a failure here leaks at most one empty buffer.
-    let .Some(rbio) = new_bio() else { fail TlsError.OutOfMemory }
-    let .Some(wbio) = new_bio() else { fail TlsError.OutOfMemory }
-    OpenSsl.set_bio(ssl, rbio, wbio)
-    match context.role {
-        .Server => OpenSsl.set_accept_state(ssl),
-        .Client => {
-            OpenSsl.set_connect_state(ssl)
-            if context.server_name is .Some(name) {
-                provide { std.mem.Arena } { expect_name(ssl, name)? }
+    TlsCore {
+        state: move state,
+        rx: std.bytes.Bytes.new(),
+        tx: std.bytes.Bytes.new(),
+        plain: std.bytes.Bytes.new(),
+        closed: false,
+    }
+}
+
+pub fn TlsContext.engine(context: TlsContext) -> TlsEngine
+    needs { std.sys.Random, std.sys.Clock }
+    fails { TlsError }
+{
+    TlsEngine { core: std.sync.Shared.new_mutex<TlsCore>(new_core(context)?) }
+}
+
+/// Stores `next` where `TlsState.Dead` was left by the caller taking the state.
+priv fn TlsCore.put(mut core: TlsCore, move next: TlsState) {
+    free_state(std.mem.replace<TlsState>(mut core.state, move next))
+}
+
+priv fn TlsCore.step(mut core: TlsCore) -> TlsStep fails { TlsError } {
+    let taken = std.mem.replace<TlsState>(mut core.state, TlsState.Dead)
+    match move taken {
+        .ClientShake { hs } => {
+            let progress = try { hs.step(mut core.rx, mut core.tx)? } catch {
+                e => fail from_engine(e),
+            }
+            match move progress {
+                .NeedMore { hs: waiting } => {
+                    core.put(TlsState.ClientShake { hs: move waiting })
+                    .NeedsInput
+                }
+                .Established { session, peer } => {
+                    core.put(TlsState.Open { session: move session })
+                    .Done
+                }
             }
         }
-    }
-    TlsEngine { handles: TlsHandles { ssl, rbio, wbio } }
-}
-
-priv fn TlsHandles.step(h: TlsHandles) -> TlsStep needs { OpenSsl } fails { TlsError } {
-    OpenSsl.clear_errors()
-    let result = OpenSsl.do_handshake(h.ssl)
-    if result == 1 { return .Done }
-    if OpenSsl.get_error(h.ssl, result) == ERROR_WANT_READ { return .NeedsInput }
-    let verdict = OpenSsl.verify_result(h.ssl)
-    if verdict != 0i64 { fail TlsError.CertificateRejected { code: verdict } }
-    fail TlsError.Protocol { code: OpenSsl.last_error() }
-}
-
-priv fn TlsHandles.feed(h: TlsHandles, bytes: [u8]) needs { OpenSsl } fails { TlsError } {
-    let at: u64 = 0u64
-    while at < bytes.len() {
-        let end = std.num.min(at + TLS_CHUNK, bytes.len())
-        let wrote = OpenSsl.bio_write(h.rbio, bytes[at..end], (end - at).to_i32())
-        if wrote <= 0 { fail TlsError.OutOfMemory }
-        at = at + wrote.to_u64()
-    }
-}
-
-/// Moves all ciphertext OpenSSL has ready onto `out`.
-priv fn TlsHandles.drain(h: TlsHandles, mut out: std.bytes.Bytes) needs { OpenSsl } {
-    loop {
-        let size = std.num.min(OpenSsl.bio_pending(h.wbio), TLS_CHUNK)
-        if size == 0u64 { break }
-        // Read straight into the end of `out`: no buffer of our own, no copy.
-        let at = out.len()
-        out.resize(at + size, 0u8)
-        let count = OpenSsl.bio_read(h.wbio, mut out.slice_mut(at, at + size), size.to_i32())
-        if count <= 0 {
-            out.truncate(at)
-            break
+        .ServerShake { hs } => {
+            let progress = try { hs.step(mut core.rx, mut core.tx)? } catch {
+                e => fail from_engine(e),
+            }
+            match move progress {
+                .NeedMore { hs: waiting } => {
+                    core.put(TlsState.ServerShake { hs: move waiting })
+                    .NeedsInput
+                }
+                .Established { session, peer } => {
+                    core.put(TlsState.Open { session: move session })
+                    .Done
+                }
+            }
         }
-        out.truncate(at + count.to_u64())
+        .Open { session } => {
+            core.put(TlsState.Open { session: move session })
+            .Done
+        }
+        .Dead => fail TlsError.Protocol,
+    }
+}
+
+/// Opens at most one record from `rx`. `.None` when no handshake has finished.
+priv fn TlsCore.open_record(mut core: TlsCore, mut into: std.bytes.Bytes) -> Option<tls.Opened> fails { TlsError } {
+    let taken = std.mem.replace<TlsState>(mut core.state, TlsState.Dead)
+    match move taken {
+        .Open { session } => {
+            let opened = try session.open(mut core.rx, mut into, mut core.tx)
+            core.put(TlsState.Open { session: move session })
+            match move opened {
+                .Ok(what) => .Some(what),
+                .Err(error) => fail from_engine(error),
+            }
+        }
+        other => {
+            core.put(move other)
+            .None
+        }
     }
 }
 
 /// Encrypts all of `bytes`; the handshake must be done.
-priv fn TlsHandles.write(h: TlsHandles, bytes: [u8]) needs { OpenSsl } fails { TlsError } {
-    let at: u64 = 0u64
-    while at < bytes.len() {
-        let end = std.num.min(at + TLS_CHUNK, bytes.len())
-        OpenSsl.clear_errors()
-        let wrote = OpenSsl.ssl_write(h.ssl, bytes[at..end], (end - at).to_i32())
-        if wrote <= 0 { fail TlsError.Protocol { code: OpenSsl.last_error() } }
-        at = at + wrote.to_u64()
+priv fn TlsCore.write(mut core: TlsCore, bytes: [u8]) fails { TlsError } {
+    let taken = std.mem.replace<TlsState>(mut core.state, TlsState.Dead)
+    match move taken {
+        .Open { session } => {
+            core.tx.reserve(tls.sealed_len(bytes.len()))
+            let sealed = session.seal(bytes, mut core.tx)
+            core.put(TlsState.Open { session: move session })
+            if sealed is .Err(error) { fail from_engine(error) }
+        }
+        other => {
+            core.put(move other)
+            fail TlsError.Protocol
+        }
     }
 }
 
-priv fn TlsHandles.read(h: TlsHandles, mut into: std.bytes.Bytes, max_bytes: u64) -> TlsRead
-    needs { OpenSsl }
-    fails { TlsError }
-{
-    // Plaintext is never longer than what carries it, so `into` grows by what
-    // can arrive and not by a whole chunk. A record OpenSSL already holds part
-    // of may be longer: the rest is then pending, for the next call.
-    let ready = OpenSsl.bio_pending(h.rbio) + OpenSsl.ssl_pending(h.ssl).to_u64()
-    let size = std.num.max(std.num.min(std.num.min(max_bytes, TLS_CHUNK), ready), 1u64)
-    let at = into.len()
-    into.resize(at + size, 0u8)
-    OpenSsl.clear_errors()
-    let count = OpenSsl.ssl_read(h.ssl, mut into.slice_mut(at, at + size), size.to_i32())
-    if count > 0 {
-        into.truncate(at + count.to_u64())
-        return .Data { count: count.to_u64() }
+/// Queues `close_notify`, once. It retires both directions' keys.
+priv fn TlsCore.close_notify(mut core: TlsCore) {
+    if core.closed { return }
+    let taken = std.mem.replace<TlsState>(mut core.state, TlsState.Dead)
+    match move taken {
+        .Open { session } => {
+            session.close_notify_in_place(mut core.tx)
+            core.put(TlsState.Open { session: move session })
+            core.closed = true
+        }
+        other => core.put(move other),
     }
-    into.truncate(at)
-    let reason = OpenSsl.get_error(h.ssl, count)
-    if reason == ERROR_WANT_READ { return .NeedsInput }
-    if reason == ERROR_ZERO_RETURN { return .Closed }
-    fail TlsError.Protocol { code: OpenSsl.last_error() }
 }
 
-/// Whether we have sent `close_notify`.
-priv fn TlsHandles.is_closed(h: TlsHandles) -> bool needs { OpenSsl } {
-    OpenSsl.shutdown_state(h.ssl) % 2 == SENT_SHUTDOWN
+priv fn TlsCore.feed(mut core: TlsCore, bytes: [u8]) {
+    // After our `close_notify` there are no keys to open anything with.
+    if !core.closed { core.rx.push_bytes(bytes) }
 }
 
-/// Queues `close_notify`; reading still works afterwards.
-priv fn TlsHandles.close_notify(h: TlsHandles) needs { OpenSsl } {
-    if h.is_closed() { return }
-    OpenSsl.clear_errors()
-    let _result = OpenSsl.ssl_shutdown(h.ssl)
+/// Moves all ciphertext ready to be sent onto `out`.
+priv fn TlsCore.drain(mut core: TlsCore, mut out: std.bytes.Bytes) {
+    out.push_bytes(core.tx.view_of())
+    // An idle connection holds no buffer.
+    core.tx = std.bytes.Bytes.new()
 }
 
-pub fn TlsEngine.handshake(engine: TlsEngine) -> TlsStep needs { OpenSsl } fails { TlsError } {
-    engine.handles.step()?
+priv fn TlsCore.read(mut core: TlsCore, mut into: std.bytes.Bytes, max_bytes: u64) -> TlsRead fails { TlsError } {
+    loop {
+        if !core.plain.is_empty() {
+            let count = std.num.min(max_bytes, core.plain.len())
+            into.push_bytes(core.plain.view_of()[0u64..count])
+            core.plain.consume(count)
+            if core.plain.is_empty() { core.plain = std.bytes.Bytes.new() }
+            return .Data { count }
+        }
+        if core.closed { return .NeedsInput }
+        let plain = std.mem.replace<std.bytes.Bytes>(mut core.plain, std.bytes.Bytes.new())
+        let opened = try core.open_record(mut plain)
+        core.plain = move plain
+        let opened = match move opened {
+            .Ok(what) => what,
+            .Err(error) => fail error,
+        }
+        let .Some(what) = opened else { return .NeedsInput }
+        match what {
+            tls.Opened.NeedMore => {
+                if core.rx.is_empty() { core.rx = std.bytes.Bytes.new() }
+                return .NeedsInput
+            }
+            tls.Opened.PeerClosed => return .Closed,
+            tls.Opened.Data | tls.Opened.Handled => {}
+        }
+    }
+}
+
+/// Wipes whatever keys `state` holds.
+priv fn free_state(move state: TlsState) {
+    match move state {
+        .ClientShake { hs } => { let _at = hs.abort() }
+        .ServerShake { hs } => { let _at = hs.abort() }
+        .Open { session } => {
+            session.mark_failed()
+            session.abort()
+        }
+        .Dead => {}
+    }
+}
+
+priv fn free_core(move core: TlsCore) {
+    let TlsCore { state, .. } = move core
+    free_state(move state)
+}
+
+pub fn TlsEngine.handshake(engine: TlsEngine) -> TlsStep fails { TlsError } {
+    std.sync.Shared.with_mutex<TlsCore, TlsStep>(engine.core, |mut c: TlsCore| { c.step()? })
 }
 
 /// Takes ciphertext received from the peer.
-pub fn TlsEngine.feed(engine: TlsEngine, bytes: [u8]) needs { OpenSsl } fails { TlsError } {
-    engine.handles.feed(bytes)?
+pub fn TlsEngine.feed(engine: TlsEngine, bytes: [u8]) {
+    std.sync.Shared.with_mutex<TlsCore, ()>(engine.core, |mut c: TlsCore| { c.feed(bytes) })
 }
 
 /// Appends the ciphertext to send to the peer.
-pub fn TlsEngine.drain(engine: TlsEngine, mut out: std.bytes.Bytes) needs { OpenSsl } {
-    engine.handles.drain(mut out)
+pub fn TlsEngine.drain(engine: TlsEngine, mut out: std.bytes.Bytes) {
+    std.sync.Shared.with_mutex<TlsCore, ()>(engine.core, |mut c: TlsCore| { c.drain(mut out) })
 }
 
-pub fn TlsEngine.write(engine: TlsEngine, bytes: [u8]) needs { OpenSsl } fails { TlsError } {
-    engine.handles.write(bytes)?
+pub fn TlsEngine.write(engine: TlsEngine, bytes: [u8]) fails { TlsError } {
+    std.sync.Shared.with_mutex<TlsCore, ()>(engine.core, |mut c: TlsCore| { c.write(bytes)? })
 }
 
 /// Appends at most `max_bytes` (greater than 0) of plaintext to `into`.
 pub fn TlsEngine.read(engine: TlsEngine, mut into: std.bytes.Bytes, max_bytes: u64) -> TlsRead
-    needs { OpenSsl }
     fails { TlsError }
 {
-    engine.handles.read(mut into, max_bytes)?
+    std.sync.Shared.with_mutex<TlsCore, TlsRead>(engine.core, |mut c: TlsCore| { c.read(mut into, max_bytes)? })
 }
 
-pub fn TlsEngine.close_notify(engine: TlsEngine) needs { OpenSsl } {
-    engine.handles.close_notify()
+/// Queues `close_notify`. Nothing the peer sends afterwards can be read.
+pub fn TlsEngine.close_notify(engine: TlsEngine) {
+    std.sync.Shared.with_mutex<TlsCore, ()>(engine.core, |mut c: TlsCore| { c.close_notify() })
 }
 
-pub fn TlsEngine.free(move engine: TlsEngine) needs { OpenSsl } {
-    let TlsEngine { handles } = move engine
-    OpenSsl.ssl_free(handles.ssl)
+pub fn TlsEngine.free(move engine: TlsEngine) {
+    let TlsEngine { core } = move engine
+    release_core(move core)
 }
 
 // ---- connection ----
 
+/// Most ciphertext one `recv` asks the socket for.
+const TLS_CHUNK: u64 = 16_384u64
+
 /// A connected socket with its TLS state, past the handshake.
 pub struct TlsConn {
     fd: std.os.Fd,
-    /// Held only for OpenSSL calls, never while waiting on the socket.
-    engine: std.sync.Shared<std.sync.Mutex<TlsHandles>>,
+    /// Held only for TLS work, never while waiting on the socket.
+    engine: std.sync.Shared<std.sync.Mutex<TlsCore>>,
     /// Held from draining ciphertext until it is sent, so records stay in
     /// order. Take it before `engine`, never after.
     writer: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
@@ -527,13 +510,13 @@ priv fn recv_cipher(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 needs { std
     }
 }
 
-priv fn shake(fd: std.os.Fd, h: TlsHandles) needs { OpenSsl, std.sys.Net } fails { TlsError } {
+priv fn shake(fd: std.os.Fd, core: std.sync.Shared<std.sync.Mutex<TlsCore>>) needs { std.sys.Net } fails { TlsError } {
     let out = std.bytes.Bytes.new()
     let input = std.bytes.Bytes.new()
     loop {
         out.clear()
-        let step = try h.step()
-        h.drain(mut out)
+        let step = std.sync.Shared.with_mutex<TlsCore, Result<TlsStep, TlsError>>(core, |mut c: TlsCore| { try c.step() })
+        std.sync.Shared.with_mutex<TlsCore, ()>(core, |mut c: TlsCore| { c.drain(mut out) })
         match step {
             .Ok(.Done) => {
                 send_cipher(fd, out)?
@@ -547,7 +530,7 @@ priv fn shake(fd: std.os.Fd, h: TlsHandles) needs { OpenSsl, std.sys.Net } fails
                     true
                 } catch {
                     TlsError.Config { .. } | TlsError.Load { .. } | TlsError.CertificateRejected { .. }
-                    | TlsError.Protocol { .. } | TlsError.Socket { .. } | TlsError.OutOfMemory => false,
+                    | TlsError.Protocol | TlsError.Socket { .. } | TlsError.Entropy => false,
                 }
                 fail error
             }
@@ -556,37 +539,40 @@ priv fn shake(fd: std.os.Fd, h: TlsHandles) needs { OpenSsl, std.sys.Net } fails
         if recv_cipher(fd, mut input)? == 0u64 {
             fail TlsError.Socket { kind: .UnexpectedEof }
         }
-        h.feed(input.view_of())?
+        std.sync.Shared.with_mutex<TlsCore, ()>(core, |mut c: TlsCore| { c.feed(input.view_of()) })
     }
+}
+
+priv fn release_core(move core: std.sync.Shared<std.sync.Mutex<TlsCore>>) {
+    std.sync.Shared.release_with<std.sync.Mutex<TlsCore>>(move core, |move m: std.sync.Mutex<TlsCore>| {
+        free_core(std.sync.Mutex.into_inner(move m))
+    })
 }
 
 /// Runs the handshake on `fd`, a connected stream socket, which is closed if it
 /// fails. It waits for the peer without limit; wrap it in
 /// `std.tasks.with_timeout` for an untrusted one.
-///
-/// A TLS 1.3 client can finish before the server has checked its certificate;
-/// a refusal then shows up on the first `recv`.
 pub fn TlsConn.open(move fd: std.os.Fd, context: TlsContext) -> TlsConn
-    needs { OpenSsl, std.sys.Net }
+    needs { std.sys.Net, std.sys.Random, std.sys.Clock }
     fails { TlsError }
 {
-    let made = try context.engine()
+    let made = try new_core(context)
     match move made {
         .Err(error) => {
             std.sys.Net.close_quiet(move fd)
             fail error
         }
-        .Ok(engine) => {
-            let TlsEngine { handles } = move engine
-            let shaken = try shake(fd, handles)
+        .Ok(state) => {
+            let core = std.sync.Shared.new_mutex<TlsCore>(move state)
+            let shaken = try shake(fd, core)
             if shaken is .Err(error) {
-                OpenSsl.ssl_free(handles.ssl)
+                release_core(move core)
                 std.sys.Net.close_quiet(move fd)
                 fail error
             }
             TlsConn {
                 fd: move fd,
-                engine: std.sync.Shared.new_mutex<TlsHandles>(handles),
+                engine: move core,
                 writer: std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new()),
                 reader: std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new()),
             }
@@ -602,20 +588,28 @@ priv fn from_tls(error: TlsError) -> TransportError {
     }
 }
 
-/// Sends whatever OpenSSL has ready.
-priv fn TlsConn.flush(conn: TlsConn) needs { OpenSsl, std.sys.Net } fails { TlsError } {
+priv fn TlsConn.drain(conn: TlsConn, mut out: std.bytes.Bytes) {
+    std.sync.Shared.with_mutex<TlsCore, ()>(conn.engine, |mut c: TlsCore| { c.drain(mut out) })
+}
+
+priv fn TlsConn.is_closed(conn: TlsConn) -> bool {
+    std.sync.Shared.with_mutex<TlsCore, bool>(conn.engine, |mut c: TlsCore| { c.closed })
+}
+
+/// Sends whatever ciphertext is ready.
+priv fn TlsConn.flush(conn: TlsConn) needs { std.sys.Net } fails { TlsError } {
     std.sync.Shared.with_mutex<std.bytes.Bytes, ()>(conn.writer, |mut out: std.bytes.Bytes| {
         out.clear()
-        std.sync.Shared.with_mutex<TlsHandles, ()>(conn.engine, |mut h: TlsHandles| { h.drain(mut out) })
+        conn.drain(mut out)
         send_cipher(conn.fd, out)?
     })
 }
 
-priv fn TlsConn.send(conn: TlsConn, bytes: [u8]) needs { OpenSsl, std.sys.Net } fails { TransportError } {
+priv fn TlsConn.send(conn: TlsConn, bytes: [u8]) needs { std.sys.Net } fails { TransportError } {
     let closed = try {
-        std.sync.Shared.with_mutex<TlsHandles, bool>(conn.engine, |mut h: TlsHandles| {
-            if h.is_closed() { return true }
-            h.write(bytes)?
+        std.sync.Shared.with_mutex<TlsCore, bool>(conn.engine, |mut c: TlsCore| {
+            if c.closed { return true }
+            c.write(bytes)?
             false
         })
     } catch {
@@ -629,39 +623,41 @@ priv fn TlsConn.send(conn: TlsConn, bytes: [u8]) needs { OpenSsl, std.sys.Net } 
 
 /// Only one task may be in here at a time (`send` may run alongside).
 priv fn TlsConn.pull(conn: TlsConn, mut into: std.bytes.Bytes, max_bytes: u64) -> Option<u64>
-    needs { OpenSsl, std.sys.Net }
+    needs { std.sys.Net }
     fails { TlsError }
 {
     loop {
         let waiting: bool = false
-        let got = std.sync.Shared.with_mutex<TlsHandles, TlsRead>(conn.engine, |mut h: TlsHandles| {
-            let got = h.read(mut into, max_bytes)?
-            waiting = OpenSsl.bio_pending(h.wbio) > 0u64
+        let got = std.sync.Shared.with_mutex<TlsCore, TlsRead>(conn.engine, |mut c: TlsCore| {
+            let got = c.read(mut into, max_bytes)?
+            waiting = !c.tx.is_empty()
             got
         })
-        // Reading can make OpenSSL answer, for example to a key update.
+        // Reading can queue an answer, for example to a key update.
         if waiting { conn.flush()? }
         match got {
             .Data { count } => return .Some(count),
             .Closed => return .Some(0u64),
+            // After our own `close_notify`, `feed` discards what arrives: this
+            // only waits for the peer to end its side.
             .NeedsInput => {
                 let count = std.sync.Shared.with_mutex<std.bytes.Bytes, u64>(conn.reader, |mut input: std.bytes.Bytes| {
                     input.clear()
                     let count = recv_cipher(conn.fd, mut input)?
-                    std.sync.Shared.with_mutex<TlsHandles, ()>(conn.engine, |mut h: TlsHandles| {
-                        h.feed(input.view_of())?
+                    std.sync.Shared.with_mutex<TlsCore, ()>(conn.engine, |mut c: TlsCore| {
+                        c.feed(input.view_of())
                     })
                     count
                 })
                 // The socket closed without `close_notify`: data may be missing.
-                if count == 0u64 { return .None }
+                if count == 0u64 { return if conn.is_closed() { .Some(0u64) } else { .None } }
             }
         }
     }
 }
 
 priv fn TlsConn.recv(conn: TlsConn, mut into: std.bytes.Bytes, max_bytes: u64) -> u64
-    needs { OpenSsl, std.sys.Net }
+    needs { std.sys.Net }
     fails { TransportError }
 {
     let got = try { conn.pull(mut into, max_bytes)? } catch {
@@ -671,9 +667,14 @@ priv fn TlsConn.recv(conn: TlsConn, mut into: std.bytes.Bytes, max_bytes: u64) -
     count
 }
 
-/// Sends `close_notify`, then ends our side of the socket.
-priv fn TlsConn.shutdown(conn: TlsConn) needs { OpenSsl, std.sys.Net } fails { TransportError } {
-    std.sync.Shared.with_mutex<TlsHandles, ()>(conn.engine, |mut h: TlsHandles| { h.close_notify() })
+priv fn TlsConn.close_notify(conn: TlsConn) {
+    std.sync.Shared.with_mutex<TlsCore, ()>(conn.engine, |mut c: TlsCore| { c.close_notify() })
+}
+
+/// Sends `close_notify`, then ends our side of the socket. `pkg/tls` has no
+/// half-close: nothing more can be received afterwards.
+priv fn TlsConn.shutdown(conn: TlsConn) needs { std.sys.Net } fails { TransportError } {
+    conn.close_notify()
     try { conn.flush()? } catch {
         e => fail from_tls(e),
     }
@@ -683,27 +684,26 @@ priv fn TlsConn.shutdown(conn: TlsConn) needs { OpenSsl, std.sys.Net } fails { T
 }
 
 /// Closes the socket, saying `close_notify` first if that needs no waiting.
-pub fn TlsConn.close(move conn: TlsConn) needs { OpenSsl, std.sys.Net } {
+pub fn TlsConn.close(move conn: TlsConn) needs { std.sys.Net } {
     let _said_goodbye = try {
         std.sys.Net.set_nonblocking(conn.fd, true)?
-        std.sync.Shared.with_mutex<TlsHandles, ()>(conn.engine, |mut h: TlsHandles| { h.close_notify() })
+        conn.close_notify()
         conn.flush()?
         true
     } catch {
         std.sys.IoError { .. } |
         TlsError.Config { .. } | TlsError.Load { .. } | TlsError.CertificateRejected { .. }
-        | TlsError.Protocol { .. } | TlsError.Socket { .. } | TlsError.OutOfMemory => false,
+        | TlsError.Protocol | TlsError.Socket { .. } | TlsError.Entropy => false,
     }
     let TlsConn { fd, engine, writer, reader } = move conn
-    std.sync.Shared.with_mutex<TlsHandles, ()>(engine, |mut h: TlsHandles| { OpenSsl.ssl_free(h.ssl) })
-    std.sync.Shared.release_mutex(move engine)
+    release_core(move engine)
     std.sync.Shared.release_mutex(move writer)
     std.sync.Shared.release_mutex(move reader)
     std.sys.Net.close_quiet(move fd)
 }
 
 /// `Transport` over `conn`, which is closed when the `provide` block ends.
-pub layer TlsTransport(move conn: TlsConn): Transport needs { OpenSsl, std.sys.Net } {
+pub layer TlsTransport(move conn: TlsConn): Transport needs { std.sys.Net } {
     defer TlsConn.close(move conn)
 
     fn send(bytes: [u8]) fails { TransportError } {

@@ -138,7 +138,7 @@ fn meshed_broker(node: str) -> Broker needs { std.sys.Clock } {
 
 @timeout(ms: 60000)
 test "cluster: publishes reach subscribers on every node once, and only they are asked for" {
-    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, blood_mqtt.transport.OpenSsl } {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
         let a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move a)
         let b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
@@ -287,7 +287,7 @@ test "cluster: the latest retained message wins, and so does a later deletion" {
 
 @timeout(ms: 60000)
 test "cluster: one seed finds the mesh, and retained messages reach every node" {
-    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, blood_mqtt.transport.OpenSsl } {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
         let a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move a)
         let b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
@@ -366,7 +366,7 @@ test "cluster: one seed finds the mesh, and retained messages reach every node" 
 
 /// A certificate for 127.0.0.1 in `dir/peer.crt` and `.key`, signed by itself.
 fn make_peer_cert(dir: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
-    let args = "req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=peer -addext subjectAltName=IP:127.0.0.1 -keyout $dir/peer.key -out $dir/peer.crt"
+    let args = "req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=peer -addext subjectAltName=IP:127.0.0.1 -addext basicConstraints=critical,CA:FALSE -keyout $dir/peer.key -out $dir/peer.crt"
     let command = std.sys.command("openssl")
     for arg in args.split(" ") { command.args.push(arg.clone()) }
     let _output = std.sys.Process.run(command)?
@@ -375,20 +375,16 @@ fn make_peer_cert(dir: str) needs { std.sys.Process } fails { std.sys.IoError, s
 /// A TLS listener's mesh: it lists `seeds` and trusts the certificate in `dir`.
 fn tls_mesh(node: str, port: u16, seeds: [u16], dir: str) -> Mesh {
     let mesh = mesh_of(node, port, seeds)
-    // Both sides ask for a certificate, as with `--tls-ca`.
-    mesh.tls = .Some(PeerTls {
-        ca_file: .Some("$dir/peer.crt"), cert_file: .Some("$dir/peer.crt"), key_file: .Some("$dir/peer.key"),
-    })
+    // As with `--peer-ca`.
+    mesh.tls = .Some(PeerTls { ca_file: .Some("$dir/peer.crt") })
     mesh
 }
 
 fn server_context(dir: str) -> Vec<blood_mqtt.transport.TlsContext>
-    needs { blood_mqtt.transport.OpenSsl }
+    needs { std.sys.Fs, std.sys.TlsRoots }
     fails { blood_mqtt.transport.TlsError }
 {
     let config = blood_mqtt.transport.TlsConfig.server("$dir/peer.crt", "$dir/peer.key")
-    config.ca_file = .Some("$dir/peer.crt")
-    config.verify_peer = true
     let contexts: Vec<blood_mqtt.transport.TlsContext> = Vec.new_linear()
     errdefer Vec.drain_with(move contexts) { move context => blood_mqtt.transport.TlsContext.free(move context) }
     Vec.push_linear(mut contexts, blood_mqtt.transport.TlsContext.new(config)?)
@@ -396,8 +392,8 @@ fn server_context(dir: str) -> Vec<blood_mqtt.transport.TlsContext>
 }
 
 @timeout(ms: 60000)
-test "cluster: links over TLS with client certificates carry publishes" {
-    provide { std.sys.Host, std.tasks.PoolTasks, blood_mqtt.transport.OpenSsl, blood_mqtt.broker.Sockets } {
+test "cluster: links over TLS carry publishes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, blood_mqtt.broker.Sockets } {
         let dir = "/tmp/blood-mqtt-cluster-tls-${std.perf.now_ns()}"
         std.sys.Fs.make_dir_all(dir)?
         make_peer_cert(dir)?

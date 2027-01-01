@@ -71,7 +71,7 @@ fn PerAddress.release(mut t: PerAddress, address: str) {
 }
 
 /// One connection. Its socket and channel are at the same place in
-/// `Loop.sockets` and `Loop.outboxes`.
+/// `Loop.sockets`, `Loop.outboxes` and `Loop.lent`.
 struct Client {
     /// Its token in the queue.
     id: u64,
@@ -124,7 +124,10 @@ linear struct Loop {
     /// `Client.id` to its place in `clients`.
     at: std.Map<u64, u64>,
     sockets: Vec<std.os.Fd>,
-    outboxes: Vec<std.sync.Channel<Vec<u8>>>,
+    outboxes: Vec<std.sync.Channel<Chunk>>,
+    /// A shared buffer each connection is to send from once `out` has gone, so
+    /// that a large fan-out is not copied for every subscriber.
+    lent: Vec<Option<std.sync.Shared<std.bytes.Bytes>>>,
     /// The TLS engine of each connection that speaks TLS.
     engines: Vec<Option<blood_mqtt.transport.TlsEngine>>,
     /// MQTT bytes on their way through the TLS or WebSocket layer.
@@ -273,7 +276,8 @@ fn accept_clients(
             continue
         }
         Vec.push_linear(mut l.sockets, move socket)
-        Vec.push_linear(mut l.outboxes, std.sync.Channel.new<Vec<u8>>(outbox_capacity(options.queue)))
+        Vec.push_linear(mut l.outboxes, std.sync.Channel.new<Chunk>(outbox_capacity(options.queue)))
+        Vec.push_linear(mut l.lent, Option.None)
         Vec.push_linear(mut l.engines, move engine)
         l.at.insert(l.last_id, l.clients.len())
         l.clients.push(Client {
@@ -354,6 +358,18 @@ fn leave(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64, goodbye: bool) {
     begin_close(mut l, i)
 }
 
+/// Releases a channel and every reference still waiting in it.
+fn drop_outbox(move outbox: std.sync.Channel<Chunk>) {
+    std.sync.Channel.close_drain(move outbox) { move chunk => Chunk.release(move chunk) }
+}
+
+fn drop_lent(move lent: Option<std.sync.Shared<std.bytes.Bytes>>) {
+    match move lent {
+        .Some(bytes) => std.sync.Shared.release(move bytes),
+        .None => {}
+    }
+}
+
 /// Forgets a connection. The broker has been told by now. The last one takes
 /// its place, so that nothing else moves.
 fn close_client(mut l: Loop, i: u64) needs { std.sys.Net, std.sys.Poll, Edge } {
@@ -372,7 +388,8 @@ fn close_client(mut l: Loop, i: u64) needs { std.sys.Net, std.sys.Poll, Edge } {
         // Closing would drop it from the queue anyway.
         let _removed = try std.sys.Poll.deregister_fd(mut l.poller, socket.borrow())
         std.sys.Net.close_quiet(move socket)
-        std.sync.Channel.release(Vec.swap_remove(mut l.outboxes, i)?)
+        drop_outbox(Vec.swap_remove(mut l.outboxes, i)?)
+        drop_lent(Vec.swap_remove(mut l.lent, i)?)
         match move Vec.swap_remove(mut l.engines, i)? {
             .Some(engine) => Edge.free(move engine),
             .None => {}

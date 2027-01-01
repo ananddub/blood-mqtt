@@ -4,29 +4,29 @@
 
 FROM fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c AS build
 
-ARG BLOOD_VERSION=0.0.28
+ARG BLOOD_VERSION=0.0.29
 # Terra's signing key for Fedora 45, which everything after terra-release must match.
 ARG TERRA_FINGERPRINT=C2AC02124AF114F086592E3C8DDE7D14C1C23D8C
 
 # Blood is packaged by Terra (https://terra.fyralabs.com).
 RUN dnf install -y --nogpgcheck --repofrompath 'terra,https://repos.fyralabs.com/terra$releasever' terra-release \
  && gpg --show-keys --with-colons /etc/pki/rpm-gpg/RPM-GPG-KEY-terra45 | grep -q "^fpr:::::::::${TERRA_FINGERPRINT}:" \
- && dnf install -y --setopt=install_weak_deps=False "blood-${BLOOD_VERSION}" clang gcc openssl-devel binutils \
+ && dnf install -y --setopt=install_weak_deps=False "blood-${BLOOD_VERSION}" clang gcc binutils git musl-gcc musl-libc-static musl-devel \
  && dnf clean all
 
 WORKDIR /src
-COPY package.blood ./
+COPY package.blood package.lock ./
 COPY src ./src
 
 # `generic`: the image must run on any x86-64 CPU, not only the builder's.
-RUN BLOOD_CPU=generic blood build --release --lto full -o /out/blood_mqtt \
+# Static musl build: zero shared library dependencies in the scratch image.
+RUN mkdir -p /tmp/musl-sysroot/usr/lib \
+ && ln -sfn /usr/x86_64-linux-musl/lib64 /tmp/musl-sysroot/usr/lib/x86_64-linux-musl \
+ && BLOOD_CPU=generic BLOOD_MUSL_SYSROOT=/tmp/musl-sysroot blood build --release --lto full --target x86_64-unknown-linux-musl -o /out/blood_mqtt \
  && strip --strip-all /out/blood_mqtt
 
-# Gather the binary, its loader and each library it asks for, under their paths.
 RUN mkdir -p /rootfs \
  && cp /out/blood_mqtt /rootfs/ \
- && for lib in $(ldd /out/blood_mqtt | grep -o '/[^ ]*' ); do cp --parents -L "$lib" /rootfs/; done \
- && find /rootfs -name '*.so*' -exec strip --strip-unneeded {} + \
  && mkdir /rootfs-data
 
 FROM scratch

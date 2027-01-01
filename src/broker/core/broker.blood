@@ -126,7 +126,7 @@ fn Outbound.new() -> Outbound {
 linear struct Link {
     conn: u64,
     version: blood_mqtt.codec.Version,
-    sink: std.sync.Sink<Vec<u8>>,
+    sink: Outlet,
     /// Which event loop writes it.
     shard: u64,
     /// Where the client is connected from, when the event loop could tell.
@@ -328,7 +328,7 @@ pub fn Broker.close(move b: Broker) {
 
 fn release_link(move link: Link) {
     let Link { conn, version, sink, shard, peer, keep_alive, clean_session } = move link
-    std.sync.Sink.release(move sink)
+    Outlet.release(move sink)
 }
 
 /// The address the client of connection `conn` came from. `.None` for a

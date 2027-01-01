@@ -193,6 +193,7 @@ fn new_loop(
         at: std.Map.new(),
         sockets: Vec.new_linear(),
         outboxes: Vec.new_linear(),
+        lent: Vec.new_linear(),
         engines: Vec.new_linear(),
         plain: std.bytes.Bytes.new(),
         framed: std.bytes.Bytes.new(),
@@ -219,12 +220,13 @@ fn new_loop(
 /// queue to be closed.
 fn free_loop(move l: Loop) -> std.sys.Poller needs { std.sys.Net, Edge } {
     let Loop {
-        poller, clients, at, sockets, outboxes, engines, plain, framed, origins, by_conn, listening, last_id,
+        poller, clients, at, sockets, outboxes, lent, engines, plain, framed, origins, by_conn, listening, last_id,
         scratch, ready, shard, drained, wake, filling, more, timers, due, journaling, addresses, wal_logged_ns,
     } = move l
     std.sync.Shared.release_mutex(move addresses)
     Vec.drain_with(move sockets) { move socket => std.sys.Net.close_quiet(move socket) }
-    Vec.drain_with(move outboxes) { move outbox => std.sync.Channel.release(move outbox) }
+    Vec.drain_with(move outboxes) { move outbox => drop_outbox(move outbox) }
+    Vec.drain_with(move lent) { move held => drop_lent(move held) }
     Vec.drain_with(move engines) { move engine =>
         match move engine {
             .Some(held) => Edge.free(move held),
@@ -274,7 +276,7 @@ pub fn serve_wires(
     broker: std.sync.Mutex<Broker>,
     options: ServerOptions,
     stop: std.tasks.CancelSource,
-) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs, blood_mqtt.transport.OpenSsl, Sockets } {
+) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, Sockets } {
     assert wires.len() == rest.len() + 1u64 && wires.len() <= MAX_LISTENERS
     for n in 0u64..wires.len() { assert !wires[n].is_tls() || !tls.is_empty() }
     provide { NoLog } {
@@ -297,7 +299,7 @@ pub fn serve_wires_logged(
     broker: std.sync.Mutex<Broker>,
     options: ServerOptions,
     stop: std.tasks.CancelSource,
-) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, blood_mqtt.transport.OpenSsl, Sockets } {
+) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, Sockets } {
     assert wires.len() == rest.len() + 1u64 && wires.len() <= MAX_LISTENERS
     for n in 0u64..wires.len() { assert !wires[n].is_tls() || !tls.is_empty() }
     provide { StderrLog } {
@@ -320,7 +322,7 @@ pub fn serve_wires_with_auth(
     broker: std.sync.Mutex<Broker>,
     options: ServerOptions,
     stop: std.tasks.CancelSource,
-) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, blood_mqtt.transport.OpenSsl, Sockets, ExternalAuth } {
+) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, Sockets, ExternalAuth } {
     assert wires.len() == rest.len() + 1u64 && wires.len() <= MAX_LISTENERS
     for n in 0u64..wires.len() { assert !wires[n].is_tls() || !tls.is_empty() }
     provide { StderrLog } {

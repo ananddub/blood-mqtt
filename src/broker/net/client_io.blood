@@ -10,6 +10,9 @@ const WRITE_BYTES: u64 = 65_536u64
 const READ_BYTES: u64 = 65_536u64
 /// A connection with nothing to write for this long gives up its buffer.
 const IDLE_BUFFER_NS: u64 = 1_000_000_000u64
+/// A shared buffer this long is sent from where it is; a shorter one is copied
+/// in with its neighbours, to save a system call.
+const LEND_BYTES: u64 = 4096u64
 /// A buffer this small is kept however long it is idle.
 const SMALL_BUFFER: u64 = 4096u64
 /// Most bytes held for a client whose CONNECT is not complete, and so the
@@ -83,7 +86,10 @@ struct Joined {
 /// Logs the refusal waiting for client `i`, and queues it to be written.
 fn report_refusal(mut l: Loop, i: u64) needs { Edge } {
     let outboxes = Vec.view_linear(l.outboxes)
-    let .Ok(wire) = outboxes[i].try_recv() else { return }
+    let .Ok(chunk) = outboxes[i].try_recv() else { return }
+    let bytes = std.bytes.Bytes.new()
+    Chunk.drain_into(move chunk, mut bytes)
+    let wire = bytes.view_of()
     // A CONNACK this short has its code in the fourth byte.
     if wire.len() >= 4u64 && wire[0u64] == 0x20u8 {
         let code = wire[3u64]
@@ -93,7 +99,7 @@ fn report_refusal(mut l: Loop, i: u64) needs { Edge } {
         let peer = peer_text(l.clients[i].peer)
         Edge.log("level=warn event=$event peer=$peer code=$code")
     }
-    let _queued = queue_mqtt(mut l, i, wire.view_of())
+    let _queued = queue_mqtt(mut l, i, wire)
 }
 
 /// Ends a connection that has sent more than `PRE_CONNECT_BYTES` without
@@ -129,7 +135,7 @@ fn greet(
             let verified = check is .Some(work) && work.verify()
             let accepted = broker.with { mut b =>
                 join_on(mut b, shard)
-                let conn = b.connect_checked(connect, received.version, peer, verified, outboxes[i].sink())
+                let conn = connect_to(mut b, connect, received.version, peer, verified, Outlet.Chunked(outboxes[i].sink()))
                 let waiting = false
                 if conn is .Some(number) {
                     b.set_peer(number, peer)
@@ -410,16 +416,29 @@ fn refill(mut l: Loop, i: u64) -> bool needs { Edge } {
     let sealed = true
     if l.clients[i].wire == Wire.Tcp {
         while l.clients[i].out.len() < WRITE_BYTES {
-            let .Ok(wire) = outboxes[i].try_recv() else { break }
-            l.clients[i].out.push_bytes(wire.view_of())
+            let .Ok(chunk) = outboxes[i].try_recv() else { break }
+            match move chunk {
+                Chunk.Owned(wire) => l.clients[i].out.push_bytes(wire.view_of()),
+                Chunk.Shared(bytes) => {
+                    let size = std.sync.Shared.with(bytes, |b| b.len())
+                    if size < LEND_BYTES {
+                        Chunk.drain_into(Chunk.Shared(move bytes), mut l.clients[i].out)
+                    } else {
+                        // Goes after `out`, so nothing more may join that.
+                        drop_lent(std.mem.replace(mut l.lent[i], Option.Some(move bytes)))
+                        taken = size
+                        break
+                    }
+                }
+            }
         }
-        taken = l.clients[i].out.len()
+        taken = taken + l.clients[i].out.len()
     } else {
         let plain = std.mem.replace(mut l.plain, std.bytes.Bytes.new())
         plain.clear()
         while plain.len() < WRITE_BYTES {
-            let .Ok(wire) = outboxes[i].try_recv() else { break }
-            plain.push_bytes(wire.view_of())
+            let .Ok(chunk) = outboxes[i].try_recv() else { break }
+            Chunk.drain_into(move chunk, mut plain)
         }
         taken = plain.len()
         if taken > 0u64 { sealed = queue_mqtt(mut l, i, plain.view_of()) }
@@ -437,6 +456,8 @@ fn refill(mut l: Loop, i: u64) -> bool needs { Edge } {
 /// Frees the buffer of a connection that has written all of it and stayed quiet.
 fn release_idle_buffer(mut l: Loop, i: u64, now_ns: u64) {
     if l.clients[i].out.cap() <= SMALL_BUFFER || l.clients[i].sent != l.clients[i].out.len() { return }
+    // `sent` counts into the lent buffer then.
+    if Vec.view_linear(l.lent)[i].is_some() { return }
     if now_ns < l.clients[i].filled_ns || now_ns - l.clients[i].filled_ns < IDLE_BUFFER_NS { return }
     l.clients[i].out = std.bytes.Bytes.new()
     l.clients[i].sent = 0u64
@@ -461,25 +482,68 @@ fn commit(mut l: Loop, broker: std.sync.Mutex<Broker>) -> bool needs { std.sys.F
     false
 }
 
+/// The length of what connection `i` is sending from: `out`, or the buffer lent
+/// to it once `out` is empty.
+fn sending_len(l: Loop, i: u64) -> u64 {
+    if l.clients[i].out.is_empty() {
+        if Vec.view_linear(l.lent)[i] is .Some(bytes) { return std.sync.Shared.with(bytes, |b| b.len()) }
+    }
+    l.clients[i].out.len()
+}
+
+/// Moves on once all of that has gone: to the lent buffer, or to what waits in
+/// the channel. False if TLS or WebSocket would not take it.
+fn next_piece(mut l: Loop, i: u64) -> bool needs { Edge } {
+    if Vec.view_linear(l.lent)[i].is_some() {
+        if !l.clients[i].out.is_empty() {
+            l.clients[i].out.clear()
+            l.clients[i].sent = 0u64
+            return true
+        }
+        drop_lent(std.mem.replace(mut l.lent[i], Option.None))
+    }
+    refill(mut l, i)
+}
+
+fn send_piece(l: Loop, i: u64) -> Option<u64> needs { std.sys.Net } fails { std.sys.IoError } {
+    let sockets = Vec.view_linear(l.sockets)
+    let from = l.clients[i].sent
+    if l.clients[i].out.is_empty() {
+        if Vec.view_linear(l.lent)[i] is .Some(bytes) {
+            // A callback cannot forward a failure, so it hands back the kind.
+            let sent: Result<u64, std.sys.IoKind> = std.sync.Shared.with(bytes, |b| try {
+                Result.Ok(std.sys.Net.send_from(sockets[i], b, from)?)
+            } catch {
+                std.sys.IoError { path, kind } => Result.Err(kind),
+            })
+            match sent {
+                .Ok(count) => return .Some(count),
+                .Err(kind) => fail std.sys.IoError { path: "", kind },
+            }
+        }
+    }
+    .Some(std.sys.Net.send_from(sockets[i], l.clients[i].out, from)?)
+}
+
 /// Writes what is queued until the socket is full. A connection that is
 /// finished with, or that fails, is closed and forgotten.
 fn write_client(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, Edge } {
     let failed = false
     l.clients[i].blocked = false
     loop {
-        if l.clients[i].sent == l.clients[i].out.len() {
-            if !refill(mut l, i) {
+        if l.clients[i].sent == sending_len(l, i) {
+            if !next_piece(mut l, i) {
                 failed = true
                 break
             }
-            if l.clients[i].out.is_empty() {
+            if sending_len(l, i) == 0u64 {
                 // All is out; a connection on its way down says so under TLS.
                 if Vec.view_linear(l.outboxes)[i].is_closed() {
                     because(mut l, i, Why.Released)
                     begin_close(mut l, i)
                 }
                 if l.clients[i].closing_ns != 0u64 { queue_close_notify(mut l, i) }
-                if l.clients[i].out.is_empty() { break }
+                if sending_len(l, i) == 0u64 { break }
             }
             // Whatever is in the channel was recorded before it was queued.
             // A reply must not acknowledge what a crash would lose: the
@@ -490,9 +554,8 @@ fn write_client(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) needs { std
                 break
             }
         }
-        let sockets = Vec.view_linear(l.sockets)
         let written: Option<u64> = try {
-            Option.Some(std.sys.Net.send_from(sockets[i], l.clients[i].out, l.clients[i].sent)?)
+            send_piece(l, i)?
         } catch {
             std.sys.IoError { path, kind } => {
                 if kind == std.sys.IoKind.WouldBlock { l.clients[i].blocked = true } else { failed = true }

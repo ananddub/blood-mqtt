@@ -1,6 +1,6 @@
 // What an event loop asks of the system beyond plain sockets: the TLS engine of
 // a connection, and where it is connected from. It is a service so that `serve`,
-// which does neither, asks its caller for no OpenSSL.
+// which does neither, asks its caller for none of that.
 namespace blood_mqtt.broker
 
 /// The one call `std.sys.Net` has no equivalent of. `provide { Sockets }` to
@@ -105,8 +105,8 @@ layer StderrLog: LogSink needs { std.sys.Stdio } {
     fn line(text: str) { std.sys.Stdio.eprintln(text) }
 }
 
-/// The operating system and OpenSSL.
-layer SystemEdge: Edge needs { std.sys.Net, LogSink, Sockets, blood_mqtt.transport.OpenSsl } {
+/// The operating system and `pkg/tls`.
+layer SystemEdge: Edge needs { std.sys.Net, std.sys.Random, std.sys.Clock, LogSink, Sockets } {
     fn peer(fd: std.os.Fd) -> Option<std.sys.SocketAddr> {
         // A simulated socket has no descriptor to ask about.
         if std.sys.Net.native_fd(fd) is .None { return .None }
@@ -135,7 +135,7 @@ layer SystemEdge: Edge needs { std.sys.Net, LogSink, Sockets, blood_mqtt.transpo
         let done = open
         let failed = false
         let sound = try {
-            engine.feed(cipher)?
+            engine.feed(cipher)
             if !done { done = engine.handshake()? == blood_mqtt.transport.TlsStep.Done }
             let closed = false
             while done && !closed {
@@ -150,9 +150,9 @@ layer SystemEdge: Edge needs { std.sys.Net, LogSink, Sockets, blood_mqtt.transpo
             blood_mqtt.transport.TlsError.Config { .. }
             | blood_mqtt.transport.TlsError.Load { .. }
             | blood_mqtt.transport.TlsError.CertificateRejected { .. }
-            | blood_mqtt.transport.TlsError.Protocol { .. }
+            | blood_mqtt.transport.TlsError.Protocol
             | blood_mqtt.transport.TlsError.Socket { .. }
-            | blood_mqtt.transport.TlsError.OutOfMemory => {
+            | blood_mqtt.transport.TlsError.Entropy => {
                 failed = true
                 false
             }

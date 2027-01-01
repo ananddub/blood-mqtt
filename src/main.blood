@@ -76,7 +76,8 @@ broker flags:
   --ws-origin <list>     browser origins the WebSocket ports admit, comma-separated
   --tls-cert <file>      certificate chain (PEM); with --tls-key, serves TLS
   --tls-key <file>       its private key (PEM, not encrypted)
-  --tls-ca <file>        require client certificates signed by this CA (mTLS)
+  --tls-ca <file>        refused: mutual TLS is not supported (pkg/tls)
+  --peer-ca <file>       CA of the other nodes for --peer-tls (else the system's)
   --tls-port <port>      the TLS port (default 8883)
 """
 
@@ -91,7 +92,9 @@ struct BrokerArgs {
     wss_port: Option<u16>,
     cert: Option<str>,
     key: Option<str>,
+    /// `--tls-ca`: kept so that asking for mutual TLS fails at startup.
     ca: Option<str>,
+    peer_ca: Option<str>,
     bind: str,
     acl_file: Option<str>,
     /// 0 is no limit.
@@ -170,6 +173,7 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
         cert: .None,
         key: .None,
         ca: .None,
+        peer_ca: .None,
         bind: "0.0.0.0",
         acl_file: .None,
         publish_rate: 0u64,
@@ -268,6 +272,8 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
             found.cert = .Some(text_at(args, value)?)
         } else if flag == "--tls-key" {
             found.key = .Some(text_at(args, value)?)
+        } else if flag == "--peer-ca" {
+            found.peer_ca = .Some(text_at(args, value)?)
         } else if flag == "--tls-ca" {
             found.ca = .Some(text_at(args, value)?)
         } else {
@@ -283,7 +289,7 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
     // Peers dial each other's plain listener, or with `--peer-tls` the TLS one.
     let meshed = !found.peers.is_empty() || found.peer_advertise.is_some()
     if (meshed && found.no_plain && !found.peer_tls) || (found.peer_tls && (!meshed || !tls))
-        || (found.peer_auth.is_some() && !meshed)
+        || (found.peer_auth.is_some() && !meshed) || (found.peer_ca.is_some() && !found.peer_tls)
     {
         fail std.Malformed { at: args.len() }
     }
@@ -304,7 +310,7 @@ fn open_to_strangers(asked: BrokerArgs) -> bool {
 
 /// The TLS context `asked` describes, as a list of one, or of none.
 fn tls_contexts(asked: BrokerArgs) -> Vec<blood_mqtt.transport.TlsContext>
-    needs { blood_mqtt.transport.OpenSsl }
+    needs { std.sys.Fs, std.sys.TlsRoots }
     fails { blood_mqtt.transport.TlsError }
 {
     let contexts: Vec<blood_mqtt.transport.TlsContext> = Vec.new_linear()
@@ -312,14 +318,14 @@ fn tls_contexts(asked: BrokerArgs) -> Vec<blood_mqtt.transport.TlsContext>
     if asked.cert is .Some(cert) {
         let key: str = asked.key.clone() ?? ""
         let config = blood_mqtt.transport.TlsConfig.server(cert, key)
+        // Refused by `TlsContext.new` when set: never serve without the check.
         config.ca_file = asked.ca.clone()
-        config.verify_peer = asked.ca.is_some()
         Vec.push_linear(mut contexts, blood_mqtt.transport.TlsContext.new(config)?)
     }
     contexts
 }
 
-fn free_contexts(move contexts: Vec<blood_mqtt.transport.TlsContext>) needs { blood_mqtt.transport.OpenSsl } {
+fn free_contexts(move contexts: Vec<blood_mqtt.transport.TlsContext>) {
     Vec.drain_with(move contexts) { move context => blood_mqtt.transport.TlsContext.free(move context) }
 }
 
@@ -517,7 +523,7 @@ fn await_signal(watcher: std.sys.SignalWatcher, stop: std.tasks.CancelSource)
 
 /// Serves all that `asked` names until SIGINT or SIGTERM.
 fn run_broker(asked: BrokerArgs)
-    needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, blood_mqtt.transport.OpenSsl, blood_mqtt.broker.Sockets }
+    needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.sys.Random, blood_mqtt.broker.Sockets, std.sys.TlsRoots }
     fails { std.sys.IoError, std.Malformed, blood_mqtt.transport.TlsError, AclFileError, UsersFileError, DataError }
 {
     // Opened before any thread is forked, so that all of them leave the signals
@@ -594,7 +600,7 @@ fn run_broker(asked: BrokerArgs)
     }
     let peer_tls: Option<blood_mqtt.broker.PeerTls> = if asked.peer_tls {
         .Some(blood_mqtt.broker.PeerTls {
-            ca_file: asked.ca.clone(), cert_file: asked.cert.clone(), key_file: asked.key.clone(),
+            ca_file: asked.peer_ca.clone(),
         })
     } else {
         .None
@@ -623,9 +629,8 @@ fn run_broker(asked: BrokerArgs)
     if asked.data_dir.is_some() { say("data in $snapshot") }
     if asked.metrics_port is .Some(port) { say("metrics on http://$host:$port/metrics, health on /health") }
     if asked.ws_port is .Some(port) { say("WebSocket on ws://$host:$port") }
-    let clients: str = if asked.ca.is_some() { ", client certificates required" } else { "" }
-    if asked.cert.is_some() { say("TLS on $host:$tls_port$clients") }
-    if asked.wss_port is .Some(port) { say("secure WebSocket on wss://$host:$port$clients") }
+    if asked.cert.is_some() { say("TLS on $host:$tls_port") }
+    if asked.wss_port is .Some(port) { say("secure WebSocket on wss://$host:$port") }
 
     // Cancelled by the signal watcher, which ends every loop below.
     let stop = std.tasks.CancelSource.new()
@@ -668,7 +673,7 @@ fn run_broker(asked: BrokerArgs)
 }
 
 fn run_command(args: [str])
-    needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, blood_mqtt.transport.OpenSsl, blood_mqtt.broker.Sockets }
+    needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.sys.Random, blood_mqtt.broker.Sockets, std.sys.TlsRoots }
     fails { std.sys.IoError, std.Malformed, blood_mqtt.transport.TlsError, AclFileError, UsersFileError, DataError }
 {
     // Flags alone ask for a broker.
@@ -688,9 +693,9 @@ fn run_command(args: [str])
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.TlsRoots } {
     let args = std.os.args()
-    provide { std.sys.Net.Live, std.tasks.PoolTasks, blood_mqtt.transport.OpenSsl, blood_mqtt.broker.Sockets } {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, blood_mqtt.broker.Sockets } {
         try {
             run_command(args)?
             0u8
@@ -743,11 +748,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
                 std.sys.Stdio.eprintln("TLS: cannot load the file of $which (missing, not PEM, or the key does not match)")
                 1u8
             }
+            blood_mqtt.transport.TlsError.Config { fault: .ClientAuthUnsupported } => {
+                std.sys.Stdio.eprintln("--tls-ca: client certificates (mutual TLS) are not supported by Blood's pkg/tls; remove the flag")
+                1u8
+            }
             blood_mqtt.transport.TlsError.Config { .. }
             | blood_mqtt.transport.TlsError.CertificateRejected { .. }
-            | blood_mqtt.transport.TlsError.Protocol { .. }
+            | blood_mqtt.transport.TlsError.Protocol
             | blood_mqtt.transport.TlsError.Socket { .. }
-            | blood_mqtt.transport.TlsError.OutOfMemory => {
+            | blood_mqtt.transport.TlsError.Entropy => {
                 std.sys.Stdio.eprintln("TLS setup failed")
                 1u8
             }
@@ -798,6 +807,14 @@ test "broker flags: --wal-sync is batch or always, and needs --data-dir" {
     assert refused
     let alone: Vec<str> = ["--wal-sync", "batch"]
     let refused = try { let _found = broker_args(alone.view_of(), 0u64)?; false } catch { std.Malformed { at } => at == 2u64 }
+    assert refused
+}
+
+test "broker flags: --peer-ca needs --peer-tls" {
+    let asked: Vec<str> = ["--tls-cert", "c", "--tls-key", "k", "--peers", "10.0.0.2:8883", "--peer-tls", "--peer-ca", "a"]
+    assert broker_args(asked.view_of(), 0u64)?.peer_ca.is_some()
+    let bare: Vec<str> = ["--peer-ca", "a"]
+    let refused = try { let _found = broker_args(bare.view_of(), 0u64)?; false } catch { std.Malformed { at } => at == 2u64 }
     assert refused
 }
 

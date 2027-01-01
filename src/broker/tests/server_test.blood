@@ -202,6 +202,45 @@ fn pipeline(port: u16, count: u16) needs { std.sys.Net } fails { blood_mqtt.tran
     }
 }
 
+/// Lengths either side of what is sent from a lent buffer rather than copied.
+const FAN_SIZES: [u64; 5] = [3u64, 9_000u64, 40u64, 20_000u64, 700u64]
+
+fn fan_payload(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i in 0u64..FAN_SIZES[n % 5u64] { out.push(((i + n) % 251u64).to_u8()) }
+    out
+}
+
+/// Holds `left` subscribers to "fan", publishes `count` messages to them, and
+/// expects each to get every one, whole and in order.
+fn fan_out_to(port: u16, left: u64, count: u64) needs { std.sys.Net } fails { blood_mqtt.transport.TransportError } {
+    let fd = blood_mqtt.transport.dial(std.sys.SocketAddr.localhost(port), .None)?
+    provide { blood_mqtt.transport.TcpTransport(move fd) } {
+        let inbox = blood_mqtt.transport.Inbox.new()
+        say(blood_mqtt.codec.Packet.Connect { connect: hello_from("fan-$left", 0u16) })
+        assert accepted(mut inbox)
+        if left == 0u64 {
+            for n in 0u64..count {
+                say(blood_mqtt.codec.Packet.Publish { publish: publication("fan", fan_payload(n).view_of(), 0u8, false) })
+            }
+        } else {
+            say(blood_mqtt.codec.Packet.Subscribe { packet_id: 1u16, subscriptions: wanting("fan", 0u8) })
+            assert receive(mut inbox) is .Some(_) // SUBACK
+            fan_out_to(port, left - 1u64, count)?
+            for n in 0u64..count {
+                match receive(mut inbox) {
+                    .Some(packet) => match packet {
+                        blood_mqtt.codec.Packet.Publish { publish } =>
+                            assert std.bytes.eq(publish.payload.view_of(), fan_payload(n).view_of()),
+                        _ => assert false,
+                    },
+                    .None => assert false,
+                }
+            }
+        }
+    }
+}
+
 /// What the clients of one test do to a running server.
 @derive(Copy)
 enum Scenario {
@@ -209,6 +248,7 @@ enum Scenario {
     Redelivery,
     ManyClients { count: u64 },
     Pipeline { count: u16 },
+    FanOut { subscribers: u64, count: u64 },
 }
 
 /// Runs `scenario`; false when a connection failed under it.
@@ -222,6 +262,7 @@ fn play(scenario: Scenario, port: u16) -> bool needs { std.sys.Net } {
             Scenario.Redelivery => redeliver_and_take_over(port)?,
             Scenario.ManyClients { count } => hold_open(port, count)?,
             Scenario.Pipeline { count } => pipeline(port, count)?,
+            Scenario.FanOut { subscribers, count } => fan_out_to(port, subscribers, count)?,
         }
         true
     } catch {
@@ -284,6 +325,13 @@ test "mqtt 3.1.1: server tcp: 200 clients at once on one event loop" {
 test "mqtt 3.1.1: server tcp: more pipelined QoS 1 publishes than the queue holds" {
     provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
         against_server(Config {}, ServerOptions { queue: 8u64 }, Scenario.Pipeline { count: 500u16 })
+    }
+}
+
+@timeout(ms: 30000)
+test "shared: server tcp: every subscriber of a fan-out gets every byte in order" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
+        against_server(Config {}, ServerOptions {}, Scenario.FanOut { subscribers: 4u64, count: 40u64 })
     }
 }
 
@@ -468,7 +516,7 @@ fn seen_as(host: std.sys.SocketAddr, broker: std.sync.Mutex<Broker>) -> (u16, Op
 
 @timeout(ms: 30000)
 test "peer address: the broker holds the client's own, over IPv4 and IPv6" {
-    provide { std.sys.Host, std.tasks.PoolTasks, blood_mqtt.transport.OpenSsl, Sockets } {
+    provide { std.sys.Host, std.tasks.PoolTasks, blood_mqtt.broker.Sockets } {
         let loopbacks: Vec<std.sys.SocketAddr> = [
             std.sys.SocketAddr.localhost(0u16),
             std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.parse("::1")?, port: 0u16 },
@@ -615,7 +663,7 @@ fn hit_the_cap(port: u16) -> bool needs { std.sys.Net, std.tasks.Tasks } {
 
 @timeout(ms: 30000)
 test "server tcp: connections from one address are capped" {
-    provide { std.sys.Host, std.tasks.PoolTasks, blood_mqtt.transport.OpenSsl, Sockets } {
+    provide { std.sys.Host, std.tasks.PoolTasks, blood_mqtt.broker.Sockets } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?

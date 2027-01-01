@@ -44,10 +44,18 @@ fn has_room(b: Broker, conn: u64, size: u64) -> bool {
 }
 
 fn queue_wire(mut b: Broker, conn: u64, move wire: Vec<u8>) -> bool {
-    let size = wire.len()
-    let .Some(i) = link_of(b, conn) else { return false }
+    queue_chunk(mut b, conn, Chunk.Owned(move wire))
+}
+
+/// Puts `chunk` on the connection's channel, or releases it.
+fn queue_chunk(mut b: Broker, conn: u64, move chunk: Chunk) -> bool {
+    let size = Chunk.len(chunk)
+    let .Some(i) = link_of(b, conn) else {
+        Chunk.release(move chunk)
+        return false
+    }
     let shard = Vec.view_linear(b.links)[i].shard
-    let queued = std.sync.Sink.try_send(Vec.view_linear(b.links)[i].sink, move wire).is_ok()
+    let queued = Outlet.offer(Vec.view_linear(b.links)[i].sink, move chunk)
     if queued { mark_ready(mut b, conn, shard, size) }
     queued
 }
@@ -172,6 +180,25 @@ fn flush_at(mut b: Broker, i: u64) {
         std.bytes.Bytes.into_vec(move bytes)
     }
     let queued = queue_wire(mut b, conn, move wire)
+    count_qos0(mut b, queued, count)
+}
+
+/// Whether `conn` is one of the server's own, which take references.
+fn takes_shared(b: Broker, conn: u64) -> bool {
+    let .Some(i) = link_of(b, conn) else { return false }
+    Vec.view_linear(b.links)[i].sink is .Chunked(_)
+}
+
+/// Queues a reference to `count` QoS 0 messages for `conn`, behind what is
+/// already held back for it.
+fn lend(mut b: Broker, conn: u64, move bytes: std.sync.Shared<std.bytes.Bytes>, size: u64, count: u64) {
+    if b.pending_index.lookup(conn) is .Some(at) { flush_at(mut b, at) }
+    if !has_room(b, conn, size) {
+        std.sync.Shared.release(move bytes)
+        count_qos0(mut b, false, count)
+        return
+    }
+    let queued = queue_chunk(mut b, conn, Chunk.Shared(move bytes))
     count_qos0(mut b, queued, count)
 }
 

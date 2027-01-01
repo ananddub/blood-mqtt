@@ -2,7 +2,7 @@
 // DISCONNECT, wills and session expiry.
 namespace blood_mqtt.broker
 
-fn refuse(move sink: std.sync.Sink<Vec<u8>>, version: blood_mqtt.codec.Version, code: u8) {
+fn refuse(move sink: Outlet, version: blood_mqtt.codec.Version, code: u8) {
     let return_code: u8 = if version.is_v5() { v5_reason(code) } else { code }
     let wire: Option<Vec<u8>> = try {
         Option.Some(blood_mqtt.codec.encode_as(
@@ -11,8 +11,8 @@ fn refuse(move sink: std.sync.Sink<Vec<u8>>, version: blood_mqtt.codec.Version, 
     } catch {
         blood_mqtt.codec.CodecError { fault } => Option.None,
     }
-    if move wire is .Some(bytes) { let _queued = std.sync.Sink.try_send(sink, move bytes) }
-    std.sync.Sink.release(move sink)
+    if move wire is .Some(bytes) { let _queued = Outlet.offer(sink, Chunk.Owned(move bytes)) }
+    Outlet.release(move sink)
 }
 
 /// The CONNACK code for `connect`, before anything changes: a 3.1.1 return
@@ -91,6 +91,18 @@ pub fn Broker.connect_checked(
     verified: bool,
     move sink: std.sync.Sink<Vec<u8>>,
 ) -> Option<u64> {
+    connect_to(mut b, connect, version, peer, verified, Outlet.Plain(move sink))
+}
+
+/// `connect_checked` on either kind of channel.
+fn connect_to(
+    mut b: Broker,
+    connect: blood_mqtt.codec.Connect,
+    version: blood_mqtt.codec.Version,
+    peer: Option<std.sys.SocketAddr>,
+    verified: bool,
+    move sink: Outlet,
+) -> Option<u64> {
     if held_back(b, peer) {
         refuse(move sink, version, if version.is_v5() { blood_mqtt.codec.REASON_RATE_EXCEEDED } else { UNAVAILABLE })
         return .None
@@ -132,7 +144,7 @@ priv fn admit(
 }
 
 /// Gives a new connection its number and somewhere to write.
-fn attach(mut b: Broker, version: blood_mqtt.codec.Version, move sink: std.sync.Sink<Vec<u8>>) -> u64 {
+fn attach(mut b: Broker, version: blood_mqtt.codec.Version, move sink: Outlet) -> u64 {
     let conn = next_number(mut b)
     b.link_at.insert(conn, Vec.len_linear(b.links))
     Vec.push_linear(mut b.links, Link {

@@ -18,7 +18,7 @@
   identifiers and enhanced authentication (`SCRAM-SHA-256`, `PLAIN`).
 - **Persistence:** optional crash-safe storage of retained messages and sessions:
   a write-ahead log and atomic snapshots (`--data-dir`).
-- **Transports:** TCP, TLS, mutual TLS, WebSocket and secure WebSocket (`wss://`).
+- **Transports:** TCP, TLS 1.3, WebSocket and secure WebSocket (`wss://`).
 - **Control:** username and password login (passwords plain or salted SHA-256),
   topic ACL, WebSocket origin checking, per-connection publish rate limiting and
   connection limits.
@@ -53,8 +53,10 @@ deliveries, 100% delivered). Results depend on hardware, payload, and subscriber
 
 ## Requirements
 
-Building from source needs Blood 0.0.28 or later and OpenSSL 3.0 or later
-(`libssl`, `libcrypto`). The Docker build needs neither on the host.
+Building from source needs Blood 0.0.29 or later. TLS is Blood's own `pkg/tls`,
+so no OpenSSL library is linked. **`pkg/tls` is early pre-alpha and unaudited: do
+not rely on it to protect production traffic.** The tests make their
+certificates with the `openssl` command.
 
 ## Quick start
 
@@ -121,7 +123,8 @@ send no username, so they cannot connect to a broker started with `--users`.
 | `--wss-port <port>` | off | MQTT over WebSocket over TLS; needs `--tls-cert` |
 | `--ws-origin <list>` | any | Browser origins the WebSocket listeners admit, comma-separated |
 | `--tls-cert <file>`, `--tls-key <file>` | off | TLS listener; give both |
-| `--tls-ca <file>` | off | Require client certificates (mutual TLS) |
+| `--tls-ca <file>` | off | Refused at startup: mutual TLS is not supported |
+| `--peer-ca <file>` | system store | CA of the other nodes, with `--peer-tls` |
 | `--tls-port <port>` | 8883 | Port of the TLS listener |
 
 The plain TCP listener stays open unless `--no-plain` is given. Every listener,
@@ -263,14 +266,20 @@ and a subscription may be granted QoS 2. A publish sent again before its
 `PUBREL` is routed once. A session may have `max_awaiting_rel` (1024) publishes
 waiting. Without `--data-dir`, "exactly once" holds only while the broker runs. The bundled `sub` and `pub` commands use QoS 0 and 1.
 
-### TLS and mutual TLS
+### TLS
 
     ./blood_mqtt --tls-cert server.crt --tls-key server.key
-    ./blood_mqtt --tls-cert server.crt --tls-key server.key --tls-ca clients-ca.crt
 
-Files are PEM and keys must not be encrypted. TLS 1.2 is the oldest accepted.
-With `--tls-ca`, a client without a certificate signed by that CA is refused.
-A certificate does not name the MQTT user: authentication is still `--users`.
+TLS is served by Blood's `pkg/tls` (unaudited, pre-alpha):
+
+- TLS 1.3 only.
+- **No mutual TLS.** `--tls-ca` stops the broker at startup, so that clients are
+  never accepted without the check that was asked for. Use `--users`.
+- Files are PEM and keys must not be encrypted. The certificate file holds only
+  `CERTIFICATE` blocks, leaf first, and the leaf must not be a CA certificate
+  (`openssl req -x509` makes one unless given
+  `-addext basicConstraints=critical,CA:FALSE`). The key file holds only the key
+  (no `EC PARAMETERS` block).
 
 ### WebSocket
 
@@ -281,8 +290,7 @@ Clients must ask for the `mqtt` subprotocol and send binary frames. Any path is
 accepted.
 
 `--wss-port` serves the same over TLS, with the certificate of the TLS listener,
-which stays open on `--tls-port`. With `--tls-ca`, both require a client
-certificate.
+which stays open on `--tls-port`.
 
 By default `Origin` is not checked, so with no users configured, a web page open
 in a browser that can reach the listener can connect. `--ws-origin` admits only
@@ -360,16 +368,17 @@ it.
 ### TLS between nodes
 
     ./blood_mqtt broker 1883 --bind 10.0.0.1 --tls-cert node.crt --tls-key node.key \
-        --tls-ca ca.crt --peer-tls --peer-advertise auto --no-plain
+        --peer-ca ca.crt --peer-tls --peer-advertise auto --peer-auth peers --no-plain
     ./blood_mqtt broker 1883 --bind 10.0.0.2 --tls-cert node.crt --tls-key node.key \
-        --tls-ca ca.crt --peer-tls --peers 10.0.0.1:8883 --no-plain
+        --peer-ca ca.crt --peer-tls --peers 10.0.0.1:8883 --peer-auth peers --no-plain
 
 With `--peer-tls` links are made to the other nodes' TLS ports, so list and
 advertise those (`--tls-port`, 8883 by default). A node's certificate must name
 the IP address it is dialled by (a `subjectAltName` of `IP:10.0.0.1`), and be
-signed by `--tls-ca`, or by a CA the system trusts when that is not given. A link
-shows the node's own certificate, so with `--tls-ca` it must be usable as a
-client certificate too. Every node of a mesh needs `--peer-tls`, or none.
+signed by `--peer-ca`, or by a CA the system trusts when that is not given. The
+dialling node shows no certificate, so TLS authenticates only the node dialled:
+use `--peer-auth` with `--users` to authenticate the other side. Every node of a
+mesh needs `--peer-tls`, or none.
 
 ### Limits
 

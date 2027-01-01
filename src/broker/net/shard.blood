@@ -224,7 +224,7 @@ pub fn serve_sharded_wires(
     broker: std.sync.Mutex<Broker>,
     config: ShardConfig,
     stop: std.tasks.CancelSource,
-) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs, blood_mqtt.transport.OpenSsl, Sockets } {
+) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, Sockets } {
     for n in 0u64..wires.len() { assert !wires[n].is_tls() || !tls.is_empty() }
     provide { NoLog } {
         provide { SystemEdge } {
@@ -244,7 +244,7 @@ pub fn serve_sharded_wires_logged(
     broker: std.sync.Mutex<Broker>,
     config: ShardConfig,
     stop: std.tasks.CancelSource,
-) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, blood_mqtt.transport.OpenSsl, Sockets } {
+) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, Sockets } {
     for n in 0u64..wires.len() { assert !wires[n].is_tls() || !tls.is_empty() }
     provide { StderrLog } {
         provide { SystemEdge } {
@@ -265,7 +265,7 @@ pub fn serve_sharded_wires_with_auth(
     broker: std.sync.Mutex<Broker>,
     config: ShardConfig,
     stop: std.tasks.CancelSource,
-) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, blood_mqtt.transport.OpenSsl, Sockets, ExternalAuth } {
+) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, Sockets, ExternalAuth } {
     for n in 0u64..wires.len() { assert !wires[n].is_tls() || !tls.is_empty() }
     provide { StderrLog } {
         provide { SystemEdge } {
