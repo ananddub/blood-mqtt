@@ -7,8 +7,8 @@ import (
 )
 
 type Ban struct {
-	By     string `json:"by"` // clientid, ip
-	Value  string `json:"value"`
+	By     string `json:"by" validate:"required,oneof=clientid ip"` // clientid, ip
+	Value  string `json:"value" validate:"required,maxbytes=1024"`
 	Reason string `json:"reason,omitempty"`
 	Until  int64  `json:"until,omitempty"` // unix seconds, 0 for good
 }

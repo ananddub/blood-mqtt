@@ -88,3 +88,14 @@ func (d *Delayed) List() []DelayedView {
 	slices.SortFunc(out, func(a, b DelayedView) int { return int(a.Due - b.Due) })
 	return out
 }
+
+// Clear drops every waiting message.
+func (d *Delayed) Clear() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, item := range d.items {
+		item.timer.Stop()
+	}
+	clear(d.items)
+	d.bytes = 0
+}

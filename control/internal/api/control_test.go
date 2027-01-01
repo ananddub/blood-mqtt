@@ -108,7 +108,7 @@ func TestControlAPI(t *testing.T) {
 	expect(204, "", "POST", "/api/clients/here%2Fnow/kick", "")
 	expect(404, "not connected", "POST", "/api/clients/gone/kick", "")
 	expect(201, `"bob"`, "POST", "/api/auth/users", `{"username":"bob","password":"longenough"}`)
-	expect(422, "8 characters", "POST", "/api/auth/users", `{"username":"bob","password":"short"}`)
+	expect(400, "8 characters", "POST", "/api/auth/users", `{"username":"bob","password":"short"}`)
 	backends := `[{"type":"builtin"},{"type":"http","url":"http://u:secretpw@h.example/auth","headers":{"X-K":"hidden-value"}}]`
 	expect(200, `"X-K":"***"`, "PUT", "/api/auth", backends)
 	// Sending the redacted form back keeps the secrets.

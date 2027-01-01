@@ -5,9 +5,10 @@ import (
 	"context"
 	"log"
 	"slices"
-	"strconv"
 	"sync"
 	"time"
+
+	"go.uber.org/fx"
 
 	"blood-mqtt/control/internal/auth"
 	"blood-mqtt/control/internal/config"
@@ -67,28 +68,50 @@ type Plane struct {
 
 // New restores the saved rules and schemas; broker may be set later.
 func New(cfg *config.Config, st *store.Store, manager *connectors.Manager, broker Broker) (*Plane, error) {
-	s := st.Get()
-	schemas, err := rules.NewSchemas(s.Schemas)
+	p := &Plane{Broker: broker}
+	schemas, err := rules.NewSchemas(st.SavedSchemas())
 	if err != nil {
 		return nil, err
 	}
-	p := &Plane{Store: st, Schemas: schemas, manager: manager, Broker: broker, Auth: auth.NewAuthenticator(cfg, st.Credentials)}
-	p.Monitor = observability.NewMonitor(&observability.Tracer{})
-	p.OTel = observability.NewOTel(s.OTel, p.metrics)
-	manager.Trace(p.OTel.Delivered)
-	mqttAddr := "127.0.0.1:" + strconv.Itoa(cfg.Broker.Port)
-	p.Gateways = gateway.NewManager(mqttAddr, st.IsBannedIP)
-	p.Engine = rules.NewEngine(manager, schemas, func(m types.Outgoing) error { return p.Broker.Publish(m) })
-	p.Engine.Permitted = func(user, id, topic string) bool { return st.AppliedACL().Publishes(user, id, topic) }
-	p.Engine.Username = func(id string) string { return p.Broker.Username(id) }
-	p.Engine.Banned = func(id string) bool { return st.IsBanned(id) }
-	if err := p.Engine.SetRules(s.Rules); err != nil {
+	engine, err := rules.Restore(manager, schemas, lateBroker{p}, st)
+	if err != nil {
 		return nil, err
 	}
-	if err := p.Engine.SetRewrites(s.Rewrites); err != nil {
-		return nil, err
-	}
+	monitor := observability.NewMonitor(&observability.Tracer{})
+	p.assemble(parts{
+		Store: st, Manager: manager, Schemas: schemas, Engine: engine, Monitor: monitor,
+		Auth:     auth.NewAuthenticator(cfg, st.Credentials),
+		OTel:     observability.NewOTel(st.SavedOTel(), metrics(monitor, manager)),
+		Gateways: gateway.Local(cfg, st),
+	})
 	return p, nil
+}
+
+// lateBroker asks whatever broker the plane has at the time.
+type lateBroker struct{ p *Plane }
+
+func (l lateBroker) Publish(m types.Outgoing) error { return l.p.Broker.Publish(m) }
+
+func (l lateBroker) Username(id string) string { return l.p.Broker.Username(id) }
+
+// parts is what a Plane is made of.
+type parts struct {
+	fx.In
+
+	Store    *store.Store
+	Manager  *connectors.Manager
+	Schemas  *rules.Schemas
+	Engine   *rules.Engine
+	Auth     *auth.Authenticator
+	Monitor  *observability.Monitor
+	OTel     *observability.OTel
+	Gateways *gateway.Manager
+}
+
+func (p *Plane) assemble(x parts) {
+	p.Store, p.manager, p.Schemas, p.Engine = x.Store, x.Manager, x.Schemas, x.Engine
+	p.Auth, p.Monitor, p.OTel, p.Gateways = x.Auth, x.Monitor, x.OTel, x.Gateways
+	x.Manager.Trace(p.OTel.Delivered)
 }
 
 // Handle takes one message the broker reported: traces first, then the engine.
@@ -101,19 +124,21 @@ func (p *Plane) Handle(m types.Message) {
 }
 
 // metrics is what the OpenTelemetry exporter reports.
-func (p *Plane) metrics() []observability.Metric {
-	s := p.Monitor.Sample()
-	var queued, inflight uint64
-	for _, x := range s.Clients {
-		queued, inflight = queued+x.Queued, inflight+x.Inflight
-	}
-	t, count, _ := p.manager.Totals()
-	return []observability.Metric{
-		{Name: "mqtt.connections", Value: s.Connections, Sum: false}, {Name: "mqtt.sessions", Value: s.Sessions, Sum: false}, {Name: "mqtt.retained", Value: s.Retained, Sum: false},
-		{Name: "mqtt.queued", Value: queued, Sum: false}, {Name: "mqtt.inflight", Value: inflight, Sum: false},
-		{Name: "mqtt.messages.received", Value: s.MessagesIn, Sum: true}, {Name: "mqtt.messages.sent", Value: s.MessagesOut, Sum: true}, {Name: "mqtt.events.dropped", Value: s.Dropped, Sum: true},
-		{Name: "mqtt.bridges", Value: uint64(count), Sum: false}, {Name: "mqtt.bridge.matched", Value: t.Matched, Sum: true}, {Name: "mqtt.bridge.forwarded", Value: t.Forwarded, Sum: true},
-		{Name: "mqtt.bridge.failed", Value: t.Failed, Sum: true}, {Name: "mqtt.bridge.dropped", Value: t.Dropped, Sum: true},
+func metrics(monitor *observability.Monitor, manager *connectors.Manager) observability.MetricsSource {
+	return func() []observability.Metric {
+		s := monitor.Sample()
+		var queued, inflight uint64
+		for _, x := range s.Clients {
+			queued, inflight = queued+x.Queued, inflight+x.Inflight
+		}
+		t, count, _ := manager.Totals()
+		return []observability.Metric{
+			{Name: "mqtt.connections", Value: s.Connections, Sum: false}, {Name: "mqtt.sessions", Value: s.Sessions, Sum: false}, {Name: "mqtt.retained", Value: s.Retained, Sum: false},
+			{Name: "mqtt.queued", Value: queued, Sum: false}, {Name: "mqtt.inflight", Value: inflight, Sum: false},
+			{Name: "mqtt.messages.received", Value: s.MessagesIn, Sum: true}, {Name: "mqtt.messages.sent", Value: s.MessagesOut, Sum: true}, {Name: "mqtt.events.dropped", Value: s.Dropped, Sum: true},
+			{Name: "mqtt.bridges", Value: uint64(count), Sum: false}, {Name: "mqtt.bridge.matched", Value: t.Matched, Sum: true}, {Name: "mqtt.bridge.forwarded", Value: t.Forwarded, Sum: true},
+			{Name: "mqtt.bridge.failed", Value: t.Failed, Sum: true}, {Name: "mqtt.bridge.dropped", Value: t.Dropped, Sum: true},
+		}
 	}
 }
 

@@ -2,7 +2,6 @@ package api
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"io"
 	"net"
@@ -10,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/labstack/echo/v4"
 
 	"blood-mqtt/control/internal/auth"
 	"blood-mqtt/control/internal/observability"
@@ -21,9 +22,9 @@ import (
 // operatorRoutes act on the running broker without changing its configuration.
 // Traces show payloads, so reading them is not a viewer's either.
 var operatorRoutes = []string{
-	"POST /api/clients/{id}/kick", "POST /api/banned", "DELETE /api/banned/{by}/{value}",
-	"POST /api/rules/test", "DELETE /api/delayed/{id}",
-	"GET /api/traces", "POST /api/traces", "GET /api/traces/{id}", "DELETE /api/traces/{id}",
+	"POST /api/clients/:id/kick", "POST /api/banned", "DELETE /api/banned/:by/:value",
+	"POST /api/rules/test", "DELETE /api/delayed/:id",
+	"GET /api/traces", "POST /api/traces", "GET /api/traces/:id", "DELETE /api/traces/:id",
 }
 
 var adminReads = []string{"GET /api/audit"}
@@ -41,49 +42,50 @@ func requiredRole(pattern string) int {
 
 type identity struct{ Sub, Role string }
 
-type identityKey struct{}
+const identityKey = "identity"
 
-func (a *Server) guard(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
+// guard checks the role of the token and records changes in the audit log.
+func (a *Server) guard(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		r := c.Request()
 		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		var c *auth.Claims
+		var claims *auth.Claims
 		err := auth.ErrToken
 		if ok {
-			c, err = auth.VerifyToken(token, a.Config, time.Now())
+			claims, err = auth.VerifyToken(token, a.Config, time.Now())
 		}
 		if err != nil {
-			writeError(w, 401, "unauthorized", "a valid bearer token is required")
-			return
+			return httpError{401, "unauthorized", "a valid bearer token is required"}
 		}
-		who := identity{c.Sub, c.Role}
+		who := identity{claims.Sub, claims.Role}
+		method := r.Method
+		if method == http.MethodHead {
+			method = http.MethodGet
+		}
+		pattern := method + " " + c.Path()
 		// A test of a statement changes nothing.
-		audited := r.Method != http.MethodGet && r.Pattern != "POST /api/rules/test" && a.Audit != nil
+		audited := method != http.MethodGet && pattern != "POST /api/rules/test" && a.Audit != nil
 		var detail map[string]any
 		if audited {
-			detail = auditDetail(w, r)
+			detail = auditDetail(c.Response(), r)
 		}
-		rec := &statusRecorder{ResponseWriter: w, status: 200}
-		if auth.RoleRank[c.Role] < requiredRole(r.Pattern) {
-			writeError(rec, 403, "forbidden", "your role does not allow this")
+		if auth.RoleRank[claims.Role] < requiredRole(pattern) {
+			err = httpError{403, "forbidden", "your role does not allow this"}
 		} else {
-			next(rec, r.WithContext(context.WithValue(r.Context(), identityKey{}, who)))
+			c.Set(identityKey, who)
+			err = next(c)
+		}
+		// The answer is written here so that its status can be logged.
+		if err != nil {
+			c.Error(err)
 		}
 		if audited {
 			ip, _, _ := net.SplitHostPort(r.RemoteAddr)
 			a.Audit.Add(observability.AuditEntry{Time: time.Now().UnixMilli(), Actor: who.Sub, Role: who.Role,
-				Method: r.Method, Path: r.URL.Path, Status: rec.status, Remote: ip, Detail: detail})
+				Method: r.Method, Path: r.URL.Path, Status: c.Response().Status, Remote: ip, Detail: detail})
 		}
+		return nil
 	}
-}
-
-type statusRecorder struct {
-	http.ResponseWriter
-	status int
-}
-
-func (s *statusRecorder) WriteHeader(code int) {
-	s.status = code
-	s.ResponseWriter.WriteHeader(code)
 }
 
 // auditFields are the only parts of a request body that are logged: names and

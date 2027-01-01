@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/labstack/echo/v4"
+
 	"blood-mqtt/control/internal/auth"
 )
 
@@ -15,25 +17,23 @@ type Core interface {
 	Up() bool
 }
 
-func (a *Server) fromCore(w http.ResponseWriter, r *http.Request, path string) (int, []byte, bool) {
-	status, body, err := a.Core.Get(r.Context(), path, "Bearer "+auth.AdminToken(a.Config, time.Now()))
+func (a *Server) fromCore(c echo.Context, path string) (int, []byte, error) {
+	status, body, err := a.Core.Get(c.Request().Context(), path, "Bearer "+auth.AdminToken(a.Config, time.Now()))
 	if err != nil {
-		writeError(w, 503, "broker_unavailable", "the broker is not answering")
-		return 0, nil, false
+		return 0, nil, httpError{503, "broker_unavailable", "the broker is not answering"}
 	}
-	return status, body, true
+	return status, body, nil
 }
 
 // stats is the broker's snapshot with the bridge numbers of this process.
-func (a *Server) stats(w http.ResponseWriter, r *http.Request) {
-	status, body, ok := a.fromCore(w, r, "/api/stats")
-	if !ok {
-		return
+func (a *Server) stats(c echo.Context) error {
+	status, body, err := a.fromCore(c, "/api/stats")
+	if err != nil {
+		return err
 	}
 	stats := map[string]json.RawMessage{}
 	if status != 200 || json.Unmarshal(body, &stats) != nil {
-		writeError(w, 502, "broker_error", "the broker did not return its state")
-		return
+		return httpError{502, "broker_error", "the broker did not return its state"}
 	}
 	t, count, active := a.Manager.Totals()
 	for k, v := range map[string]any{
@@ -44,15 +44,13 @@ func (a *Server) stats(w http.ResponseWriter, r *http.Request) {
 	} {
 		stats[k], _ = json.Marshal(v)
 	}
-	writeJSON(w, 200, stats)
+	return c.JSON(http.StatusOK, stats)
 }
 
-func (a *Server) client(w http.ResponseWriter, r *http.Request) {
-	status, body, ok := a.fromCore(w, r, r.URL.EscapedPath())
-	if !ok {
-		return
+func (a *Server) client(c echo.Context) error {
+	status, body, err := a.fromCore(c, c.Request().URL.EscapedPath())
+	if err != nil {
+		return err
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	w.Write(body)
+	return c.Blob(status, echo.MIMEApplicationJSON, body)
 }

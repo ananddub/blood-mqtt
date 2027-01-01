@@ -38,7 +38,7 @@ import (
 type Backend struct {
 	// ID tells apart backends whose redacted URLs look the same.
 	ID      string            `json:"id,omitempty"`
-	Type    string            `json:"type"` // builtin, jwt, http, postgres, redis
+	Type    string            `json:"type" validate:"required,oneof=builtin jwt http postgres redis"` // builtin, jwt, http, postgres, redis
 	URL     string            `json:"url,omitempty"`
 	Headers map[string]string `json:"headers,omitempty"`
 	// Query selects the password hash of $1 (postgres).

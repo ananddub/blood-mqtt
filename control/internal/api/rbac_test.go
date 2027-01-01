@@ -64,7 +64,7 @@ func TestRBACAndAudit(t *testing.T) {
 		{"operator", "GET", "/api/audit", "", 403},
 		{"admin", "POST", "/api/auth/users", user, 201},
 		{"admin", "POST", "/api/tokens", `{"sub":"x","role":"viewer"}`, 201},
-		{"admin", "POST", "/api/tokens", `{"sub":"x","role":"root"}`, 422},
+		{"admin", "POST", "/api/tokens", `{"sub":"x","role":"root"}`, 400},
 		{"mqtt", "GET", "/api/rules", "", 403},
 	} {
 		if got, body := call(c.role, c.method, c.path, c.body); got != c.want {

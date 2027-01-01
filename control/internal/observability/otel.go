@@ -40,9 +40,9 @@ type OTelConfig struct {
 	// Endpoint is the collector's base URL; /v1/metrics and /v1/traces are added.
 	Endpoint    string            `json:"endpoint"`
 	Headers     map[string]string `json:"headers,omitempty"`
-	Interval    int               `json:"interval_seconds"`
-	SampleRatio float64           `json:"sample_ratio"`
-	Service     string            `json:"service_name"`
+	Interval    int               `json:"interval_seconds" validate:"omitempty,min=1,max=3600"`
+	SampleRatio float64           `json:"sample_ratio" validate:"min=0,max=1"`
+	Service     string            `json:"service_name" validate:"maxbytes=128"`
 }
 
 func (c *OTelConfig) Validate() error {

@@ -25,10 +25,10 @@ import (
 // Schema is a registry entry. Definition is a JSON Schema document, an Avro
 // schema, or a base64 FileDescriptorSet (protoc --descriptor_set_out).
 type Schema struct {
-	Name       string `json:"name"`
-	Type       string `json:"type"` // json, avro, protobuf
-	Definition string `json:"definition"`
-	Message    string `json:"message,omitempty"` // protobuf: full message name
+	Name       string `json:"name" validate:"required,maxbytes=64"`
+	Type       string `json:"type" validate:"required,oneof=json avro protobuf"` // json, avro, protobuf
+	Definition string `json:"definition" validate:"required"`
+	Message    string `json:"message,omitempty" validate:"required_if=Type protobuf"` // protobuf: full message name
 }
 
 // decoder validates a payload and returns it as a JSON value.

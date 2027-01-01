@@ -6,17 +6,13 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"log"
-	"net"
-	"net/http"
 	"os"
-	"os/signal"
-	"strconv"
-	"strings"
-	"syscall"
 	"time"
+
+	"go.uber.org/dig"
+	"go.uber.org/fx"
 
 	"blood-mqtt/control/internal/api"
 	"blood-mqtt/control/internal/assets"
@@ -25,110 +21,63 @@ import (
 	"blood-mqtt/control/internal/connectors"
 	"blood-mqtt/control/internal/control"
 	"blood-mqtt/control/internal/core"
+	"blood-mqtt/control/internal/gateway"
 	"blood-mqtt/control/internal/observability"
+	"blood-mqtt/control/internal/rules"
 	"blood-mqtt/control/internal/store"
-	"blood-mqtt/control/internal/types"
 )
 
-func run() error {
+// options is the whole application. The order of control and api matters: the
+// broker starts before the dashboard is served and stops after it.
+func options(path config.Path, override core.Override) fx.Option {
+	return fx.Options(
+		fx.Supply(path, override),
+		config.Module,
+		assets.Module,
+		store.Module,
+		connectors.Module,
+		auth.Module,
+		core.Module,
+		rules.Module,
+		gateway.Module,
+		observability.Module,
+		control.Module,
+		api.Module,
+		fx.StartTimeout(30*time.Second),
+		fx.StopTimeout(20*time.Second),
+		fx.NopLogger,
+	)
+}
+
+func run() (int, error) {
 	override := flag.String("core", "", "broker core binary to run instead of the built-in one")
 	flag.Parse()
 	path := "blood-mqtt.toml"
 	if flag.NArg() > 0 {
 		path = flag.Arg(0)
 	}
-	cfg, err := config.Load(path)
-	if err != nil {
-		return err
+	app := fx.New(options(config.Path(path), core.Override(*override)))
+	if err := app.Err(); err != nil {
+		return 1, dig.RootCause(err)
 	}
-	web, err := assets.Web()
-	if err != nil {
-		return err
-	}
-	manager, err := connectors.NewManager(cfg.Bridges, func(b []config.Bridge) error { return config.SaveBridges(path, b) })
-	if err != nil {
-		return err
-	}
-	defer manager.Close()
-
-	host := "127.0.0.1"
-	if cfg.Admin.PublicBind {
-		host = "0.0.0.0"
-	}
-	// Both ports are claimed before anything is served.
-	listener, err := net.Listen("tcp4", net.JoinHostPort(host, strconv.Itoa(cfg.Admin.Port)))
-	if err != nil {
-		return err
-	}
-	defer listener.Close()
-	state, err := store.Open(strings.TrimSuffix(path, ".toml") + ".state.json")
-	if err != nil {
-		return err
-	}
-	plane, err := control.New(cfg, state, manager, nil)
-	if err != nil {
-		return err
-	}
-	defer plane.Auth.Close()
-	defer plane.Engine.StopWindows()
-	// The feed is held until the control plane can reach the broker.
-	ready := make(chan struct{})
-	broker, err := core.Start(cfg, *override, assets.Core(), core.Hooks{
-		Publish:  func(m types.Message) { <-ready; plane.Handle(m) },
-		Auth:     plane.Auth.Handler,
-		ACL:      state.AppliedACL,
-		Attached: func(*core.Core) { <-ready; plane.PushPolicy() },
-	})
-	if err != nil {
-		return err
-	}
-	defer broker.Close()
-	plane.Broker = broker
-	close(ready)
-	plane.PushPolicy()
-
-	audit, err := observability.OpenAudit(strings.TrimSuffix(path, ".toml") + ".audit.jsonl")
-	if err != nil {
-		return err
-	}
-	a := &api.Server{Config: cfg, Manager: manager, Core: broker, Started: time.Now(), Control: plane, Audit: audit}
-	server := &http.Server{
-		Handler:           a.Handler(web),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		IdleTimeout:       time.Minute,
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	go plane.Expire(ctx)
-	go plane.OTel.Run(ctx)
-	go plane.Monitor.Run(ctx, func(ctx context.Context) ([]byte, error) {
-		status, body, err := broker.Get(ctx, "/api/stats", "Bearer "+auth.AdminToken(cfg, time.Now()))
-		if err == nil && status != http.StatusOK {
-			err = errors.New("no stats")
-		}
-		return body, err
-	})
-	plane.StartGateways()
-	defer plane.Gateways.Close()
-	served := make(chan error, 1)
-	go func() { served <- server.Serve(listener) }()
-	log.Printf("MQTT broker on %s:%d, admin dashboard on http://%s:%d", cfg.MQTTBind(), cfg.Broker.Port, host, cfg.Admin.Port)
-	select {
-	case err := <-served:
-		return err
-	case <-ctx.Done():
-	}
-	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	start, cancel := context.WithTimeout(context.Background(), app.StartTimeout())
 	defer cancel()
-	if err := server.Shutdown(shutdown); err != nil && !errors.Is(err, context.DeadlineExceeded) {
-		return err
+	if err := app.Start(start); err != nil {
+		return 1, err
 	}
-	return nil
+	signal := <-app.Wait()
+	stop, cancelStop := context.WithTimeout(context.Background(), app.StopTimeout())
+	defer cancelStop()
+	if err := app.Stop(stop); err != nil {
+		return 1, err
+	}
+	return signal.ExitCode, nil
 }
 
 func main() {
-	if err := run(); err != nil {
-		log.Fatalf("error: %v", err)
+	code, err := run()
+	if err != nil {
+		log.Printf("error: %v", err)
 	}
+	os.Exit(code)
 }

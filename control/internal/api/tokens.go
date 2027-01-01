@@ -4,39 +4,33 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/labstack/echo/v4"
+
 	"blood-mqtt/control/internal/auth"
 	"blood-mqtt/control/internal/observability"
 )
 
-func (a *Server) identityRoutes(routes *http.ServeMux) {
-	routes.HandleFunc("GET /api/me", a.guard(func(w http.ResponseWriter, r *http.Request) {
-		who := r.Context().Value(identityKey{}).(identity)
-		writeJSON(w, 200, map[string]any{"sub": who.Sub, "role": who.Role, "rank": auth.RoleRank[who.Role]})
-	}))
-	routes.HandleFunc("GET /api/audit", a.guard(func(w http.ResponseWriter, r *http.Request) {
+func (a *Server) identityRoutes(r routes) {
+	r.get("/me", func(c echo.Context) error {
+		who := c.Get(identityKey).(identity)
+		return c.JSON(http.StatusOK, map[string]any{"sub": who.Sub, "role": who.Role, "rank": auth.RoleRank[who.Role]})
+	})
+	r.list("/audit", func() any {
 		if a.Audit == nil {
-			writeJSON(w, 200, []observability.AuditEntry{})
-			return
+			return []observability.AuditEntry{}
 		}
-		writeJSON(w, 200, a.Audit.List())
-	}))
+		return a.Audit.List()
+	})
 	// Hands a colleague or a script a token with no more than the role named.
-	routes.HandleFunc("POST /api/tokens", a.guard(func(w http.ResponseWriter, r *http.Request) {
-		in, ok := read[struct {
-			Sub  string `json:"sub"`
-			Role string `json:"role"`
-			TTL  int64  `json:"ttl_seconds"`
-		}](w, r)
-		if !ok {
-			return
+	r.post("/tokens", func(c echo.Context) error {
+		in, err := read[tokenRequest](c)
+		if err != nil {
+			return err
 		}
 		if in.TTL == 0 {
 			in.TTL = 8 * 3600
 		}
-		if in.Sub == "" || len(in.Sub) > 128 || auth.RoleRank[in.Role] == 0 || in.TTL < 60 || in.TTL > int64(auth.MaxTokenTTL/time.Second) {
-			writeError(w, 422, "invalid", "give sub, a role (viewer, operator or admin) and ttl_seconds from 60 to 30 days")
-			return
-		}
-		writeJSON(w, 201, map[string]any{"token": auth.SignToken(a.Config, in.Sub, in.Role, time.Duration(in.TTL)*time.Second, time.Now())})
-	}))
+		token := auth.SignToken(a.Config, in.Sub, in.Role, time.Duration(in.TTL)*time.Second, time.Now())
+		return c.JSON(http.StatusCreated, map[string]any{"token": token})
+	})
 }

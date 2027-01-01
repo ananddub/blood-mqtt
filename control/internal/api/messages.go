@@ -7,78 +7,81 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/labstack/echo/v4"
+
 	"blood-mqtt/control/internal/rules"
 	"blood-mqtt/control/internal/store"
 	"blood-mqtt/control/internal/types"
 )
 
 // messageRoutes serves delayed publish, rewrites and auto-subscribe.
-func (a *Server) messageRoutes(handle func(string, http.HandlerFunc), list func(string, func() any)) {
-	c := a.Control
-	list("/api/delayed", func() any { return c.Engine.Delayed.List() })
-	handle("DELETE /api/delayed/{id}", func(w http.ResponseWriter, r *http.Request) {
-		id, err := strconv.ParseUint(r.PathValue("id"), 10, 64)
-		if err != nil || !c.Engine.Delayed.Remove(id) {
-			fail(w, notFound("delayed message"))
-			return
+func (a *Server) messageRoutes(r routes) {
+	p := a.Control
+	r.list("/delayed", func() any { return p.Engine.Delayed.List() })
+	r.delete("/delayed/:id", func(c echo.Context) error {
+		id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+		if err != nil || !p.Engine.Delayed.Remove(id) {
+			return notFound("delayed message")
 		}
-		w.WriteHeader(204)
+		return c.NoContent(http.StatusNoContent)
 	})
 
-	list("/api/rewrites", func() any { return append([]rules.Rewrite{}, c.Store.Get().Rewrites...) })
-	setRewrites := func() { _ = c.Engine.SetRewrites(c.Store.Get().Rewrites) }
-	handle("POST /api/rewrites", func(w http.ResponseWriter, r *http.Request) {
-		x, ok := read[rules.Rewrite](w, r)
-		if !ok {
-			return
+	r.list("/rewrites", func() any { return append([]rules.Rewrite{}, p.Store.Get().Rewrites...) })
+	setRewrites := func() { _ = p.Engine.SetRewrites(p.Store.Get().Rewrites) }
+	r.post("/rewrites", func(c echo.Context) error {
+		x, err := read[rules.Rewrite](c)
+		if err != nil {
+			return err
 		}
 		if x.ID == "" {
 			x.ID = types.NewID("rewrite-")
 		}
 		if err := rules.CheckRewrite(x); err != nil {
-			fail(w, err)
-			return
+			return invalid(err)
 		}
-		if a.update(w, 201, func(s *store.State) error {
+		if err := a.update(func(s *store.State) error {
 			if slices.ContainsFunc(s.Rewrites, func(o rules.Rewrite) bool { return o.ID == x.ID }) {
 				return httpError{409, "name_taken", "a rewrite with this id already exists"}
 			}
 			s.Rewrites = append(s.Rewrites, x)
 			return nil
-		}, setRewrites) {
-			writeJSON(w, 201, x)
+		}, setRewrites); err != nil {
+			return err
 		}
+		return c.JSON(http.StatusCreated, x)
 	})
-	handle("DELETE /api/rewrites/{id}", func(w http.ResponseWriter, r *http.Request) {
-		a.update(w, 204, func(s *store.State) error {
+	r.delete("/rewrites/:id", func(c echo.Context) error {
+		if err := a.update(func(s *store.State) error {
 			n := len(s.Rewrites)
-			s.Rewrites = slices.DeleteFunc(s.Rewrites, func(o rules.Rewrite) bool { return o.ID == r.PathValue("id") })
+			s.Rewrites = slices.DeleteFunc(s.Rewrites, func(o rules.Rewrite) bool { return o.ID == c.Param("id") })
 			if n == len(s.Rewrites) {
 				return notFound("rewrite")
 			}
 			return nil
-		}, setRewrites)
+		}, setRewrites); err != nil {
+			return err
+		}
+		return c.NoContent(http.StatusNoContent)
 	})
 
-	list("/api/auto-subscribe", func() any { return append([]rules.AutoSub{}, c.Store.Get().Auto...) })
-	handle("PUT /api/auto-subscribe", func(w http.ResponseWriter, r *http.Request) {
-		next, ok := read[[]rules.AutoSub](w, r)
-		if !ok {
-			return
+	r.list("/auto-subscribe", func() any { return append([]rules.AutoSub{}, p.Store.Get().Auto...) })
+	r.put("/auto-subscribe", func(c echo.Context) error {
+		next, err := read[[]rules.AutoSub](c)
+		if err != nil {
+			return err
 		}
 		if len(next) > 32 {
-			fail(w, errors.New("at most 32 auto-subscriptions"))
-			return
+			return invalid(errors.New("at most 32 auto-subscriptions"))
 		}
-		for _, a := range next {
-			plain := strings.NewReplacer("${clientid}", "c", "${username}", "u").Replace(a.Topic)
-			if !types.ValidFilter(plain) || a.QoS < 0 || a.QoS > 2 {
-				fail(w, errors.New("each needs a topic filter and a QoS of 0, 1 or 2"))
-				return
+		for _, sub := range next {
+			plain := strings.NewReplacer("${clientid}", "c", "${username}", "u").Replace(sub.Topic)
+			if !types.ValidFilter(plain) {
+				return invalid(errors.New("each needs a topic filter and a QoS of 0, 1 or 2"))
 			}
 		}
-		if a.update(w, 200, func(s *store.State) error { s.Auto = next; return nil }, c.PushPolicy) {
-			writeJSON(w, 200, next)
+		if err := a.update(func(s *store.State) error { s.Auto = next; return nil }, p.PushPolicy); err != nil {
+			return err
 		}
+		return c.JSON(http.StatusOK, next)
 	})
 }

@@ -4,46 +4,45 @@ import (
 	"net/http"
 	"slices"
 
+	"github.com/labstack/echo/v4"
+
 	"blood-mqtt/control/internal/gateway"
 	"blood-mqtt/control/internal/store"
 )
 
-func (a *Server) gatewayRoutes(handle func(string, http.HandlerFunc)) {
-	c := a.Control
-	handle("GET /api/gateways", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, 200, c.Gateways.Views(c.Store.Get().Gateways))
-	})
-	handle("PUT /api/gateways/{name}", func(w http.ResponseWriter, r *http.Request) {
-		name := r.PathValue("name")
+func (a *Server) gatewayRoutes(r routes) {
+	p := a.Control
+	views := func() any { return p.Gateways.Views(p.Store.Get().Gateways) }
+	r.list("/gateways", views)
+	r.put("/gateways/:name", func(c echo.Context) error {
+		name := c.Param("name")
 		if !slices.Contains(gateway.Names, name) {
-			fail(w, notFound("gateway"))
-			return
+			return notFound("gateway")
 		}
-		in, ok := read[gateway.Config](w, r)
-		if !ok {
-			return
+		in, err := read[gateway.Config](c)
+		if err != nil {
+			return err
 		}
 		if err := in.Validate(); err != nil {
-			fail(w, err)
-			return
+			return invalid(err)
 		}
-		c.GatewayMu.Lock()
-		defer c.GatewayMu.Unlock()
-		old := gateway.ConfigFor(c.Store.Get().Gateways, name)
-		if err := c.Gateways.Apply(name, in); err != nil {
+		p.GatewayMu.Lock()
+		defer p.GatewayMu.Unlock()
+		old := gateway.ConfigFor(p.Store.Get().Gateways, name)
+		if err := p.Gateways.Apply(name, in); err != nil {
 			// What ran before keeps running.
-			_ = c.Gateways.Apply(name, old)
-			writeError(w, 422, "cannot_listen", "cannot start the gateway: "+err.Error())
-			return
+			_ = p.Gateways.Apply(name, old)
+			return httpError{422, "cannot_listen", "cannot start the gateway: " + err.Error()}
 		}
-		if a.update(w, 200, func(s *store.State) error {
+		if err := a.update(func(s *store.State) error {
 			if s.Gateways == nil {
 				s.Gateways = map[string]gateway.Config{}
 			}
 			s.Gateways[name] = in
 			return nil
-		}, nil) {
-			writeJSON(w, 200, c.Gateways.Views(c.Store.Get().Gateways))
+		}, nil); err != nil {
+			return err
 		}
+		return c.JSON(http.StatusOK, views())
 	})
 }

@@ -21,8 +21,8 @@ type testResult struct {
 
 // testInput is a statement and the sample message to try it on.
 type TestInput struct {
-	SQL      string `json:"sql"`
-	Topic    string `json:"topic"`
+	SQL      string `json:"sql" validate:"required"`
+	Topic    string `json:"topic" validate:"required"`
 	Payload  string `json:"payload"`
 	ClientID string `json:"clientid"`
 	Username string `json:"username"`

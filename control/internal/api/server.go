@@ -3,9 +3,14 @@ package api
 
 import (
 	"io/fs"
+	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
+
+	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v4/middleware"
 
 	"blood-mqtt/control/internal/config"
 	"blood-mqtt/control/internal/connectors"
@@ -23,67 +28,125 @@ type Server struct {
 	Audit   *observability.Audit
 }
 
-// Handler serves the API and, from web, the dashboard.
-func (a *Server) Handler(web fs.FS) http.Handler {
-	routes := http.NewServeMux()
-	routes.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
-		status := "ok"
-		if !a.Core.Up() {
-			status = "degraded"
-		}
-		writeJSON(w, 200, map[string]string{"status": status})
-	})
-	routes.HandleFunc("GET /api/stats", a.guard(a.stats))
-	routes.HandleFunc("GET /api/clients/{id}", a.guard(a.client))
-	routes.HandleFunc("GET /api/bridges", a.guard(func(w http.ResponseWriter, r *http.Request) {
-		views := a.Manager.Views()
-		if a.Control != nil {
-			views = a.Control.WithRoutes(views)
-		}
-		writeJSON(w, 200, views)
-	}))
-	routes.HandleFunc("POST /api/bridges", a.guard(a.create))
-	routes.HandleFunc("POST /api/bridges/test", a.guard(a.test))
-	routes.HandleFunc("DELETE /api/bridges/{name}", a.guard(a.remove))
-	a.identityRoutes(routes)
-	if a.Control != nil {
-		a.controlRoutes(routes)
-	}
-	routes.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
-		writeError(w, 404, "not_found", "there is no such route")
-	})
-	routes.Handle("/", http.FileServerFS(web))
-
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		if strings.HasPrefix(r.URL.Path, "/api/") {
-			// Any origin is safe: the page sends the token itself, there are no cookies.
-			h := w.Header()
-			h.Set("Access-Control-Allow-Origin", "*")
-			h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-			h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-			h.Set("Cache-Control", "no-store")
-			if r.Method == http.MethodOptions {
-				w.WriteHeader(204)
-				return
-			}
-		}
-		routes.ServeHTTP(w, r)
-	})
+// routes registers API routes behind the role check.
+type routes struct {
+	group *echo.Group
+	guard echo.MiddlewareFunc
 }
 
-// controlRoutes adds everything the control plane serves.
-func (a *Server) controlRoutes(mux *http.ServeMux) {
-	handle := func(pattern string, h http.HandlerFunc) { mux.HandleFunc(pattern, a.guard(h)) }
-	list := func(pattern string, get func() any) {
-		handle("GET "+pattern, func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, get()) })
-	}
+func (r routes) add(methods []string, path string, h echo.HandlerFunc) {
+	r.group.Match(methods, path, h, plainParams, r.guard)
+}
 
-	a.monitorRoutes(handle)
-	a.otelRoutes(handle)
-	a.gatewayRoutes(handle)
-	a.ruleRoutes(handle, list)
-	a.schemaRoutes(handle, list)
-	a.messageRoutes(handle, list)
-	a.accessRoutes(handle, list)
+// get also answers HEAD.
+func (r routes) get(path string, h echo.HandlerFunc) {
+	r.add([]string{http.MethodGet, http.MethodHead}, path, h)
+}
+func (r routes) post(path string, h echo.HandlerFunc) { r.add([]string{http.MethodPost}, path, h) }
+func (r routes) put(path string, h echo.HandlerFunc)  { r.add([]string{http.MethodPut}, path, h) }
+func (r routes) delete(path string, h echo.HandlerFunc) {
+	r.add([]string{http.MethodDelete}, path, h)
+}
+
+// list serves what get returns.
+func (r routes) list(path string, get func() any) {
+	r.get(path, func(c echo.Context) error { return c.JSON(http.StatusOK, get()) })
+}
+
+// Handler serves the API and, from web, the dashboard.
+func (a *Server) Handler(web fs.FS) http.Handler { return a.Echo(web) }
+
+// Echo builds the router of the API and the dashboard.
+func (a *Server) Echo(web fs.FS) *echo.Echo {
+	e := echo.New()
+	e.HideBanner, e.HidePort = true, true
+	e.Binder = jsonBinder{}
+	e.Validator = newValidator()
+	e.HTTPErrorHandler = handleError
+	e.Pre(escapedPath)
+	e.Use(
+		middleware.RecoverWithConfig(middleware.RecoverConfig{
+			DisableStackAll: true,
+			LogErrorFunc: func(_ echo.Context, err error, stack []byte) error {
+				log.Printf("panic while serving a request: %v\n%s", err, stack)
+				return httpError{http.StatusInternalServerError, "internal", "the request could not be served"}
+			},
+		}),
+		responseHeaders,
+		// Any origin is safe: the page sends the token itself, there are no cookies.
+		middleware.CORSWithConfig(middleware.CORSConfig{
+			Skipper:      func(c echo.Context) bool { return !isAPI(c) },
+			AllowOrigins: []string{"*"},
+			AllowHeaders: []string{echo.HeaderAuthorization, echo.HeaderContentType},
+			AllowMethods: []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodOptions},
+		}),
+	)
+
+	group := e.Group("/api")
+	group.Match([]string{http.MethodGet, http.MethodHead}, "/health", a.health)
+	r := routes{group, a.guard}
+	r.get("/stats", a.stats)
+	r.get("/clients/:id", a.client)
+	a.bridgeRoutes(r)
+	a.identityRoutes(r)
+	if a.Control != nil {
+		a.monitorRoutes(r)
+		a.otelRoutes(r)
+		a.gatewayRoutes(r)
+		a.ruleRoutes(r)
+		a.schemaRoutes(r)
+		a.messageRoutes(r)
+		a.accessRoutes(r)
+	}
+	group.Any("/*", func(echo.Context) error { return echo.ErrNotFound })
+	e.Any("/*", echo.WrapHandler(http.FileServerFS(web)))
+	return e
+}
+
+func (a *Server) health(c echo.Context) error {
+	status := "ok"
+	if !a.Core.Up() {
+		status = "degraded"
+	}
+	return c.JSON(http.StatusOK, map[string]string{"status": status})
+}
+
+func isAPI(c echo.Context) bool { return strings.HasPrefix(c.Request().URL.Path, "/api/") }
+
+func responseHeaders(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		h := c.Response().Header()
+		h.Set(echo.HeaderXContentTypeOptions, "nosniff")
+		if isAPI(c) {
+			h.Set(echo.HeaderCacheControl, "no-store")
+		}
+		return next(c)
+	}
+}
+
+// escapedPath makes the router match the encoded path, so that an encoded "/"
+// stays inside its parameter.
+func escapedPath(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		u := c.Request().URL
+		u.RawPath = u.EscapedPath()
+		return next(c)
+	}
+}
+
+// plainParams decodes the path parameters. A parameter is one whole segment.
+func plainParams(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		values := c.ParamValues()[:len(c.ParamNames())]
+		decoded := make([]string, len(values))
+		for i, v := range values {
+			plain, err := url.PathUnescape(v)
+			if err != nil || v == "" || strings.Contains(v, "/") {
+				return echo.ErrNotFound
+			}
+			decoded[i] = plain
+		}
+		c.SetParamValues(decoded...)
+		return next(c)
+	}
 }

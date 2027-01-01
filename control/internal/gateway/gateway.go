@@ -19,10 +19,10 @@ import (
 // Config is the configuration of one listener.
 type Config struct {
 	Enabled bool   `json:"enabled"`
-	Listen  string `json:"listen"`
+	Listen  string `json:"listen" validate:"required"`
 	// QUIC only. Without files a self-signed certificate is made at start.
-	CertFile string `json:"cert_file,omitempty"`
-	KeyFile  string `json:"key_file,omitempty"`
+	CertFile string `json:"cert_file,omitempty" validate:"required_with=KeyFile"`
+	KeyFile  string `json:"key_file,omitempty" validate:"required_with=CertFile"`
 	// Allow0RTT accepts early data, which an attacker can replay.
 	Allow0RTT bool `json:"allow_0rtt,omitempty"`
 }

@@ -12,16 +12,16 @@ import (
 )
 
 type ACLRule struct {
-	Who    string `json:"who"` // anyone, user, client
-	Name   string `json:"name"`
-	Access string `json:"access"` // publish, subscribe, all
-	Effect string `json:"effect"` // allow, deny
-	Topic  string `json:"topic"`
+	Who    string `json:"who" validate:"required,oneof=anyone user client"` // anyone, user, client
+	Name   string `json:"name" validate:"required_unless=Who anyone"`
+	Access string `json:"access" validate:"required,oneof=publish subscribe all"` // publish, subscribe, all
+	Effect string `json:"effect" validate:"required,oneof=allow deny"`            // allow, deny
+	Topic  string `json:"topic" validate:"required"`
 }
 
 type ACL struct {
-	Fallback string    `json:"fallback"`
-	Rules    []ACLRule `json:"rules"`
+	Fallback string    `json:"fallback" validate:"required,oneof=allow deny"`
+	Rules    []ACLRule `json:"rules" validate:"max=10000,dive"`
 }
 
 func (r ACLRule) Validate() error {

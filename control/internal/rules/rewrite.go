@@ -11,9 +11,9 @@ import (
 // Rewrite republishes a matching topic under a new name.
 type Rewrite struct {
 	ID      string `json:"id"`
-	Filter  string `json:"filter"`
-	Pattern string `json:"pattern"`
-	Target  string `json:"target"` // $1, $2 name groups of Pattern
+	Filter  string `json:"filter" validate:"required"`
+	Pattern string `json:"pattern" validate:"required"`
+	Target  string `json:"target" validate:"required"` // $1, $2 name groups of Pattern
 }
 
 type compiledRewrite struct {

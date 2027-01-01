@@ -2,11 +2,12 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
 	"time"
+
+	"github.com/labstack/echo/v4"
 
 	"blood-mqtt/control/internal/config"
 	"blood-mqtt/control/internal/connectors"
@@ -17,53 +18,62 @@ import (
 // testTimeout stays under the 8 s the dashboard waits for an answer.
 const testTimeout = 6 * time.Second
 
-func readBridge(w http.ResponseWriter, r *http.Request) (config.Bridge, bool) {
-	var b config.Bridge
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
-	if err := dec.Decode(&b); err != nil {
-		writeError(w, 400, "invalid_json", "send a JSON object with name, kind, url and target (topic is optional)")
-		return b, false
-	}
-	if err := b.Validate(); err != nil {
-		writeError(w, 422, "invalid_bridge", err.Error())
-		return b, false
-	}
-	return b, true
+func (a *Server) bridgeRoutes(r routes) {
+	r.list("/bridges", func() any {
+		views := a.Manager.Views()
+		if a.Control != nil {
+			views = a.Control.WithRoutes(views)
+		}
+		return views
+	})
+	r.post("/bridges", a.createBridge)
+	r.post("/bridges/test", a.testBridge)
+	r.delete("/bridges/:name", a.removeBridge)
 }
 
-func (a *Server) create(w http.ResponseWriter, r *http.Request) {
-	b, ok := readBridge(w, r)
-	if !ok {
-		return
+func readBridge(c echo.Context) (config.Bridge, error) {
+	b, err := read[config.Bridge](c)
+	if err == nil {
+		if bad := b.Validate(); bad != nil {
+			err = httpError{422, "invalid_bridge", bad.Error()}
+		}
 	}
-	err := a.Manager.Add(b)
+	return b, err
+}
+
+var errConfigSave = httpError{500, "save_failed", "the configuration file could not be written"}
+
+func (a *Server) createBridge(c echo.Context) error {
+	b, err := readBridge(c)
+	if err != nil {
+		return err
+	}
+	err = a.Manager.Add(b)
 	var se *types.SaveError
 	switch {
 	case errors.Is(err, connectors.ErrNameTaken):
-		writeError(w, 409, "name_taken", err.Error())
+		return httpError{409, "name_taken", err.Error()}
 	case errors.As(err, &se):
 		log.Printf("cannot save the configuration: %v", se.Err)
-		writeError(w, 500, "save_failed", "the configuration file could not be written")
+		return errConfigSave
 	case err != nil:
-		writeError(w, 422, "invalid_bridge", redact.Error(err, b.URL, b.Headers))
-	default:
-		v, _ := a.Manager.View(b.Name)
-		writeJSON(w, 201, v)
+		return httpError{422, "invalid_bridge", redact.Error(err, b.URL, b.Headers)}
 	}
+	v, _ := a.Manager.View(b.Name)
+	return c.JSON(http.StatusCreated, v)
 }
 
-// test connects to the sink for real; nothing is saved.
-func (a *Server) test(w http.ResponseWriter, r *http.Request) {
-	b, ok := readBridge(w, r)
-	if !ok {
-		return
+// testBridge connects to the sink for real; nothing is saved.
+func (a *Server) testBridge(c echo.Context) error {
+	b, err := readBridge(c)
+	if err != nil {
+		return err
 	}
 	conn, err := connectors.New(b)
 	if err != nil {
-		writeError(w, 422, "invalid_bridge", redact.Error(err, b.URL, b.Headers))
-		return
+		return httpError{422, "invalid_bridge", redact.Error(err, b.URL, b.Headers)}
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), testTimeout)
+	ctx, cancel := context.WithTimeout(c.Request().Context(), testTimeout)
 	defer cancel()
 	began := time.Now()
 	result := make(chan error, 1)
@@ -78,29 +88,27 @@ func (a *Server) test(w http.ResponseWriter, r *http.Request) {
 		err = errors.New("timed out")
 	}
 	if err != nil {
-		writeError(w, 502, "connection_failed", "Connection failed: "+redact.Error(err, b.URL, b.Headers))
-		return
+		return httpError{502, "connection_failed", "Connection failed: " + redact.Error(err, b.URL, b.Headers)}
 	}
-	writeJSON(w, 200, map[string]any{"valid": true, "endpoint": redact.URL(b.URL), "latency_ms": time.Since(began).Milliseconds()})
+	return c.JSON(http.StatusOK, map[string]any{"valid": true, "endpoint": redact.URL(b.URL), "latency_ms": time.Since(began).Milliseconds()})
 }
 
-func (a *Server) remove(w http.ResponseWriter, r *http.Request) {
+func (a *Server) removeBridge(c echo.Context) error {
+	name := c.Param("name")
 	if a.Control != nil {
 		a.Control.RulesMu.Lock()
 		defer a.Control.RulesMu.Unlock()
-		if rule, used := a.Control.BridgeInUse(r.PathValue("name")); used {
-			writeError(w, 409, "in_use", "rule "+rule+" routes to this bridge")
-			return
+		if rule, used := a.Control.BridgeInUse(name); used {
+			return httpError{409, "in_use", "rule " + rule + " routes to this bridge"}
 		}
 	}
-	err := a.Manager.Remove(r.PathValue("name"))
+	err := a.Manager.Remove(name)
 	switch {
 	case errors.Is(err, connectors.ErrNotFound):
-		writeError(w, 404, "not_found", err.Error())
+		return httpError{404, "not_found", err.Error()}
 	case err != nil:
 		log.Printf("cannot save the configuration: %v", err)
-		writeError(w, 500, "save_failed", "the configuration file could not be written")
-	default:
-		w.WriteHeader(204)
+		return errConfigSave
 	}
+	return c.NoContent(http.StatusNoContent)
 }

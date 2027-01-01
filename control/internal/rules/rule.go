@@ -11,11 +11,11 @@ import (
 
 // Action is one thing a rule does with a matching message.
 type Action struct {
-	Type   string `json:"type"` // bridge, republish
-	Bridge string `json:"bridge,omitempty"`
+	Type   string `json:"type" validate:"required,oneof=bridge republish"` // bridge, republish
+	Bridge string `json:"bridge,omitempty" validate:"required_if=Type bridge"`
 	// Topic and Payload are templates: ${field.path} names a selected field or
 	// a message field, and ${error} and ${bridge} the failure in a fallback.
-	Topic   string `json:"topic,omitempty"`
+	Topic   string `json:"topic,omitempty" validate:"required_if=Type republish"`
 	Payload string `json:"payload,omitempty"`
 	QoS     int    `json:"qos,omitempty"`
 	Retain  bool   `json:"retain,omitempty"`
@@ -25,11 +25,11 @@ type Action struct {
 // gives up.
 type Rule struct {
 	ID       string   `json:"id"`
-	SQL      string   `json:"sql"`
+	SQL      string   `json:"sql" validate:"required"`
 	Enabled  bool     `json:"enabled"`
 	Schema   string   `json:"schema,omitempty"` // payloads that fail it skip the actions
-	Actions  []Action `json:"actions"`
-	Fallback []Action `json:"fallback,omitempty"`
+	Actions  []Action `json:"actions" validate:"max=16,dive"`
+	Fallback []Action `json:"fallback,omitempty" validate:"max=16,dive"`
 }
 
 type ruleStats struct {

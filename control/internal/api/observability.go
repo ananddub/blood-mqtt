@@ -5,75 +5,70 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/labstack/echo/v4"
+
 	"blood-mqtt/control/internal/observability"
 	"blood-mqtt/control/internal/store"
 	"blood-mqtt/control/internal/types"
 )
 
-func (a *Server) otelRoutes(handle func(string, http.HandlerFunc)) {
-	c := a.Control
+func (a *Server) otelRoutes(r routes) {
+	p := a.Control
 	view := func() any {
-		return map[string]any{"config": observability.PublicOTel(c.OTel.Config()), "status": c.OTel.Status()}
+		return map[string]any{"config": observability.PublicOTel(p.OTel.Config()), "status": p.OTel.Status()}
 	}
-	handle("GET /api/otel", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, view()) })
-	handle("PUT /api/otel", func(w http.ResponseWriter, r *http.Request) {
-		next, ok := read[observability.OTelConfig](w, r)
-		if !ok {
-			return
+	r.list("/otel", view)
+	r.put("/otel", func(c echo.Context) error {
+		next, err := read[observability.OTelConfig](c)
+		if err != nil {
+			return err
 		}
-		old := c.OTel.Config()
+		old := p.OTel.Config()
 		for k, v := range next.Headers {
 			// A stored header is sent on only to the endpoint it was given for.
 			if v == types.Hidden && next.Endpoint == old.Endpoint {
 				next.Headers[k] = old.Headers[k]
 			} else if v == types.Hidden {
-				fail(w, errors.New("type the header values again for a new endpoint"))
-				return
+				return invalid(errors.New("type the header values again for a new endpoint"))
 			}
 		}
 		if err := next.Validate(); err != nil {
-			fail(w, err)
-			return
+			return invalid(err)
 		}
-		if a.update(w, 200, func(s *store.State) error { s.OTel = next; return nil }, func() { c.OTel.Configure(next) }) {
-			writeJSON(w, 200, view())
+		if err := a.update(func(s *store.State) error { s.OTel = next; return nil }, func() { p.OTel.Configure(next) }); err != nil {
+			return err
 		}
+		return c.JSON(http.StatusOK, view())
 	})
 }
 
-func (a *Server) monitorRoutes(handle func(string, http.HandlerFunc)) {
+func (a *Server) monitorRoutes(r routes) {
 	mo := a.Control.Monitor
-	handle("GET /api/traces", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, mo.Tracer.List()) })
-	handle("POST /api/traces", func(w http.ResponseWriter, r *http.Request) {
-		in, ok := read[struct {
-			ClientID string `json:"client_id"`
-			Topic    string `json:"topic"`
-		}](w, r)
-		if !ok {
-			return
+	r.list("/traces", func() any { return mo.Tracer.List() })
+	r.post("/traces", func(c echo.Context) error {
+		in, err := read[traceRequest](c)
+		if err != nil {
+			return err
 		}
 		t, err := mo.Tracer.Start(in.ClientID, in.Topic)
 		if err != nil {
-			fail(w, err)
-			return
+			return invalid(err)
 		}
-		writeJSON(w, 201, t)
+		return c.JSON(http.StatusCreated, t)
 	})
-	handle("GET /api/traces/{id}", func(w http.ResponseWriter, r *http.Request) {
-		after, _ := strconv.ParseUint(r.URL.Query().Get("after"), 10, 64)
-		entries, ok := mo.Tracer.Entries(r.PathValue("id"), after)
+	r.get("/traces/:id", func(c echo.Context) error {
+		after, _ := strconv.ParseUint(c.QueryParam("after"), 10, 64)
+		entries, ok := mo.Tracer.Entries(c.Param("id"), after)
 		if !ok {
-			fail(w, notFound("trace"))
-			return
+			return notFound("trace")
 		}
-		writeJSON(w, 200, entries)
+		return c.JSON(http.StatusOK, entries)
 	})
-	handle("DELETE /api/traces/{id}", func(w http.ResponseWriter, r *http.Request) {
-		if !mo.Tracer.Stop(r.PathValue("id")) {
-			fail(w, notFound("trace"))
-			return
+	r.delete("/traces/:id", func(c echo.Context) error {
+		if !mo.Tracer.Stop(c.Param("id")) {
+			return notFound("trace")
 		}
-		w.WriteHeader(204)
+		return c.NoContent(http.StatusNoContent)
 	})
-	handle("GET /api/slow-subscribers", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, mo.Slow()) })
+	r.list("/slow-subscribers", func() any { return mo.Slow() })
 }

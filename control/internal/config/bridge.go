@@ -13,11 +13,11 @@ import (
 
 // Bridge is one [[bridges]] entry and the body of POST /api/bridges.
 type Bridge struct {
-	Name  string `toml:"name" json:"name"`
-	Kind  string `toml:"kind" json:"kind"`
+	Name  string `toml:"name" json:"name" validate:"required,maxbytes=64"`
+	Kind  string `toml:"kind" json:"kind" validate:"required"`
 	Topic string `toml:"topic" json:"topic"`
 	// URL may hold a password, so it is never returned or logged.
-	URL string `toml:"url" json:"url"`
+	URL string `toml:"url" json:"url" validate:"required"`
 	// Target: kafka topic, postgres table, rabbitmq exchange, redis
 	// channel prefix or key, nats subject prefix, mqtt topic prefix.
 	Target  string            `toml:"target,omitempty" json:"target"`

@@ -141,3 +141,15 @@ func (st *Store) Credentials() ([]auth.Backend, []auth.User) {
 	s := st.Get()
 	return s.Auth, s.Users
 }
+
+// The rest is what the other modules read of the saved state.
+
+func (st *Store) SavedRules() []rules.Rule            { return st.Get().Rules }
+func (st *Store) SavedSchemas() []rules.Schema        { return st.Get().Schemas }
+func (st *Store) SavedRewrites() []rules.Rewrite      { return st.Get().Rewrites }
+func (st *Store) SavedOTel() observability.OTelConfig { return st.Get().OTel }
+
+// Publishes judges a publish by the access rules the broker enforces.
+func (st *Store) Publishes(username, clientID, topic string) bool {
+	return st.AppliedACL().Publishes(username, clientID, topic)
+}
