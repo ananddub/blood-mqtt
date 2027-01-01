@@ -1,0 +1,329 @@
+// A burst written straight to its only subscriber, 5.0 bursts, and QoS 1
+// delivered and acknowledged in groups.
+// Run: blood test -k "direct"
+namespace blood_mqtt.broker
+
+/// A connection like the event loop's own: its channel takes `Chunk`s.
+fn chunked(
+    mut b: Broker,
+    client_id: str,
+    version: blood_mqtt.codec.Version,
+    inbox: std.sync.Channel<Chunk>,
+) -> u64 {
+    let conn = connect_to(mut b, connecting(client_id, true), version, .None, false, Outlet.Chunked(inbox.sink())) ?? 0u64
+    assert conn != 0u64
+    let _connack = writes(mut b, conn, inbox)
+    conn
+}
+
+/// Takes what is queued, as a writer would, and says what each write held.
+fn writes(mut b: Broker, conn: u64, inbox: std.sync.Channel<Chunk>) -> Vec<Vec<u8>> {
+    let all: Vec<Vec<u8>> = Vec.new()
+    loop {
+        let .Ok(chunk) = inbox.try_recv() else { break }
+        let bytes = std.bytes.Bytes.new()
+        Chunk.drain_into(move chunk, mut bytes)
+        b.drained(conn, bytes.len())
+        all.push(bytes.view_of().to_vec())
+    }
+    all
+}
+
+/// The packet ids of the QoS 1 PUBLISHes to `t` with one payload byte in `wire`,
+/// and their payloads.
+fn ids_in(wire: [u8], mut ids: Vec<u16>, mut payloads: Vec<u8>) {
+    let at = 0u64
+    while at < wire.len() {
+        assert (wire[at] & 0xF6u8) == 0x32u8
+        let total = 2u64 + wire[at + 1u64].to_u64()
+        ids.push(wire[at + 5u64].to_u16() * 256u16 + wire[at + 6u64].to_u16())
+        payloads.push(wire[at + total - 1u64])
+        at = at + total
+    }
+}
+
+test "direct: a 5.0 scan takes only empty property lists" {
+    let data = frame("t/1", 1u8, true)
+    let one = data.len()
+    append(mut data, frame("t/1", 2u8, true).view_of())
+    let same = scan_burst_as(data.view_of(), 4096u64, true)
+    assert same.count == 2u64 && same.length == data.len() && same.first == one
+    // A Payload Format Indicator is a property.
+    let tagged = data.view_of().to_vec()
+    append(mut tagged, [0x30u8, 9u8, 0u8, 3u8, 116u8, 47u8, 49u8, 2u8, 1u8, 1u8, 3u8])
+    assert scan_burst_as(tagged.view_of(), 4096u64, true).count == 2u64
+    // A packet that ends at the topic has no property list.
+    let short: Vec<u8> = [0x30u8, 3u8, 0u8, 1u8, 116u8]
+    assert scan_burst_as(short.view_of(), 4096u64, true).count == 0u64
+    assert scan_burst_as(short.view_of(), 4096u64, false).count == 1u64
+}
+
+test "direct: a 5.0 burst goes on as it came to 5.0 subscribers only" {
+    let five: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let old: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let out: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let broker = Broker.new(Config {})
+    let _f = listening(mut broker, "five", "t", blood_mqtt.codec.Version.V5, five)
+    let p = broker.connect_as(connecting("pub", true), blood_mqtt.codec.Version.V5, out.sink()) ?? 0u64
+    let data = frame("t", 1u8, true)
+    append(mut data, frame("t", 2u8, true).view_of())
+    let burst = scan_burst_as(data.view_of(), 4096u64, true)
+    broker.begin_batch()
+    assert publish_burst(mut broker, p, "t", data.view_of(), burst)
+    broker.end_batch()
+    assert std.bytes.eq(drain(five).view_of(), data.view_of())
+    let _o = listening(mut broker, "old", "t", blood_mqtt.codec.Version.V311, old)
+    broker.begin_batch()
+    assert !publish_burst(mut broker, p, "t", data.view_of(), burst)
+    broker.end_batch()
+    assert drain(five).is_empty() && drain(old).is_empty()
+    std.sync.Channel.release(move five)
+    std.sync.Channel.release(move old)
+    std.sync.Channel.release(move out)
+    Broker.close(move broker)
+}
+
+test "direct: only a sole, idle subscriber of the publisher's version and loop" {
+    let sub = std.sync.Channel.new<Chunk>(16u64)
+    let more = std.sync.Channel.new<Chunk>(16u64)
+    let out = std.sync.Channel.new<Chunk>(16u64)
+    let broker = Broker.new(Config {})
+    broker.watch(true)
+    let p = chunked(mut broker, "pub", blood_mqtt.codec.Version.V311, out)
+    let s = chunked(mut broker, "sub", blood_mqtt.codec.Version.V311, sub)
+    let _codes = broker.subscribe(s, 1u16, wanting("t", 0u8))
+    let data = frame("t", 1u8, false)
+    let burst = scan_burst(data.view_of(), 4096u64)
+    // Its SUBACK is still queued, and would be overtaken.
+    assert sole_subscriber(mut broker, p, "t", burst, 0u64).is_none()
+    let _suback = writes(mut broker, s, sub)
+    assert (sole_subscriber(mut broker, p, "t", burst, 0u64) ?? 0u64) == s
+    assert sole_subscriber(mut broker, p, "t", burst, 1u64).is_none()
+    assert sole_subscriber(mut broker, p, "nobody", burst, 0u64).is_none()
+    assert writes(mut broker, s, sub).is_empty()
+    let t = chunked(mut broker, "more", blood_mqtt.codec.Version.V311, more)
+    let _more = broker.subscribe(t, 1u16, wanting("t", 0u8))
+    let _sent = writes(mut broker, t, more)
+    assert sole_subscriber(mut broker, p, "t", burst, 0u64).is_none()
+    Broker.close(move broker)
+    drop_outbox(move sub)
+    drop_outbox(move more)
+    drop_outbox(move out)
+}
+
+test "direct: qos 1 of a batch goes in one write, and grouped PUBACKs refill the window at once" {
+    let sub = std.sync.Channel.new<Chunk>(64u64)
+    let out = std.sync.Channel.new<Chunk>(64u64)
+    let config = Config {}
+    config.max_inflight = 4u64
+    let broker = Broker.new(move config)
+    broker.watch(true)
+    let _p = chunked(mut broker, "pub", blood_mqtt.codec.Version.V311, out)
+    let s = chunked(mut broker, "sub", blood_mqtt.codec.Version.V311, sub)
+    let _codes = broker.subscribe(s, 1u16, wanting("t", 1u8))
+    let _suback = writes(mut broker, s, sub)
+
+    broker.begin_batch()
+    for n in 1u8..11u8 {
+        let _sent = try broker.publish(publication("t", [n], 1u8, false))
+    }
+    assert writes(mut broker, s, sub).is_empty()
+    broker.end_batch()
+    let first = writes(mut broker, s, sub)
+    assert first.len() == 1u64
+    let ids: Vec<u16> = Vec.new()
+    let payloads: Vec<u8> = Vec.new()
+    ids_in(first[0u64].view_of(), mut ids, mut payloads)
+    assert ids.len() == 4u64 && std.bytes.eq(payloads.view_of(), [1u8, 2u8, 3u8, 4u8])
+
+    // An unknown id among them changes nothing.
+    assert acknowledge_run(mut broker, s, [ids[0u64], 999u16, ids[1u64], ids[2u64], ids[3u64]])
+    let second = writes(mut broker, s, sub)
+    assert second.len() == 1u64
+    let next: Vec<u16> = Vec.new()
+    let rest: Vec<u8> = Vec.new()
+    ids_in(second[0u64].view_of(), mut next, mut rest)
+    assert std.bytes.eq(rest.view_of(), [5u8, 6u8, 7u8, 8u8])
+    assert acknowledge_run(mut broker, s, next.view_of())
+    let third = writes(mut broker, s, sub)
+    ids_in(third[0u64].view_of(), mut next, mut rest)
+    assert std.bytes.eq(rest.view_of(), [5u8, 6u8, 7u8, 8u8, 9u8, 10u8])
+    assert !acknowledge_run(mut broker, 999u64, next.view_of())
+    Broker.close(move broker)
+    drop_outbox(move sub)
+    drop_outbox(move out)
+}
+
+test "direct: qos 0 behind held back qos 1 does not overtake it" {
+    let sub = std.sync.Channel.new<Chunk>(64u64)
+    let out = std.sync.Channel.new<Chunk>(64u64)
+    let broker = Broker.new(Config {})
+    broker.watch(true)
+    let _p = chunked(mut broker, "pub", blood_mqtt.codec.Version.V311, out)
+    let s = chunked(mut broker, "sub", blood_mqtt.codec.Version.V311, sub)
+    let _codes = broker.subscribe(s, 1u16, wanting("t", 1u8))
+    let _suback = writes(mut broker, s, sub)
+    broker.begin_batch()
+    let _one = try broker.publish(publication("t", [1u8], 1u8, false))
+    let _two = try broker.publish(publication("t", [2u8], 0u8, false))
+    broker.end_batch()
+    let all: Vec<u8> = Vec.new()
+    let sent = writes(mut broker, s, sub)
+    for n in 0u64..sent.len() { append(mut all, sent[n].view_of()) }
+    assert all.len() > 2u64 && all[0u64] == 0x32u8
+    assert all[2u64 + all[1u64].to_u64()] == 0x30u8
+    Broker.close(move broker)
+    drop_outbox(move sub)
+    drop_outbox(move out)
+}
+
+/// Bytes of each numbered frame `flood` sends.
+const FLOOD_FRAME: u64 = 40u64
+
+/// Sent after the flood; above every number in it.
+const END_MARK: u64 = 10_000_000u64
+
+fn keep_marking(fd: std.os.Fd, v5: bool) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    try {
+        for k in 0u64..1_000u64 {
+            std.tasks.sleep(std.time.millis(20))?
+            let end: Vec<u8> = Vec.new()
+            numbered_frame(mut end, END_MARK + k, v5)
+            std.sys.Net.send(fd, end.view_of())?
+        }
+        true
+    } catch {
+        std.sys.IoError { path, kind } => false
+        std.tasks.Cancelled => false
+    }
+}
+
+/// Reads up to the end mark; false on a torn or out-of-order frame.
+fn read_in_order(sub: std.os.Fd) -> bool needs { std.sys.Net } {
+    try {
+        let got = std.bytes.Bytes.new()
+        let seen = 0u64
+        let last = 0u64
+        let at = 0u64
+        loop {
+            if std.sys.Net.recv_upto(sub, mut got, 65_536u64)? == 0u64 { return false }
+            while at + FLOOD_FRAME <= got.len() {
+                let packet = got.view_of()[at..at + FLOOD_FRAME]
+                if packet[0u64] != 0x30u8 || packet[1u64].to_u64() != FLOOD_FRAME - 2u64 { return false }
+                let n = 0u64
+                for i in FLOOD_FRAME - 4u64..FLOOD_FRAME { n = n * 256u64 + packet[i].to_u64() }
+                if (seen == 0u64 && n != 0u64) || (seen != 0u64 && n <= last) { return false }
+                last = n
+                seen = seen + 1u64
+                at = at + FLOOD_FRAME
+                if n >= END_MARK { return true }
+            }
+        }
+    } catch {
+        std.sys.IoError { path, kind } => false
+    }
+}
+
+/// Whether a lone subscriber that reads late gets only whole frames, in order,
+/// with the first and, after the flood, one published last.
+fn flood(port: u16, v5: bool) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    try {
+        let host = std.sys.SocketAddr.localhost(port)
+        let level: u8 = if v5 { 5u8 } else { 4u8 }
+        let sub = std.sys.Net.connect(host, .None)?
+        defer std.sys.Net.close_quiet(move sub)
+        let publisher = std.sys.Net.connect(host, .None)?
+        defer std.sys.Net.close_quiet(move publisher)
+        std.sys.Net.send(sub, flood_connect(115u8, level).view_of())?
+        let acks = std.bytes.Bytes.new()
+        take_in(sub, mut acks, if v5 { 5u64 } else { 4u64 })?
+        // Past the CONNACK, whatever its properties.
+        take_in(sub, mut acks, 2u64 + acks.view_of()[1u64].to_u64())?
+        let subscribe: Vec<u8> = if v5 {
+            [0x82u8, 7u8, 0u8, 1u8, 0u8, 0u8, 1u8, 116u8, 0u8]
+        } else {
+            [0x82u8, 6u8, 0u8, 1u8, 0u8, 1u8, 116u8, 0u8]
+        }
+        std.sys.Net.send(sub, subscribe.view_of())?
+        let suback = std.bytes.Bytes.new()
+        take_in(sub, mut suback, if v5 { 6u64 } else { 5u64 })?
+        std.sys.Net.send(publisher, flood_connect(112u8, level).view_of())?
+        let connack = std.bytes.Bytes.new()
+        take_in(publisher, mut connack, 4u64)?
+        take_in(publisher, mut connack, 2u64 + connack.view_of()[1u64].to_u64())?
+
+        let stream: Vec<u8> = Vec.new()
+        for n in 0u64..250_000u64 { numbered_frame(mut stream, n, v5) }
+        std.sys.Net.send(publisher, stream.view_of())?
+        // The subscriber's socket fills while nothing is read from it.
+        std.tasks.sleep(std.time.millis(200))?
+        let whole = false
+        scope {
+            // The flood may leave no room for one more, so the end mark is
+            // published again and again until one gets through.
+            let marker = fork { keep_marking(publisher, v5) }
+            whole = read_in_order(sub)
+            std.tasks.Task.cancel(move marker)
+        }
+        whole
+    } catch {
+        std.sys.IoError { path, kind } => false,
+        std.tasks.Cancelled => false,
+    }
+}
+
+fn flood_connect(id: u8, level: u8) -> Vec<u8> {
+    if level == 5u8 {
+        [0x10u8, 14u8, 0u8, 4u8, 77u8, 81u8, 84u8, 84u8, 5u8, 2u8, 0u8, 60u8, 0u8, 0u8, 1u8, id]
+    } else {
+        greeting(id)
+    }
+}
+
+/// A QoS 0 PUBLISH of `FLOOD_FRAME` bytes to `t` ending in `n`.
+fn numbered_frame(mut out: Vec<u8>, n: u64, v5: bool) {
+    out.push(0x30u8)
+    out.push((FLOOD_FRAME - 2u64).to_u8())
+    out.push(0u8)
+    out.push(1u8)
+    out.push(116u8)
+    if v5 { out.push(0u8) }
+    let used: u64 = if v5 { 6u64 } else { 5u64 }
+    for _ in used..FLOOD_FRAME - 4u64 { out.push(0x2Eu8) }
+    out.push(((n >> 24u64) & 255u64).to_u8())
+    out.push(((n >> 16u64) & 255u64).to_u8())
+    out.push(((n >> 8u64) & 255u64).to_u8())
+    out.push((n & 255u64).to_u8())
+}
+
+fn served_flood(v5: bool) -> bool needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs } {
+    try {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let broker = std.sync.Mutex.new(Broker.new(Config {}))
+        let stop = std.tasks.CancelSource.new()
+        let whole = false
+        scope {
+            let server = fork { serve(listener, broker, ServerOptions {}, stop) }
+            whole = flood(port, v5)
+            std.tasks.CancelSource.cancel(stop)
+            std.tasks.Task.join_ok(move server)
+        }
+        std.tasks.CancelSource.close(move stop)
+        Broker.close(std.sync.Mutex.into_inner(move broker))
+        whole
+    } catch {
+        std.sys.IoError { path, kind } => false,
+    }
+}
+
+@timeout(ms: 30000)
+test "direct: tcp a slow lone subscriber gets whole frames in order, 3.1.1" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert served_flood(false) }
+}
+
+@timeout(ms: 30000)
+test "direct: tcp a slow lone subscriber gets whole frames in order, 5.0" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert served_flood(true) }
+}

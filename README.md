@@ -40,8 +40,10 @@
 | Container image (compressed / on disk) | **1.36 MB** (`4.02 MB` on disk, `FROM scratch`) |
 
 The native figures were measured on Blood `0.0.30` (`x86_64-unknown-linux-musl`
-static build with pure-Blood `pkg/tls`, `std.sync.Shared` zero-copy fan-out, and
-publisher backpressure; 1 KiB fan-out reaches `2.32M msg/s` at `11 MiB` peak RAM).
+static build with pure-Blood `pkg/tls`, `std.sync.Shared` zero-copy fan-out,
+publisher backpressure, direct single-subscriber writes, MQTT 5.0 `scan_burst`,
+and QoS 1 batching: 1 KiB fan-out reaches `2.32M msg/s` at `11 MiB` peak RAM;
+1-core `mqtt-load` 1-to-1 reaches `20.2M msg/s` for 3.1.1 and `27.6M msg/s` for 5.0).
 `docker stats` counts the memory charged to the container; `VmRSS` also includes
 read-only mapped binary pages.
 

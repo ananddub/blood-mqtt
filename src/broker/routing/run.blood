@@ -67,11 +67,17 @@ struct Burst {
     largest: u64,
 }
 
-/// The `Burst` at the front of `data`, looking no further than `BATCH_BYTES` on
-/// and at no packet over `max_packet`. Only 3.1.1 packets with neither DUP nor
-/// RETAIN set and a minimal length are taken: those a broker sends on as they
-/// came. Whether the topic is one is for the decoder to say, of the first.
+/// `scan_burst_as` for 3.1.1.
 fn scan_burst(data: [u8], max_packet: u64) -> Burst {
+    scan_burst_as(data, max_packet, false)
+}
+
+/// The `Burst` at the front of `data`, looking no further than `BATCH_BYTES` on
+/// and at no packet over `max_packet`. Only packets with neither DUP nor RETAIN
+/// set and a minimal length, and from a 5.0 client (`v5`) an empty property
+/// list, are taken: those a broker sends on as they came. Whether the topic is
+/// one is for the decoder to say, of the first.
+fn scan_burst_as(data: [u8], max_packet: u64, v5: bool) -> Burst {
     let burst = Burst { length: 0u64, count: 0u64, first: 0u64, largest: 0u64 }
     // Where the first packet's topic field (its length and text) is.
     let topic_at = 0u64
@@ -96,8 +102,12 @@ fn scan_burst(data: [u8], max_packet: u64) -> Burst {
         let total = header + remaining
         if !whole || remaining < 2u64 || total > max_packet || at + total > data.len() { break }
         let name = data[at + header].to_u64() * 256u64 + data[at + header + 1u64].to_u64()
-        if name + 2u64 > remaining { break }
+        // A 5.0 packet has its property length after the topic.
+        let fixed: u64 = if v5 { name + 3u64 } else { name + 2u64 }
+        if fixed > remaining { break }
         let field = at + header
+        // Any property at all is for the decoder.
+        if v5 && data[field + name + 2u64] != 0u8 { break }
         if burst.count == 0u64 {
             topic_at = field
             topic_end = field + name + 2u64
@@ -113,32 +123,73 @@ fn scan_burst(data: [u8], max_packet: u64) -> Burst {
     burst
 }
 
+/// The session of `conn`, if a burst it sent to `topic` may go on as it came:
+/// nothing configured needs each message decoded, and the rules let it.
+fn burst_publisher(mut b: Broker, conn: u64, topic: str) -> Option<u64> {
+    if b.cluster || b.router.group_at.len() != 0u64 || b.router.identified.len() != 0u64 { return .None }
+    if b.config.publish_rate != 0u64 || Vec.len_linear(b.events) != 0u64 { return .None }
+    let .Some(i) = session_on(b, conn) else { return .None }
+    if !blood_mqtt.codec.is_valid_topic_name(topic) || !may_publish(mut b, i, topic) { return .None }
+    .Some(i)
+}
+
 /// Publishes a `Burst` from connection `conn`, sending the packets on as they
 /// are. False, with nothing done, if anything needs them decoded: a subscriber
-/// or publisher on 5.0, a rate limit, an event sink, a refusal, or whatever
+/// on the other version, a rate limit, an event sink, a refusal, or whatever
 /// rules out a run. `topic` is that of the first packet, decoded.
 fn publish_burst(mut b: Broker, conn: u64, topic: str, packets: [u8], burst: Burst) -> bool {
-    if !b.batching || b.cluster || b.router.group_at.len() != 0u64 || b.router.identified.len() != 0u64 { return false }
-    if b.config.publish_rate != 0u64 || Vec.len_linear(b.events) != 0u64 { return false }
-    let .Some(i) = session_on(b, conn) else { return false }
-    if b.sessions[i].version.is_v5() || !blood_mqtt.codec.is_valid_topic_name(topic) { return false }
-    if !may_publish(mut b, i, topic) { return false }
+    if !b.batching { return false }
+    let .Some(i) = burst_publisher(mut b, conn, topic) else { return false }
+    let v5 = b.sessions[i].version.is_v5()
     let publisher = b.sessions[i].key
     if !b.run.active || b.run.publisher != publisher || b.run.topic != topic {
         flush_run(mut b)
         begin_run(mut b, publisher, topic)
     }
-    if !b.run.v5.is_empty() || burst.largest > b.run.max_packet {
+    let other = if v5 { !b.run.v311.is_empty() } else { !b.run.v5.is_empty() }
+    if other || burst.largest > b.run.max_packet {
         flush_run(mut b)
         return false
     }
     b.tally.messages_in = b.tally.messages_in + burst.count
-    if !b.run.v311.is_empty() {
+    if v5 && !b.run.v5.is_empty() {
+        b.run.bytes5.push_bytes(packets)
+        b.run.count = b.run.count + burst.count
+        if b.run.bytes5.len() >= run_limit(b) { spill_run(mut b) }
+    } else if !v5 && !b.run.v311.is_empty() {
         b.run.bytes311.push_bytes(packets)
         b.run.count = b.run.count + burst.count
         if b.run.bytes311.len() >= run_limit(b) { spill_run(mut b) }
     }
     true
+}
+
+/// The connection a burst may be written to straight from the publisher's
+/// bytes: the only subscriber to `topic`, on event loop `shard`, speaking the
+/// publisher's version and with nothing queued or held back for it. Nothing is
+/// published or counted here; see `count_direct`.
+fn sole_subscriber(mut b: Broker, conn: u64, topic: str, burst: Burst, shard: u64) -> Option<u64> {
+    if !b.watched || b.run.active { return .None }
+    let .Some(i) = burst_publisher(mut b, conn, topic) else { return .None }
+    let v5 = b.sessions[i].version.is_v5()
+    let resolved = take_targets(mut b, b.sessions[i].key, topic)
+    let only: Option<u64> = if resolved.targets.len() == 1u64 { .Some(resolved.targets[0u64].session) } else { .None }
+    keep_targets(mut b, move resolved)
+    let .Some(s) = only else { return .None }
+    let to = b.sessions[s].conn
+    if to == 0u64 || b.sessions[s].version.is_v5() != v5 || burst.largest > b.sessions[s].max_packet { return .None }
+    // Anything still queued or held back would be overtaken.
+    if (b.held.lookup(to) ?? 0u64) != 0u64 || b.pending_index.lookup(to).is_some() { return .None }
+    let .Some(at) = link_of(b, to) else { return .None }
+    let links = Vec.view_linear(b.links)
+    if links[at].shard != shard || !(links[at].sink is .Chunked(_)) { return .None }
+    .Some(to)
+}
+
+/// Counts a burst of `count` messages written to its `sole_subscriber`.
+fn count_direct(mut b: Broker, count: u64) {
+    b.tally.messages_in = b.tally.messages_in + count
+    b.tally.messages_out = b.tally.messages_out + count
 }
 
 /// Publishes a QoS 0 message by way of a run, and says how many get it. `.None`
@@ -182,6 +233,8 @@ fn append_publish(mut out: std.bytes.Bytes, message: blood_mqtt.codec.Publish, v
 }
 
 fn begin_run(mut b: Broker, publisher: u64, topic: str) {
+    // QoS 1 held back for the batch goes ahead of the run.
+    send_unsent(mut b)
     let resolved = take_targets(mut b, publisher, topic)
     b.run.active = true
     b.run.publisher = publisher

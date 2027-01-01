@@ -183,6 +183,8 @@ pub linear struct Broker {
     priv timers: Timers,
     /// Sessions with a message due that their connection had no room for.
     priv stalled: std.Map<u64, bool>,
+    /// Session keys whose window has messages a batch has yet to send.
+    priv unsent: std.Map<u64, bool>,
     /// Something a snapshot holds has changed since the last one.
     priv changed: bool,
     /// Of the last snapshot written or restored.
@@ -307,6 +309,7 @@ pub fn Broker.new(move config: Config) -> Broker {
         chunk_hint: 0u64,
         timers: Timers.new(TIMER_TICK_NS),
         stalled: std.Map.new(),
+        unsent: std.Map.new(),
         changed: false,
         generation: 0u64,
         journal: Journal.off(),
@@ -330,7 +333,7 @@ pub fn Broker.new(move config: Config) -> Broker {
 /// Releases every connection's sink.
 pub fn Broker.close(move b: Broker) {
     b.publish_metrics()
-    let Broker { config, sessions, links, link_at, session_at, key_on, name_at, router, targets, retained, retained_at, retained_bytes, qos1_bytes, last_number, batching, pending, pending_index, watched, outbound, joining, held, flaps, tally, held_total, metrics, chunk_hint, timers, stalled, changed, generation, journal, cluster, interest, interest_version, links_in, from_peer, gossip, enhanced, auth_failures, events, events_dropped, run, congested, crowd, drained_total } = move b
+    let Broker { config, sessions, links, link_at, session_at, key_on, name_at, router, targets, retained, retained_at, retained_bytes, qos1_bytes, last_number, batching, pending, pending_index, watched, outbound, joining, held, flaps, tally, held_total, metrics, chunk_hint, timers, stalled, unsent, changed, generation, journal, cluster, interest, interest_version, links_in, from_peer, gossip, enhanced, auth_failures, events, events_dropped, run, congested, crowd, drained_total } = move b
     Vec.drain_with(move links) { move link => release_link(move link) }
     release_event_sinks(move events)
     std.sync.Shared.release(move metrics)

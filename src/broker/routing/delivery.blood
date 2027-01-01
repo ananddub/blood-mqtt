@@ -183,6 +183,7 @@ pub fn Broker.backlog(b: Broker) -> u64 {
 /// Queues what is held back for `conn`. A full queue loses it, as QoS 0 allows.
 fn flush(mut b: Broker, conn: u64) {
     flush_run(mut b)
+    send_unsent_to(mut b, conn)
     if b.pending.is_empty() { return }
     let .Some(i) = b.pending_index.lookup(conn) else { return }
     flush_at(mut b, i)
@@ -244,11 +245,32 @@ pub fn Broker.begin_batch(mut b: Broker) {
 pub fn Broker.end_batch(mut b: Broker) {
     flush_run(mut b)
     b.batching = false
+    send_unsent(mut b)
     for i in 0u64..b.pending.len() {
         flush_at(mut b, i)
     }
     b.pending.clear()
     b.pending_index.clear()
+}
+
+/// Sends the QoS 1 messages a batch has put in windows and not yet queued.
+fn send_unsent(mut b: Broker) {
+    if b.unsent.is_empty() { return }
+    let keys: Vec<u64> = Vec.new()
+    let waiting = b.unsent.keys_view()
+    for n in 0u64..waiting.len() { keys.push(waiting[n]) }
+    b.unsent.clear()
+    for n in 0u64..keys.len() {
+        if session_keyed(b, keys[n]) is .Some(i) { pump(mut b, i) }
+    }
+}
+
+/// `send_unsent` for one connection, ahead of anything else queued for it.
+fn send_unsent_to(mut b: Broker, conn: u64) {
+    if b.unsent.is_empty() { return }
+    let .Some(key) = b.key_on.lookup(conn) else { return }
+    if b.unsent.remove(key).is_none() { return }
+    if session_keyed(b, key) is .Some(i) { pump(mut b, i) }
 }
 
 /// Where the batch gathers `conn`'s messages.
@@ -330,6 +352,7 @@ fn deliver_qos0(
         count_qos0(mut b, queued, 1u64)
         return .Some(queued)
     }
+    send_unsent_to(mut b, conn)
     let held = pending_of(mut b, conn)
     b.pending[held].bytes.push_bytes(shared.forms[at].view_of())
     b.pending[held].count = b.pending[held].count + 1u64
@@ -343,6 +366,7 @@ fn gather_qos0(mut b: Broker, i: u64, message: blood_mqtt.codec.Publish, retain:
     let conn = b.sessions[i].conn
     let version = b.sessions[i].version
     let max_packet = b.sessions[i].max_packet
+    send_unsent_to(mut b, conn)
     let held = pending_of(mut b, conn)
     let added = try {
         blood_mqtt.codec.push_publish_qos0(
@@ -471,12 +495,50 @@ fn fill_window(mut b: Broker, i: u64) {
     }
 }
 
+/// Marks the message at `j` of session `i` as queued on its connection.
+fn mark_sent(mut b: Broker, i: u64, j: u64, now_ns: u64) {
+    if !b.sessions[i].inflight[j].sent && !(b.sessions[i].inflight[j].packet is .Pubrel(_)) {
+        b.tally.messages_out = b.tally.messages_out + 1u64
+    }
+    b.sessions[i].inflight[j].due = false
+    b.sessions[i].inflight[j].sent = true
+    b.sessions[i].inflight[j].sent_at_ns = now_ns
+}
+
+/// Queues the PUBLISH packets gathered in `batch` as one write and marks the
+/// messages at `places`. False, with them all still due, if the queue is full.
+fn send_gathered(
+    mut b: Broker,
+    i: u64,
+    mut batch: std.bytes.Bytes,
+    mut places: Vec<u64>,
+    now_ns: u64,
+) -> bool {
+    if batch.is_empty() { return true }
+    let bytes = std.mem.replace(mut batch, std.bytes.Bytes.new())
+    // A buffer mostly unused is copied, so that a queue holds what it counts.
+    let wire: Vec<u8> = if bytes.cap() > 2u64 * bytes.len() {
+        bytes.view_of().to_vec()
+    } else {
+        std.bytes.Bytes.into_vec(move bytes)
+    }
+    if !queue_wire(mut b, b.sessions[i].conn, move wire) { return false }
+    for n in 0u64..places.len() { mark_sent(mut b, i, places[n], now_ns) }
+    places.clear()
+    true
+}
+
 /// Queues the messages in the window that are due, oldest first, and stops at
 /// the first the connection has no room for, so that they stay in order. True if
-/// one was too large to ever send and left the window.
+/// one was too large to ever send and left the window. The server's own
+/// connections get neighbouring messages in one write; a channel brought to
+/// `Broker.connect` gets one packet at a time.
 fn send_due(mut b: Broker, i: u64, now_ns: u64) -> bool {
     let conn = b.sessions[i].conn
     if conn == 0u64 { return false }
+    let gathers = b.watched && takes_shared(b, conn)
+    let batch = std.bytes.Bytes.new()
+    let places: Vec<u64> = Vec.new()
     let dropped = false
     let full = false
     let j = 0u64
@@ -487,31 +549,52 @@ fn send_due(mut b: Broker, i: u64, now_ns: u64) -> bool {
         }
         let expires_ns = b.sessions[i].inflight[j].expires_ns
         let .Some(wire) = publish_wire(b, i, b.sessions[i].inflight[j].packet, expires_ns) else {
+            // Those gathered are all before `j`, so their places stand.
             discard(mut b, i, j)
             dropped = true
             continue
         }
         if b.sessions[i].inflight[j].packet is .Pubrel(_) {
             // The message budget does not apply to the four bytes of a PUBREL.
-            if !enqueue(mut b, conn, move wire) {
+            if !send_gathered(mut b, i, mut batch, mut places, now_ns) || !enqueue(mut b, conn, move wire) {
                 full = true
                 break
             }
+            mark_sent(mut b, i, j, now_ns)
         } else {
-            let again = b.sessions[i].inflight[j].sent
             // DUP is bit 3 of the first header byte.
-            if again { wire[0u64] = wire[0u64] | 0x08u8 }
-            if !enqueue_publish(mut b, conn, move wire) {
-                full = true
-                break
+            if b.sessions[i].inflight[j].sent { wire[0u64] = wire[0u64] | 0x08u8 }
+            if !batch.is_empty() {
+                let size = batch.len() + wire.len()
+                if size > BATCH_BYTES || (b.held.lookup(conn) ?? 0u64) + size > b.config.max_held_bytes {
+                    if !send_gathered(mut b, i, mut batch, mut places, now_ns) {
+                        full = true
+                        break
+                    }
+                }
             }
-            if !again { b.tally.messages_out = b.tally.messages_out + 1u64 }
+            if batch.is_empty() {
+                // What is held back for the connection goes first.
+                flush(mut b, conn)
+                if !has_room(b, conn, wire.len()) {
+                    full = true
+                    break
+                }
+            }
+            if gathers {
+                batch.push_bytes(wire.view_of())
+                places.push(j)
+            } else {
+                if !queue_wire(mut b, conn, move wire) {
+                    full = true
+                    break
+                }
+                mark_sent(mut b, i, j, now_ns)
+            }
         }
-        b.sessions[i].inflight[j].due = false
-        b.sessions[i].inflight[j].sent = true
-        b.sessions[i].inflight[j].sent_at_ns = now_ns
         j = j + 1u64
     }
+    if !send_gathered(mut b, i, mut batch, mut places, now_ns) { full = true }
     if full { b.stalled.insert(b.sessions[i].key, true) }
     arm_resend(mut b, i, now_ns)
     dropped
@@ -610,7 +693,14 @@ fn deliver(
     journal_queued(mut b, i, copy, expires_ns)
     b.sessions[i].queued.push_back(Kept { message: move copy, expires_ns })
     b.changed = true
-    pump(mut b, i)
+    let conn = b.sessions[i].conn
+    if b.batching && b.watched && conn != 0u64 && takes_shared(b, conn) {
+        // Into the window now; sent with the rest of the batch.
+        fill_window(mut b, i)
+        b.unsent.insert(b.sessions[i].key, true)
+    } else {
+        pump(mut b, i)
+    }
     .Some(true)
 }
 
@@ -630,12 +720,26 @@ fn inflight_qos(b: Broker, i: u64, j: u64) -> u8 {
     }
 }
 
-/// PUBACK: a QoS 1 message has arrived.
-fn acknowledge(mut b: Broker, i: u64, packet_id: u16) {
+/// Lets go of the QoS 1 message `packet_id`, if it is in the window.
+fn retire(mut b: Broker, i: u64, packet_id: u16) {
     if inflight_at(b, i, packet_id) is .Some(j) {
         if inflight_qos(b, i, j) == 1u8 { discard(mut b, i, j) }
     }
+}
+
+/// PUBACK: a QoS 1 message has arrived.
+fn acknowledge(mut b: Broker, i: u64, packet_id: u16) {
+    retire(mut b, i, packet_id)
     pump(mut b, i)
+}
+
+/// `acknowledge` for PUBACKs that came together, filling the window once. False,
+/// with nothing done, if `conn` has no session.
+fn acknowledge_run(mut b: Broker, conn: u64, packet_ids: [u16]) -> bool {
+    let .Some(i) = session_on(b, conn) else { return false }
+    for n in 0u64..packet_ids.len() { retire(mut b, i, packet_ids[n]) }
+    pump(mut b, i)
+    true
 }
 
 /// PUBREC: the client has a QoS 2 message, or with a `reason` of 0x80 and above

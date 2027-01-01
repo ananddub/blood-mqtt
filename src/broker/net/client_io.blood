@@ -63,13 +63,34 @@ fn gather(
     .None
 }
 
+fn puback_id(packet: blood_mqtt.codec.Packet) -> Option<u16> {
+    match packet {
+        blood_mqtt.codec.Packet.Puback { packet_id } => .Some(packet_id),
+        _ => .None,
+    }
+}
+
 /// Acts on a batch, stopping at the first packet that ends the connection.
 fn handle_batch(mut b: Broker, conn: u64, batch: [blood_mqtt.transport.Received]) -> Next {
     b.begin_batch()
     let next = Next.Continue
-    for i in 0u64..batch.len() {
+    let i = 0u64
+    while i < batch.len() {
+        // A run of PUBACKs is retired at once, and the window filled once.
+        let acked: Vec<u16> = Vec.new()
+        let n = i
+        while n < batch.len() {
+            let .Some(id) = puback_id(batch[n].packet) else { break }
+            acked.push(id)
+            n = n + 1u64
+        }
+        if acked.len() > 1u64 && acknowledge_run(mut b, conn, acked.view_of()) {
+            i = n
+            continue
+        }
         next = b.handle_as(conn, batch[i].packet, batch[i].extras)
         if !(next is .Continue) { break }
+        i = i + 1u64
     }
     b.end_batch()
     next
@@ -250,13 +271,14 @@ fn report_drained(mut b: Broker, drained: [Drained]) {
 fn handle_burst(mut l: Loop, broker: std.sync.Mutex<Broker>, options: ServerOptions, i: u64) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Fs, Edge }
 {
-    let burst = scan_burst(l.clients[i].inbox.waiting(), options.max_packet)
+    let version = l.clients[i].version
+    let burst = scan_burst_as(l.clients[i].inbox.waiting(), options.max_packet, version.is_v5())
     // One alone costs no more the ordinary way.
     if burst.count < 2u64 { return false }
     let topic: str = ""
     try {
         let data = l.clients[i].inbox.waiting()[0u64..burst.first]
-        match blood_mqtt.codec.decode_as(data, options.max_packet, blood_mqtt.codec.Version.V311)? {
+        match blood_mqtt.codec.decode_as(data, options.max_packet, version)? {
             blood_mqtt.codec.Framed.Complete { packet, extras, version, used } => {
                 if packet is .Publish { publish } { topic = publish.topic.clone() }
             }
@@ -269,6 +291,7 @@ fn handle_burst(mut l: Loop, broker: std.sync.Mutex<Broker>, options: ServerOpti
     if topic.is_empty() { return false }
     let conn = l.clients[i].conn
     let shard = l.shard
+    if write_direct(mut l, broker, i, topic, burst) { return true }
     let writes = std.num.max(options.queue / 4u64, 1u64)
     let packets: Vec<u8> = l.clients[i].inbox.waiting()[0u64..burst.length].to_vec()
     let handled = broker.with { mut b =>
@@ -286,6 +309,48 @@ fn handle_burst(mut l: Loop, broker: std.sync.Mutex<Broker>, options: ServerOpti
     l.clients[i].inbox.skip(burst.length)
     l.clients[i].last_packet_ns = std.perf.now_ns()
     deliver_backlog(mut l, broker)
+    true
+}
+
+/// Where connection `conn` is, if it is a plain TCP client of this loop whose
+/// writer has nothing left to send.
+fn idle_writer(l: Loop, conn: u64) -> Option<u64> {
+    let .Some(id) = l.by_conn.lookup(conn) else { return .None }
+    let .Some(j) = l.at.lookup(id) else { return .None }
+    if l.clients[j].wire != Wire.Tcp || l.clients[j].blocked || l.clients[j].closing_ns != 0u64 { return .None }
+    if l.clients[j].sent != l.clients[j].out.len() || Vec.view_linear(l.lent)[j].is_some() { return .None }
+    .Some(j)
+}
+
+/// Sends a burst from connection `i` to its only subscriber without the queue
+/// in between. False, with nothing done, unless that cannot overtake anything.
+/// What the socket does not take stays in `out`, ahead of anything queued later.
+fn write_direct(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64, topic: str, burst: Burst) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, Edge }
+{
+    let conn = l.clients[i].conn
+    let shard = l.shard
+    let found: Option<u64> = broker.with { mut b =>
+        report_drained(mut b, l.drained.view_of())
+        sole_subscriber(mut b, conn, topic, burst, shard)
+    }
+    l.drained.clear()
+    let .Some(to) = found else { return false }
+    let .Some(j) = idle_writer(l, to) else { return false }
+    broker.with { mut b => count_direct(mut b, burst.count) }
+    // Taken out, as the publisher may be its own subscriber.
+    let out = std.mem.replace(mut l.clients[j].out, std.bytes.Bytes.new())
+    out.clear()
+    out.push_bytes(l.clients[i].inbox.waiting()[0u64..burst.length])
+    l.clients[j].out = move out
+    l.clients[j].sent = 0u64
+    let now = std.perf.now_ns()
+    l.clients[j].filled_ns = now
+    if l.clients[j].out.cap() > SMALL_BUFFER { arm(mut l, j, now + IDLE_BUFFER_NS) }
+    l.clients[i].inbox.skip(burst.length)
+    l.clients[i].last_packet_ns = now
+    // Last, as a failed write closes the connection and moves the others.
+    write_client(mut l, broker, j)
     true
 }
 
@@ -308,7 +373,7 @@ fn handle_packets(
     batch.clear()
     let conn = l.clients[i].conn
     let version = l.clients[i].version
-    if !l.clients[i].pending && !version.is_v5() && handle_burst(mut l, broker, options, i) { return Step.More }
+    if !l.clients[i].pending && handle_burst(mut l, broker, options, i) { return Step.More }
     let answers = std.num.max(options.queue / 4u64, 1u64)
     let pending = l.clients[i].pending
     let limit: u64 = if pending { std.num.min(options.max_packet, PRE_CONNECT_BYTES) } else { options.max_packet }
