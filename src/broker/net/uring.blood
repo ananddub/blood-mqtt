@@ -1,0 +1,1590 @@
+// Optional Linux `io_uring` event loop (`ServerOptions.io_uring` / `--io-uring`).
+//
+// Uses `std.sys.Uring` (multishot `RECV` with the ring's 128 x 16 KiB provided
+// buffer ring, one-shot `ACCEPT`, ring-owned async `SEND`, relative `TIMEOUT`,
+// and `UringWake` eventfd wakes for sharded loops).
+//
+// Kept separate from the default `std.sys.Poll` (epoll) loop so the default
+// path pays zero branching or state overhead. If `std.sys.Uring.open` returns
+// `None` (non-Linux, kernel < 6.0, seccomp, or non-native `Net` layer), the
+// server logs a warning and falls back to `std.sys.Poll`.
+namespace blood_mqtt.broker
+
+/// Top bits of our 61-bit `user_data` identify the operation kind; bits 61..63
+/// are reserved by `std.sys.Uring` (`URING_USER_DATA_MAX`).
+const URING_ID_MASK: u64 = 0x00ff_ffff_ffff_ffffu64
+const URING_KIND_ACCEPT: u64 = 0x0100_0000_0000_0000u64
+const URING_KIND_RECV: u64 = 0x0200_0000_0000_0000u64
+const URING_KIND_SEND: u64 = 0x0300_0000_0000_0000u64
+const URING_KIND_TIME: u64 = 0x0400_0000_0000_0000u64
+const URING_KIND_WAKE: u64 = 0x0500_0000_0000_0000u64
+const URING_KIND_CANCEL: u64 = 0x0600_0000_0000_0000u64
+const URING_KIND_MASK: u64 = 0x1f00_0000_0000_0000u64
+
+/// Linux `ETIME` (not exported by `std.os`; matches `std.sys.URING_LINUX_ETIME`).
+const URING_ETIME: i32 = 62i32
+/// Flush queued SQEs early so bursts do not hit the 512-entry SQ ring limit.
+const URING_SQ_FLUSH_AT: u32 = 384u32
+/// Shortest blocking timeout armed with `push_timeout`.
+const URING_TIMEOUT_MIN_NS: u64 = 1_000_000u64
+/// Number of `Uring` drain rounds run at shutdown before `Uring.close`.
+const URING_SHUTDOWN_ROUNDS: u64 = 8u64
+
+/// One connection owned by a `UringLoop`.
+struct UringClient {
+    id: u64,
+    inbox: blood_mqtt.transport.Inbox,
+    /// Outbound bytes. Moved into `Uring.push_send` while `send_inflight` is
+    /// true and reclaimed with `take_send_buf` when the `SEND` CQE completes.
+    out: std.bytes.Bytes,
+    sent: u64,
+    filled_ns: u64,
+    conn: u64,
+    version: blood_mqtt.codec.Version,
+    last_packet_ns: u64,
+    allowed_ns: u64,
+    closing_ns: u64,
+    armed: u64,
+    wire: Wire,
+    peer: Option<std.sys.SocketAddr>,
+    open: bool,
+    upgraded: bool,
+    raw: std.bytes.Bytes,
+    ending: bool,
+    notified: bool,
+    pending: bool,
+    counted: Option<str>,
+    why: Why,
+    paused_ns: u64,
+    /// Multishot `RECV` is active on this socket. The fd must stay open until
+    /// its terminal (`!MORE`) CQE arrives or `Uring.close` finishes.
+    recv_armed: bool,
+    recv_cancel_sent: bool,
+    /// Ring-owned `SEND` is active on this socket.
+    send_inflight: bool,
+    send_cancel_sent: bool,
+    /// Waiting in `UringLoop.need_recv` or `UringLoop.need_send`.
+    want_recv: bool,
+    want_send: bool,
+    /// Ready to close once `!recv_armed && !send_inflight`.
+    dead: bool,
+}
+
+/// Everything one `io_uring` event loop owns.
+linear struct UringLoop {
+    ring: std.sys.Uring,
+    clients: Vec<UringClient>,
+    at: std.Map<u64, u64>,
+    sockets: Vec<std.os.Fd>,
+    outboxes: Vec<std.sync.Channel<Chunk>>,
+    engines: Vec<Option<blood_mqtt.transport.TlsEngine>>,
+    plain: std.bytes.Bytes,
+    framed: std.bytes.Bytes,
+    origins: Vec<str>,
+    by_conn: std.Map<u64, u64>,
+    accept_armed: Vec<bool>,
+    listening: bool,
+    timeout_armed: bool,
+    wake_armed: bool,
+    last_id: u64,
+    scratch: std.bytes.Bytes,
+    ready: Vec<u64>,
+    shard: u64,
+    drained: Vec<Drained>,
+    wake: Vec<u64>,
+    filling: bool,
+    more: bool,
+    congested: bool,
+    paused: Vec<u64>,
+    need_recv: Vec<u64>,
+    need_send: Vec<u64>,
+    drain_seen: u64,
+    drain_seen_ns: u64,
+    timers: Timers,
+    due: Vec<Due>,
+    journaling: bool,
+    addresses: std.sync.Shared<std.sync.Mutex<PerAddress>>,
+    wal_logged_ns: u64,
+}
+
+fn uring_new_loop(
+    move ring: std.sys.Uring,
+    shard: u64,
+    listener_count: u64,
+    ws_origins: [str],
+    journaling: bool,
+    move addresses: std.sync.Shared<std.sync.Mutex<PerAddress>>,
+) -> UringLoop {
+    let accept_armed: Vec<bool> = Vec.new()
+    for _ in 0u64..listener_count { accept_armed.push(false) }
+    UringLoop {
+        ring,
+        clients: Vec.new(),
+        at: std.Map.new(),
+        sockets: Vec.new_linear(),
+        outboxes: Vec.new_linear(),
+        engines: Vec.new_linear(),
+        plain: std.bytes.Bytes.new(),
+        framed: std.bytes.Bytes.new(),
+        origins: ws_origins.to_vec(),
+        by_conn: std.Map.new(),
+        accept_armed,
+        listening: false,
+        timeout_armed: false,
+        wake_armed: false,
+        last_id: MAX_LISTENERS - 1u64,
+        scratch: std.bytes.Bytes.with_capacity(READ_BYTES),
+        ready: Vec.new(),
+        shard,
+        drained: Vec.new(),
+        wake: Vec.new(),
+        filling: false,
+        more: false,
+        congested: false,
+        paused: Vec.new(),
+        need_recv: Vec.new(),
+        need_send: Vec.new(),
+        drain_seen: 0u64,
+        drain_seen_ns: 0u64,
+        timers: Timers.new(SLICE_NS),
+        due: Vec.new(),
+        journaling,
+        addresses: move addresses,
+        wal_logged_ns: 0u64,
+    }
+}
+
+/// Closes the ring first so no socket descriptor is ever closed while an
+/// in-flight `io_uring` operation still references it.
+fn uring_free_loop(move l: UringLoop) needs { std.sys.Net, Edge } {
+    let UringLoop {
+        ring, clients, at, sockets, outboxes, engines, plain, framed, origins, by_conn,
+        accept_armed, listening, timeout_armed, wake_armed, last_id, scratch, ready, shard,
+        drained, wake, filling, more, congested, paused, need_recv, need_send, drain_seen,
+        drain_seen_ns, timers, due, journaling, addresses, wal_logged_ns,
+    } = move l
+    std.sys.Uring.close(move ring)
+    std.sync.Shared.release_mutex(move addresses)
+    Vec.drain_with(move sockets) { move socket => std.sys.Net.close_quiet(move socket) }
+    Vec.drain_with(move outboxes) { move outbox => drop_outbox(move outbox) }
+    Vec.drain_with(move engines) { move engine =>
+        match move engine {
+            .Some(held) => Edge.free(move held),
+            .None => {}
+        }
+    }
+}
+
+fn uring_because(mut l: UringLoop, i: u64, why: Why) {
+    if l.clients[i].why == Why.Unsaid { l.clients[i].why = why }
+}
+
+fn uring_arm(mut l: UringLoop, i: u64, due_ns: u64) {
+    l.clients[i].armed = l.timers.arm(l.clients[i].id, l.clients[i].armed, due_ns, std.perf.now_ns())
+}
+
+fn uring_uncount(mut l: UringLoop, counted: Option<str>) {
+    if counted is .Some(ip) {
+        std.sync.Shared.with(l.addresses, { shared => shared.with { mut t => t.release(ip) } })
+    }
+}
+
+fn uring_flush_if_busy(mut l: UringLoop) {
+    if l.ring.sq_pending_count() >= URING_SQ_FLUSH_AT {
+        let _rc = l.ring.submit_and_wait(0u32)
+    }
+}
+
+fn uring_can_read(client: UringClient) -> bool {
+    if client.dead || client.closing_ns != 0u64 || client.paused_ns != 0u64 { return false }
+    if client.wire != Wire.Tcp && client.out.len() - client.sent > UNSENT_LIMIT { return false }
+    true
+}
+
+fn uring_mark_want_recv(mut l: UringLoop, i: u64) {
+    if !l.clients[i].want_recv {
+        l.clients[i].want_recv = true
+        l.need_recv.push(l.clients[i].id)
+    }
+}
+
+fn uring_mark_want_send(mut l: UringLoop, i: u64) {
+    if !l.clients[i].want_send {
+        l.clients[i].want_send = true
+        l.need_send.push(l.clients[i].id)
+    }
+}
+
+fn uring_arm_recv(mut l: UringLoop, i: u64) needs { std.sys.Net } {
+    if l.clients[i].recv_armed || !uring_can_read(l.clients[i]) { return }
+    let .Some(native) = std.sys.Net.native_fd(Vec.view_linear(l.sockets)[i]) else { return }
+    uring_flush_if_busy(mut l)
+    let ud = URING_KIND_RECV | l.clients[i].id
+    if l.ring.push_recv_mshot(native, ud) {
+        l.clients[i].recv_armed = true
+        l.clients[i].recv_cancel_sent = false
+        l.clients[i].want_recv = false
+    } else {
+        uring_mark_want_recv(mut l, i)
+    }
+}
+
+fn uring_cancel_recv(mut l: UringLoop, i: u64) {
+    if !l.clients[i].recv_armed || l.clients[i].recv_cancel_sent { return }
+    uring_flush_if_busy(mut l)
+    let target = URING_KIND_RECV | l.clients[i].id
+    if l.ring.push_cancel_recv(target, URING_KIND_CANCEL) {
+        l.clients[i].recv_cancel_sent = true
+    }
+}
+
+fn uring_cancel_send(mut l: UringLoop, i: u64) needs { std.sys.Net } {
+    if !l.clients[i].send_inflight || l.clients[i].send_cancel_sent { return }
+    if std.sys.Net.native_fd(Vec.view_linear(l.sockets)[i]) is .Some(native) {
+        l.ring.shutdown_rdwr(native)
+    }
+    uring_flush_if_busy(mut l)
+    let target = URING_KIND_SEND | l.clients[i].id
+    if l.ring.push_cancel_send(target, URING_KIND_CANCEL) {
+        l.clients[i].send_cancel_sent = true
+    }
+}
+
+fn uring_cancel_client_ops(mut l: UringLoop, i: u64) needs { std.sys.Net } {
+    if std.sys.Net.native_fd(Vec.view_linear(l.sockets)[i]) is .Some(native) {
+        l.ring.shutdown_rdwr(native)
+    }
+    uring_cancel_recv(mut l, i)
+    uring_cancel_send(mut l, i)
+}
+
+fn uring_try_reap_dead(mut l: UringLoop, i: u64) needs { std.sys.Net, Edge } {
+    if !l.clients[i].dead { return }
+    if l.clients[i].recv_armed || l.clients[i].send_inflight {
+        uring_cancel_client_ops(mut l, i)
+        return
+    }
+    uring_close_client(mut l, i)
+}
+
+fn uring_kill_client(mut l: UringLoop, i: u64) needs { std.sys.Net, Edge } {
+    l.clients[i].dead = true
+    l.clients[i].want_recv = false
+    l.clients[i].want_send = false
+    uring_try_reap_dead(mut l, i)
+}
+
+fn uring_close_client(mut l: UringLoop, i: u64) needs { std.sys.Net, Edge } {
+    let conn = l.clients[i].conn
+    if conn != 0u64 {
+        let peer = peer_text(l.clients[i].peer)
+        let why = l.clients[i].why.label()
+        Edge.log("level=info event=disconnect conn=$conn peer=$peer reason=$why")
+    }
+    let counted: Option<str> = if l.clients[i].counted is .Some(ip) { .Some(ip.clone()) } else { .None }
+    uring_uncount(mut l, counted)
+    let _by_conn = l.by_conn.remove(l.clients[i].conn)
+    let _at = l.at.remove(l.clients[i].id)
+    try {
+        let socket = Vec.swap_remove(mut l.sockets, i)?
+        std.sys.Net.close_quiet(move socket)
+        drop_outbox(Vec.swap_remove(mut l.outboxes, i)?)
+        match move Vec.swap_remove(mut l.engines, i)? {
+            .Some(engine) => Edge.free(move engine),
+            .None => {}
+        }
+        let _client = Vec.swap_remove(mut l.clients, i)?
+    } catch {
+        std.NotFound => assert false,
+    }
+    if i < l.clients.len() {
+        let moved = l.clients[i].id
+        l.at.insert(moved, i)
+    }
+}
+
+fn uring_begin_close(mut l: UringLoop, i: u64) {
+    if l.clients[i].closing_ns == 0u64 {
+        l.clients[i].closing_ns = std.perf.now_ns()
+        uring_arm(mut l, i, l.clients[i].closing_ns + FLUSH_NS)
+    }
+    l.clients[i].want_recv = false
+    uring_cancel_recv(mut l, i)
+}
+
+fn uring_leave(mut l: UringLoop, broker: std.sync.Mutex<Broker>, i: u64, goodbye: bool) {
+    let conn = l.clients[i].conn
+    if conn != 0u64 {
+        broker.with { mut b => if goodbye { b.disconnect(conn) } else { b.drop_connection(conn) } }
+    }
+    uring_begin_close(mut l, i)
+}
+
+fn uring_arm_listener(mut l: UringLoop, listener: std.os.Fd, index: u64) needs { std.sys.Net } {
+    if !l.listening || l.accept_armed[index] { return }
+    let .Some(native) = std.sys.Net.native_fd(listener) else { return }
+    uring_flush_if_busy(mut l)
+    if l.ring.push_accept(native, URING_KIND_ACCEPT | index) {
+        l.accept_armed[index] = true
+    }
+}
+
+fn uring_arm_listeners(mut l: UringLoop, first: std.os.Fd, rest: [std.os.Fd], options: ServerOptions)
+    needs { std.sys.Net }
+{
+    if l.clients.len() >= std.num.max(options.max_connections, 1u64) { return }
+    l.listening = true
+    uring_arm_listener(mut l, first, 0u64)
+    for n in 0u64..rest.len() {
+        uring_arm_listener(mut l, rest[n], n + 1u64)
+    }
+}
+
+fn uring_pause_listening(mut l: UringLoop) {
+    l.listening = false
+    for n in 0u64..l.accept_armed.len() {
+        if l.accept_armed[n] {
+            uring_flush_if_busy(mut l)
+            let _ok = l.ring.push_cancel_accept(URING_KIND_ACCEPT | n, URING_KIND_CANCEL)
+        }
+    }
+}
+
+fn uring_accept_one(
+    mut l: UringLoop,
+    move socket: std.os.Fd,
+    wire: Wire,
+    tls: [blood_mqtt.transport.TlsContext],
+    options: ServerOptions,
+) needs { std.sys.Net, Edge } {
+    let limit = std.num.max(options.max_connections, 1u64)
+    if l.clients.len() >= limit {
+        std.sys.Net.close_quiet(move socket)
+        uring_pause_listening(mut l)
+        return
+    }
+    let peer = Edge.peer(socket)
+    Edge.tune(socket)
+    let counted: Option<str> = .None
+    if options.max_per_ip != 0u64 {
+        if peer is .Some(address) {
+            let ip: str = "${address.with_port(0u16)}"
+            let outcome = std.sync.Shared.with(l.addresses, { shared =>
+                shared.with { mut t => t.admit(ip, options.max_per_ip) }
+            })
+            if outcome != Admission.Admitted {
+                if outcome == Admission.FirstRefused {
+                    Edge.log("level=warn event=per_ip_limit peer=$address limit=${options.max_per_ip}")
+                }
+                std.sys.Net.close_quiet(move socket)
+                return
+            }
+            counted = .Some(move ip)
+        }
+    }
+    let engine: Option<blood_mqtt.transport.TlsEngine> = if wire.is_tls() { Edge.engine(tls[0u64]) } else { .None }
+    if wire.is_tls() && !(engine is .Some(_)) {
+        uring_uncount(mut l, counted)
+        std.sys.Net.close_quiet(move socket)
+        match move engine {
+            .Some(unused) => Edge.free(move unused),
+            .None => {}
+        }
+        return
+    }
+    l.last_id = l.last_id + 1u64
+    let id = l.last_id
+    let i = l.clients.len()
+    Vec.push_linear(mut l.sockets, move socket)
+    Vec.push_linear(mut l.outboxes, std.sync.Channel.new<Chunk>(outbox_capacity(options.queue)))
+    Vec.push_linear(mut l.engines, move engine)
+    l.at.insert(id, i)
+    let now = std.perf.now_ns()
+    l.clients.push(UringClient {
+        id,
+        inbox: blood_mqtt.transport.Inbox.new(),
+        out: std.bytes.Bytes.new(),
+        sent: 0u64,
+        filled_ns: 0u64,
+        conn: 0u64,
+        version: blood_mqtt.codec.Version.V311,
+        last_packet_ns: now,
+        allowed_ns: options.connect_timeout_ms * 1_000_000u64,
+        closing_ns: 0u64,
+        armed: 0u64,
+        wire,
+        peer,
+        open: false,
+        upgraded: false,
+        raw: std.bytes.Bytes.new(),
+        ending: false,
+        notified: false,
+        pending: true,
+        counted: move counted,
+        why: Why.Unsaid,
+        paused_ns: 0u64,
+        recv_armed: false,
+        recv_cancel_sent: false,
+        send_inflight: false,
+        send_cancel_sent: false,
+        want_recv: false,
+        want_send: false,
+        dead: false,
+    })
+    uring_arm(mut l, i, now + options.connect_timeout_ms * 1_000_000u64)
+    uring_arm_recv(mut l, i)
+    if l.clients.len() >= limit { uring_pause_listening(mut l) }
+}
+
+// ---- TLS / WebSocket framing helpers for `UringLoop` ----
+
+fn uring_queue_sealed(mut l: UringLoop, i: u64, bytes: [u8]) -> bool needs { Edge } {
+    if !l.clients[i].send_inflight && l.clients[i].sent > SENT_KEPT {
+        let rest = std.bytes.Bytes.new()
+        let end = l.clients[i].out.len()
+        rest.push_bytes(l.clients[i].out.view_of()[l.clients[i].sent..end])
+        l.clients[i].out = move rest
+        l.clients[i].sent = 0u64
+    }
+    let engines = Vec.view_linear(l.engines)
+    match engines[i] {
+        .Some(engine) => Edge.seal(engine, bytes, mut l.clients[i].out),
+        .None => {
+            l.clients[i].out.push_bytes(bytes)
+            true
+        }
+    }
+}
+
+fn uring_queue_frame(mut l: UringLoop, i: u64, opcode: blood_mqtt.transport.WsOpcode, payload: [u8]) -> bool
+    needs { Edge }
+{
+    let frame = std.mem.replace(mut l.framed, std.bytes.Bytes.new())
+    frame.clear()
+    let made = try blood_mqtt.transport.ws_encode_frame(true, opcode, payload, .None, mut frame)
+    let queued = made.is_ok() && uring_queue_sealed(mut l, i, frame.view_of())
+    if frame.cap() <= 4u64 * WRITE_BYTES { l.framed = move frame }
+    queued
+}
+
+fn uring_queue_mqtt(mut l: UringLoop, i: u64, bytes: [u8]) -> bool needs { Edge } {
+    if l.clients[i].wire.is_websocket() {
+        uring_queue_frame(mut l, i, blood_mqtt.transport.WsOpcode.Binary, bytes)
+    } else {
+        uring_queue_sealed(mut l, i, bytes)
+    }
+}
+
+fn uring_queue_close_notify(mut l: UringLoop, i: u64) needs { Edge } {
+    if !l.clients[i].open || l.clients[i].notified { return }
+    l.clients[i].notified = true
+    let engines = Vec.view_linear(l.engines)
+    if engines[i] is .Some(engine) {
+        Edge.close_notify(engine, mut l.clients[i].out)
+    }
+}
+
+fn uring_take_frame(mut l: UringLoop, i: u64, frame: blood_mqtt.transport.WsFrame) -> bool
+    needs { Edge }
+{
+    match frame.opcode {
+        blood_mqtt.transport.WsOpcode.Binary | blood_mqtt.transport.WsOpcode.Continuation => {
+            l.clients[i].inbox.push(frame.payload.view_of())
+            true
+        }
+        blood_mqtt.transport.WsOpcode.Ping =>
+            uring_queue_frame(mut l, i, blood_mqtt.transport.WsOpcode.Pong, frame.payload.view_of()),
+        blood_mqtt.transport.WsOpcode.Pong => true,
+        blood_mqtt.transport.WsOpcode.Close => {
+            let _said = uring_queue_frame(mut l, i, blood_mqtt.transport.WsOpcode.Close, frame.payload.view_of())
+            false
+        }
+    }
+}
+
+fn uring_take_frames(mut l: UringLoop, i: u64) needs { Edge } {
+    let used = 0u64
+    let ended = false
+    if !l.clients[i].upgraded {
+        let response = std.bytes.Bytes.new()
+        try {
+            match blood_mqtt.transport.ws_accept(l.clients[i].raw.view_of())? {
+                blood_mqtt.transport.WsUpgrade.NeedMore => {}
+                blood_mqtt.transport.WsUpgrade.Accepted { response: text, used: head } => {
+                    if !l.origins.is_empty() {
+                        blood_mqtt.transport.check_ws_origin(l.clients[i].raw.view_of(), l.origins.view_of())?
+                    }
+                    response.push_str(text)
+                    used = head
+                    l.clients[i].upgraded = true
+                }
+            }
+        } catch {
+            error => {
+                response.push_str(blood_mqtt.transport.ws_rejection(error))
+                ended = true
+            }
+        }
+        if !response.is_empty() && !uring_queue_sealed(mut l, i, response.view_of()) { ended = true }
+    }
+    while l.clients[i].upgraded && !ended {
+        let end = l.clients[i].raw.len()
+        let decoded = try blood_mqtt.transport.ws_decode_frame(
+            l.clients[i].raw.view_of()[used..end], blood_mqtt.transport.WsRole.Server, WS_FRAME_LIMIT,
+        )
+        match move decoded {
+            .Ok(.NeedMore) => break,
+            .Ok(.Complete { frame, used: size }) => {
+                used = used + size
+                ended = !uring_take_frame(mut l, i, frame)
+            }
+            .Err(error) => { ended = true }
+        }
+    }
+    if used > 0u64 {
+        let rest = std.bytes.Bytes.new()
+        let end = l.clients[i].raw.len()
+        rest.push_bytes(l.clients[i].raw.view_of()[used..end])
+        l.clients[i].raw = move rest
+    }
+    if ended { l.clients[i].ending = true }
+}
+
+fn uring_unwrap_read(mut l: UringLoop, i: u64) needs { Edge } {
+    let websocket = l.clients[i].wire.is_websocket()
+    if !l.clients[i].wire.is_tls() {
+        l.clients[i].raw.push_bytes(l.scratch.view_of())
+        uring_take_frames(mut l, i)
+        return
+    }
+    l.plain.clear()
+    let engines = Vec.view_linear(l.engines)
+    if engines[i] is .Some(engine) {
+        let got = Edge.unseal(engine, l.scratch.view_of(), l.clients[i].open, mut l.plain, mut l.clients[i].out)
+        l.clients[i].open = got.open
+        if !got.sound { l.clients[i].ending = true }
+        if got.failed {
+            uring_because(mut l, i, Why.TlsError)
+            let peer = peer_text(l.clients[i].peer)
+            Edge.log("level=warn event=tls_error peer=$peer")
+        }
+    }
+    if websocket {
+        l.clients[i].raw.push_bytes(l.plain.view_of())
+        uring_take_frames(mut l, i)
+    } else {
+        l.clients[i].inbox.push(l.plain.view_of())
+    }
+}
+
+// ---- Reading, protocol handling, and ring-owned writes ----
+
+fn uring_commit(mut l: UringLoop, broker: std.sync.Mutex<Broker>) -> bool needs { std.sys.Fs, Edge } {
+    let failed: Option<std.sys.IoKind> = broker.with { mut b =>
+        let failed: Option<std.sys.IoKind> = try { b.flush_journal()?; Option.None } catch {
+            std.sys.IoError { path, kind } => Option.Some(kind),
+        }
+        if failed is .Some(_) { std.sync.Shared.with(b.metrics, { m => m.add_wal_errors(1u64) }) }
+        failed
+    }
+    let .Some(kind) = failed else { return true }
+    let now = std.perf.now_ns()
+    if l.wal_logged_ns == 0u64 || now - l.wal_logged_ns >= WAL_LOG_NS {
+        l.wal_logged_ns = now
+        Edge.log("level=error event=wal_error kind=$kind")
+    }
+    false
+}
+
+/// Starts `out` over with what is waiting in the channel.
+fn uring_refill(mut l: UringLoop, i: u64) -> bool needs { Edge } {
+    l.clients[i].sent = 0u64
+    if l.clients[i].out.cap() > 4u64 * WRITE_BYTES { l.clients[i].out = std.bytes.Bytes.new() } else { l.clients[i].out.clear() }
+    uring_gather(mut l, i)
+}
+
+/// Moves what is waiting in the channel onto the end of `out`, up to
+/// `WRITE_BYTES`. While a `SEND` is in flight `out` holds what goes after it.
+/// False if TLS or WebSocket would not take it.
+fn uring_gather(mut l: UringLoop, i: u64) -> bool needs { Edge } {
+    let outboxes = Vec.view_linear(l.outboxes)
+    let taken = 0u64
+    let sealed = true
+    if l.clients[i].wire == Wire.Tcp {
+        let before = l.clients[i].out.len()
+        while l.clients[i].out.len() < WRITE_BYTES {
+            let .Ok(chunk) = outboxes[i].try_recv() else { break }
+            Chunk.drain_into(move chunk, mut l.clients[i].out)
+        }
+        taken = l.clients[i].out.len() - before
+    } else if l.clients[i].out.len() < WRITE_BYTES {
+        let plain = std.mem.replace(mut l.plain, std.bytes.Bytes.new())
+        plain.clear()
+        while plain.len() < WRITE_BYTES {
+            let .Ok(chunk) = outboxes[i].try_recv() else { break }
+            Chunk.drain_into(move chunk, mut plain)
+        }
+        taken = plain.len()
+        if taken > 0u64 { sealed = uring_queue_mqtt(mut l, i, plain.view_of()) }
+        if plain.cap() <= 4u64 * WRITE_BYTES { l.plain = move plain }
+    }
+    if taken == 0u64 { return true }
+    l.clients[i].filled_ns = std.perf.now_ns()
+    if l.clients[i].out.cap() > SMALL_BUFFER { uring_arm(mut l, i, l.clients[i].filled_ns + IDLE_BUFFER_NS) }
+    l.drained.push(Drained { conn: l.clients[i].conn, size: taken })
+    sealed
+}
+
+fn uring_write_client(mut l: UringLoop, broker: std.sync.Mutex<Broker>, i: u64)
+    needs { std.sys.Net, std.sys.Fs, Edge }
+{
+    if l.clients[i].dead { return }
+    // The socket is busy, but the queue must still be emptied: the replies to
+    // one large read would otherwise overflow it before the `SEND` completes.
+    if l.clients[i].send_inflight {
+        if !uring_gather(mut l, i) {
+            uring_because(mut l, i, Why.WriteError)
+            uring_leave(mut l, broker, i, false)
+            uring_kill_client(mut l, i)
+        } else if Vec.view_linear(l.outboxes)[i].is_closed() {
+            uring_because(mut l, i, Why.Released)
+            uring_begin_close(mut l, i)
+        }
+        return
+    }
+    if l.clients[i].sent >= l.clients[i].out.len() {
+        if !uring_refill(mut l, i) {
+            uring_because(mut l, i, Why.WriteError)
+            uring_leave(mut l, broker, i, false)
+            uring_kill_client(mut l, i)
+            return
+        }
+        if l.clients[i].out.is_empty() {
+            if Vec.view_linear(l.outboxes)[i].is_closed() {
+                uring_because(mut l, i, Why.Released)
+                uring_begin_close(mut l, i)
+            }
+            if l.clients[i].closing_ns != 0u64 { uring_queue_close_notify(mut l, i) }
+            if l.clients[i].out.is_empty() {
+                if l.clients[i].closing_ns != 0u64 { uring_kill_client(mut l, i) }
+                return
+            }
+        }
+    }
+    // Whatever is in `out` was recorded before it was queued, some of it perhaps
+    // behind an earlier `SEND`. A reply must not acknowledge what a crash would
+    // lose: the connection is cut instead, and the client sends again.
+    if l.journaling && !uring_commit(mut l, broker) {
+        uring_because(mut l, i, Why.WalError)
+        uring_leave(mut l, broker, i, false)
+        uring_kill_client(mut l, i)
+        return
+    }
+    if Vec.view_linear(l.outboxes)[i].is_closed() {
+        uring_because(mut l, i, Why.Released)
+        uring_begin_close(mut l, i)
+    }
+    let .Some(native) = std.sys.Net.native_fd(Vec.view_linear(l.sockets)[i]) else {
+        uring_leave(mut l, broker, i, false)
+        uring_kill_client(mut l, i)
+        return
+    }
+    uring_flush_if_busy(mut l)
+    let from = l.clients[i].sent
+    let tx = std.mem.replace(mut l.clients[i].out, std.bytes.Bytes.new())
+    let ud = URING_KIND_SEND | l.clients[i].id
+    match std.sys.Uring.push_send(mut l.ring, native, move tx, from, ud) {
+        std.sys.UringSendPush.Queued => {
+            l.clients[i].send_inflight = true
+            l.clients[i].send_cancel_sent = false
+            l.clients[i].want_send = false
+        }
+        std.sys.UringSendPush.Empty { buf } => {
+            l.clients[i].out = move buf
+            l.clients[i].sent = 0u64
+            l.clients[i].want_send = false
+            if l.clients[i].closing_ns != 0u64 { uring_kill_client(mut l, i) }
+        }
+        std.sys.UringSendPush.Full { buf } => {
+            l.clients[i].out = move buf
+            uring_mark_want_send(mut l, i)
+        }
+    }
+    // Pause reading on TLS/WS clients that exceed the unsent buffer bound.
+    if l.at.lookup(ud & URING_ID_MASK) is .Some(now_i) {
+        if !l.clients[now_i].dead && !uring_can_read(l.clients[now_i]) {
+            uring_cancel_recv(mut l, now_i)
+        }
+    }
+}
+
+fn uring_on_send_done(
+    mut l: UringLoop,
+    broker: std.sync.Mutex<Broker>,
+    id: u64,
+    res: i32,
+    has_buf: bool,
+) needs { std.sys.Net, std.sys.Fs, Edge } {
+    let reclaimed = if has_buf { l.ring.take_send_buf() } else { std.bytes.Bytes.new() }
+    let .Some(i) = l.at.lookup(id) else { return }
+    l.clients[i].send_inflight = false
+    l.clients[i].send_cancel_sent = false
+    if l.clients[i].dead {
+        uring_try_reap_dead(mut l, i)
+        return
+    }
+    if res < 0i32 {
+        if res == -std.os.EAGAIN || res == -std.os.EINTR {
+            if has_buf {
+                // Keep any newly queued bytes behind the unsent tail.
+                if !l.clients[i].out.is_empty() {
+                    let from = l.clients[i].sent
+                    let merged = std.bytes.Bytes.new()
+                    merged.push_bytes(reclaimed.view_of()[from..reclaimed.len()])
+                    merged.push_bytes(l.clients[i].out.view_of())
+                    l.clients[i].out = move merged
+                    l.clients[i].sent = 0u64
+                } else {
+                    l.clients[i].out = move reclaimed
+                }
+            }
+            uring_write_client(mut l, broker, i)
+            return
+        }
+        uring_because(mut l, i, Why.WriteError)
+        uring_leave(mut l, broker, i, false)
+        uring_kill_client(mut l, i)
+        return
+    }
+    let next_from = l.clients[i].sent + res.to_u64()
+    if has_buf && next_from < reclaimed.len() {
+        // Partial send: re-queue the remaining slice (and preserve any bytes
+        // appended to `out` while this send was in flight).
+        if !l.clients[i].out.is_empty() {
+            let merged = std.bytes.Bytes.new()
+            merged.push_bytes(reclaimed.view_of()[next_from..reclaimed.len()])
+            merged.push_bytes(l.clients[i].out.view_of())
+            l.clients[i].out = move merged
+            l.clients[i].sent = 0u64
+        } else {
+            l.clients[i].out = move reclaimed
+            l.clients[i].sent = next_from
+        }
+        uring_write_client(mut l, broker, i)
+        return
+    }
+    // Reclaim the completed send buffer for reuse when nothing else was appended.
+    if has_buf && l.clients[i].out.is_empty() && reclaimed.cap() <= 4u64 * WRITE_BYTES {
+        reclaimed.clear()
+        l.clients[i].out = move reclaimed
+    }
+    l.clients[i].sent = 0u64
+    uring_write_client(mut l, broker, i)
+    if l.at.lookup(id) is .Some(now_i) {
+        if !l.clients[now_i].dead && !l.clients[now_i].recv_armed && uring_can_read(l.clients[now_i]) {
+            uring_arm_recv(mut l, now_i)
+        }
+    }
+}
+
+fn uring_report_refusal(mut l: UringLoop, i: u64) needs { Edge } {
+    let outboxes = Vec.view_linear(l.outboxes)
+    let .Ok(chunk) = outboxes[i].try_recv() else { return }
+    let bytes = std.bytes.Bytes.new()
+    Chunk.drain_into(move chunk, mut bytes)
+    let wire = bytes.view_of()
+    if wire.len() >= 4u64 && wire[0u64] == 0x20u8 {
+        let code = wire[3u64]
+        let denied = code == 4u8 || code == 5u8 || code == 0x86u8 || code == 0x87u8 || code == 0x8Cu8
+        let event: str = if denied { "auth_failure" } else { "connect_refused" }
+        let peer = peer_text(l.clients[i].peer)
+        Edge.log("level=warn event=$event peer=$peer code=$code")
+    }
+    let _queued = uring_queue_mqtt(mut l, i, wire)
+}
+
+fn uring_cut_if_hoarding(mut l: UringLoop, broker: std.sync.Mutex<Broker>, i: u64) -> bool
+    needs { std.sys.Net, std.sys.Fs, Edge }
+{
+    if !l.clients[i].pending || l.clients[i].raw.len() + l.clients[i].inbox.len() <= PRE_CONNECT_BYTES {
+        return false
+    }
+    let peer = peer_text(l.clients[i].peer)
+    Edge.log("level=warn event=pre_connect_limit peer=$peer")
+    uring_because(mut l, i, Why.Violation)
+    uring_leave(mut l, broker, i, false)
+    uring_write_client(mut l, broker, i)
+    true
+}
+
+fn uring_greet(
+    mut l: UringLoop,
+    broker: std.sync.Mutex<Broker>,
+    i: u64,
+    received: blood_mqtt.transport.Received,
+) -> bool needs { ExternalAuth } {
+    match received.packet {
+        blood_mqtt.codec.Packet.Connect { connect } => {
+            let outboxes = Vec.view_linear(l.outboxes)
+            let shard = l.shard
+            let peer = l.clients[i].peer
+            let check = broker.with { b => b.password_check(connect, received.version, peer) }
+            let verified = check is .Some(work) && work.verify()
+            let accepted = broker.with { mut b =>
+                join_on(mut b, shard)
+                let conn = connect_to(mut b, connect, received.version, peer, verified, Outlet.Chunked(outboxes[i].sink()))
+                let waiting = false
+                if conn is .Some(number) {
+                    b.set_peer(number, peer)
+                    waiting = b.enhanced.pending.get_view(number).is_some()
+                }
+                Joined { conn, waiting }
+            }
+            let .Some(conn) = accepted.conn else { return false }
+            l.clients[i].conn = conn
+            l.clients[i].pending = accepted.waiting
+            l.clients[i].version = received.version
+            l.clients[i].allowed_ns = connect.keep_alive.to_u64() * 1_500_000_000u64
+            l.by_conn.insert(conn, l.clients[i].id)
+            let allowed = l.clients[i].allowed_ns
+            if allowed != 0u64 { uring_arm(mut l, i, l.clients[i].last_packet_ns + allowed) }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn uring_handle_connect(mut l: UringLoop, broker: std.sync.Mutex<Broker>, options: ServerOptions, i: u64) -> Step
+    needs { std.sys.Net, std.sys.Fs, Edge, ExternalAuth }
+{
+    let first: Vec<blood_mqtt.transport.Received> = Vec.new()
+    let bad = try {
+        let limit = std.num.min(options.max_packet, PRE_CONNECT_BYTES)
+        if blood_mqtt.transport.buffered_as(mut l.clients[i].inbox, limit, blood_mqtt.codec.Version.V311)?
+            is .Some(received)
+        {
+            first.push(move received)
+        }
+        false
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => true,
+    }
+    if !bad && first.is_empty() { return Step.Waiting }
+    l.clients[i].last_packet_ns = std.perf.now_ns()
+    if bad || !uring_greet(mut l, broker, i, first[0u64]) {
+        if !bad { uring_report_refusal(mut l, i) }
+        uring_because(mut l, i, if bad { Why.Malformed } else { Why.Violation })
+        uring_begin_close(mut l, i)
+        uring_write_client(mut l, broker, i)
+        return Step.Closed
+    }
+    Step.More
+}
+
+fn uring_idle_writer(l: UringLoop, conn: u64) -> Option<u64> {
+    let .Some(id) = l.by_conn.lookup(conn) else { return .None }
+    let .Some(j) = l.at.lookup(id) else { return .None }
+    if l.clients[j].dead || l.clients[j].wire != Wire.Tcp || l.clients[j].send_inflight || l.clients[j].closing_ns != 0u64 {
+        return .None
+    }
+    if l.clients[j].sent != l.clients[j].out.len() { return .None }
+    .Some(j)
+}
+
+fn uring_write_direct(mut l: UringLoop, broker: std.sync.Mutex<Broker>, i: u64, topic: str, burst: Burst) -> bool
+    needs { std.sys.Net, std.sys.Fs, Edge }
+{
+    let conn = l.clients[i].conn
+    let shard = l.shard
+    let found: Option<u64> = broker.with { mut b =>
+        report_drained(mut b, l.drained.view_of())
+        sole_subscriber(mut b, conn, topic, burst, shard)
+    }
+    l.drained.clear()
+    let .Some(to) = found else { return false }
+    let .Some(j) = uring_idle_writer(l, to) else { return false }
+    broker.with { mut b => count_direct(mut b, burst.count) }
+    let out = std.mem.replace(mut l.clients[j].out, std.bytes.Bytes.new())
+    out.clear()
+    out.push_bytes(l.clients[i].inbox.waiting()[0u64..burst.length])
+    l.clients[j].out = move out
+    l.clients[j].sent = 0u64
+    let now = std.perf.now_ns()
+    l.clients[j].filled_ns = now
+    if l.clients[j].out.cap() > SMALL_BUFFER { uring_arm(mut l, j, now + IDLE_BUFFER_NS) }
+    l.clients[i].inbox.skip(burst.length)
+    l.clients[i].last_packet_ns = now
+    uring_write_client(mut l, broker, j)
+    true
+}
+
+fn uring_handle_burst(mut l: UringLoop, broker: std.sync.Mutex<Broker>, options: ServerOptions, i: u64) -> bool
+    needs { std.sys.Net, std.sys.Fs, Edge }
+{
+    let version = l.clients[i].version
+    let burst = scan_burst_as(l.clients[i].inbox.waiting(), options.max_packet, version.is_v5())
+    if burst.count < 2u64 { return false }
+    let topic: str = ""
+    try {
+        let data = l.clients[i].inbox.waiting()[0u64..burst.first]
+        match blood_mqtt.codec.decode_as(data, options.max_packet, version)? {
+            blood_mqtt.codec.Framed.Complete { packet, extras, version, used } => {
+                if packet is .Publish { publish } { topic = publish.topic.clone() }
+            }
+            blood_mqtt.codec.Framed.NeedMore => {}
+        }
+    } catch {
+        blood_mqtt.codec.CodecError { fault } => return false,
+    }
+    if topic.is_empty() { return false }
+    let conn = l.clients[i].conn
+    let shard = l.shard
+    if uring_write_direct(mut l, broker, i, topic, burst) { return true }
+    let writes = std.num.max(options.queue / 4u64, 1u64)
+    let packets: Vec<u8> = l.clients[i].inbox.waiting()[0u64..burst.length].to_vec()
+    let handled = broker.with { mut b =>
+        report_drained(mut b, l.drained.view_of())
+        b.begin_batch()
+        let taken = publish_burst(mut b, conn, topic, packets.view_of(), burst)
+        b.end_batch()
+        take_wakes(mut b, shard, mut l.wake)
+        Burnt { taken, filling: filling(b, shard, writes), congested: take_congested(mut b) }
+    }
+    l.drained.clear()
+    l.filling = handled.filling
+    if handled.congested { l.congested = true }
+    if !handled.taken { return false }
+    l.clients[i].inbox.skip(burst.length)
+    l.clients[i].last_packet_ns = std.perf.now_ns()
+    uring_deliver_backlog(mut l, broker)
+    true
+}
+
+fn uring_handle_packets(
+    mut l: UringLoop,
+    broker: std.sync.Mutex<Broker>,
+    options: ServerOptions,
+    i: u64,
+    mut batch: Vec<blood_mqtt.transport.Received>,
+) -> Step needs { std.sys.Net, std.sys.Fs, Edge } {
+    batch.clear()
+    let conn = l.clients[i].conn
+    let version = l.clients[i].version
+    if !l.clients[i].pending && uring_handle_burst(mut l, broker, options, i) { return Step.More }
+    let answers = std.num.max(options.queue / 4u64, 1u64)
+    let pending = l.clients[i].pending
+    let limit: u64 = if pending { std.num.min(options.max_packet, PRE_CONNECT_BYTES) } else { options.max_packet }
+    let most: u64 = if pending { 1u64 } else { answers }
+    let bad = gather(mut l.clients[i].inbox, limit, version, most, mut batch)
+    if batch.is_empty() && bad.is_none() { return Step.Waiting }
+    let next = Next.Continue
+    if !batch.is_empty() {
+        l.clients[i].last_packet_ns = std.perf.now_ns()
+        let shard = l.shard
+        let writes = std.num.max(options.queue / 4u64, 1u64)
+        let handled = broker.with { mut b =>
+            report_drained(mut b, l.drained.view_of())
+            let next = handle_batch(mut b, conn, batch.view_of())
+            take_wakes(mut b, shard, mut l.wake)
+            let waiting = pending && b.enhanced.pending.get_view(conn).is_some()
+            Handled { next, filling: filling(b, shard, writes), waiting, congested: take_congested(mut b) }
+        }
+        l.drained.clear()
+        next = handled.next
+        l.filling = handled.filling
+        if handled.congested { l.congested = true }
+        l.clients[i].pending = handled.waiting
+        if pending && next is .Violation {
+            let peer = peer_text(l.clients[i].peer)
+            Edge.log("level=warn event=auth_failure peer=$peer")
+        }
+    }
+    match next {
+        Next.Continue => {
+            if bad is .Some(reason) {
+                let _told = broker.with { mut b => b.reject(conn, reason) }
+                uring_because(mut l, i, Why.Malformed)
+                uring_leave(mut l, broker, i, false)
+            }
+        }
+        Next.Goodbye => {
+            uring_because(mut l, i, Why.Goodbye)
+            uring_leave(mut l, broker, i, true)
+        }
+        Next.Violation => {
+            uring_because(mut l, i, Why.Violation)
+            uring_leave(mut l, broker, i, false)
+        }
+    }
+    uring_deliver_backlog(mut l, broker)
+    Step.More
+}
+
+fn uring_process_scratch(
+    mut l: UringLoop,
+    broker: std.sync.Mutex<Broker>,
+    options: ServerOptions,
+    id: u64,
+) needs { std.sys.Net, std.sys.Fs, Edge, ExternalAuth } {
+    let .Some(i) = l.at.lookup(id) else { return }
+    if l.clients[i].dead || l.clients[i].closing_ns != 0u64 { return }
+    if l.clients[i].wire == Wire.Tcp {
+        l.clients[i].inbox.push(l.scratch.view_of())
+    } else {
+        uring_unwrap_read(mut l, i)
+        if l.clients[i].inbox.len() == 0u64 && !l.clients[i].ending {
+            if uring_cut_if_hoarding(mut l, broker, i) { return }
+            if l.clients[i].sent < l.clients[i].out.len() { uring_write_client(mut l, broker, i) }
+            return
+        }
+    }
+    l.congested = false
+    let batch: Vec<blood_mqtt.transport.Received> = Vec.new()
+    loop {
+        let .Some(at) = l.at.lookup(id) else { return }
+        if l.clients[at].dead || l.clients[at].closing_ns != 0u64 { return }
+        let step = if l.clients[at].conn == 0u64 {
+            uring_handle_connect(mut l, broker, options, at)
+        } else {
+            uring_handle_packets(mut l, broker, options, at, mut batch)
+        }
+        match step {
+            Step.More => {}
+            Step.Waiting => {
+                if l.at.lookup(id) is .Some(now_at) {
+                    if uring_cut_if_hoarding(mut l, broker, now_at) { return }
+                }
+                break
+            }
+            Step.Closed => return,
+        }
+    }
+    if l.at.lookup(id) is .Some(at) {
+        l.clients[at].inbox.trim()
+        if l.congested && !l.clients[at].ending { uring_pause_reading(mut l, at) }
+        if l.clients[at].ending {
+            uring_because(mut l, at, Why.PeerClosed)
+            uring_leave(mut l, broker, at, false)
+            uring_write_client(mut l, broker, at)
+            return
+        }
+        let owed = l.clients[at].wire != Wire.Tcp && l.clients[at].sent < l.clients[at].out.len()
+        if owed || !(l.journaling && broker.with { b => b.batches_sync() }) { uring_write_client(mut l, broker, at) }
+    }
+}
+
+fn uring_pause_reading(mut l: UringLoop, i: u64) {
+    if l.clients[i].paused_ns == 0u64 { l.paused.push(l.clients[i].id) }
+    let now = std.perf.now_ns()
+    l.clients[i].paused_ns = now + LONGEST_PAUSE_NS
+    l.drain_seen_ns = now
+    l.clients[i].want_recv = false
+    uring_cancel_recv(mut l, i)
+}
+
+fn uring_resume_reading(mut l: UringLoop, broker: std.sync.Mutex<Broker>)
+    needs { std.sys.Net, std.sys.Fs, Edge }
+{
+    if l.paused.is_empty() { return }
+    let seen = broker.with { mut b =>
+        report_drained(mut b, l.drained.view_of())
+        Backlog { crowded: still_crowded(b), drained: b.drained_total }
+    }
+    l.drained.clear()
+    let now = std.perf.now_ns()
+    if seen.drained != l.drain_seen {
+        l.drain_seen = seen.drained
+        l.drain_seen_ns = now
+    }
+    let all = !seen.crowded || now - l.drain_seen_ns >= STOPPED_NS
+    let waiting = std.mem.replace(mut l.paused, Vec.new())
+    for n in 0u64..waiting.len() {
+        let .Some(i) = l.at.lookup(waiting[n]) else { continue }
+        if !all && l.clients[i].paused_ns > now {
+            l.paused.push(waiting[n])
+            continue
+        }
+        l.clients[i].paused_ns = 0u64
+        uring_arm_recv(mut l, i)
+        uring_write_client(mut l, broker, i)
+    }
+}
+
+fn uring_retry_pending(mut l: UringLoop, broker: std.sync.Mutex<Broker>)
+    needs { std.sys.Net, std.sys.Fs, Edge }
+{
+    if !l.need_recv.is_empty() {
+        let ids = std.mem.replace(mut l.need_recv, Vec.new())
+        for n in 0u64..ids.len() {
+            let .Some(i) = l.at.lookup(ids[n]) else { continue }
+            l.clients[i].want_recv = false
+            uring_arm_recv(mut l, i)
+        }
+    }
+    if !l.need_send.is_empty() {
+        let ids = std.mem.replace(mut l.need_send, Vec.new())
+        for n in 0u64..ids.len() {
+            let .Some(i) = l.at.lookup(ids[n]) else { continue }
+            l.clients[i].want_send = false
+            uring_write_client(mut l, broker, i)
+        }
+    }
+}
+
+fn uring_deliver_backlog(mut l: UringLoop, broker: std.sync.Mutex<Broker>)
+    needs { std.sys.Net, std.sys.Fs, Edge }
+{
+    if !l.filling { return }
+    l.filling = false
+    uring_deliver_ready(mut l, broker)
+}
+
+fn uring_deliver_ready(mut l: UringLoop, broker: std.sync.Mutex<Broker>)
+    needs { std.sys.Net, std.sys.Fs, Edge }
+{
+    let shard = l.shard
+    l.ready.clear()
+    broker.with { mut b =>
+        report_drained(mut b, l.drained.view_of())
+        take_ready_of(mut b, shard, mut l.ready)
+        take_wakes(mut b, shard, mut l.wake)
+        b.publish_metrics()
+    }
+    l.drained.clear()
+    l.more = false
+    if l.ready.is_empty() { return }
+    for n in 0u64..l.ready.len() {
+        let .Some(id) = l.by_conn.lookup(l.ready[n]) else { continue }
+        let .Some(i) = l.at.lookup(id) else { continue }
+        uring_write_client(mut l, broker, i)
+    }
+    l.more = broker.with { mut b =>
+        report_drained(mut b, l.drained.view_of())
+        take_wakes(mut b, shard, mut l.wake)
+        b.publish_metrics()
+        has_ready(b, shard)
+    }
+    l.drained.clear()
+}
+
+fn uring_release_idle_buffer(mut l: UringLoop, i: u64, now_ns: u64) {
+    if l.clients[i].send_inflight || l.clients[i].out.cap() <= SMALL_BUFFER || l.clients[i].sent != l.clients[i].out.len() {
+        return
+    }
+    if now_ns < l.clients[i].filled_ns || now_ns - l.clients[i].filled_ns < IDLE_BUFFER_NS { return }
+    l.clients[i].out = std.bytes.Bytes.new()
+    l.clients[i].sent = 0u64
+}
+
+fn uring_check_client(mut l: UringLoop, broker: std.sync.Mutex<Broker>, i: u64, now: u64)
+    needs { std.sys.Net, std.sys.Fs, Edge }
+{
+    if l.clients[i].dead {
+        uring_try_reap_dead(mut l, i)
+        return
+    }
+    uring_release_idle_buffer(mut l, i, now)
+    let closing = l.clients[i].closing_ns
+    if closing != 0u64 {
+        if now > closing && now - closing >= FLUSH_NS {
+            uring_kill_client(mut l, i)
+        } else {
+            uring_arm(mut l, i, closing + FLUSH_NS)
+        }
+        return
+    }
+    let allowed = l.clients[i].allowed_ns
+    let last = l.clients[i].last_packet_ns
+    if allowed != 0u64 && now > last && now - last >= allowed {
+        let conn = l.clients[i].conn
+        if conn != 0u64 {
+            broker.with { mut b =>
+                if b.version_of(conn).is_v5() {
+                    let _next = b.reject(conn, blood_mqtt.codec.REASON_KEEP_ALIVE_TIMEOUT)
+                }
+            }
+        }
+        uring_because(mut l, i, Why.KeepAlive)
+        uring_leave(mut l, broker, i, false)
+        uring_write_client(mut l, broker, i)
+        return
+    }
+    if allowed != 0u64 { uring_arm(mut l, i, last + allowed) }
+    if l.clients[i].out.cap() > SMALL_BUFFER {
+        let filled = l.clients[i].filled_ns
+        let idle_at: u64 = if now >= filled + IDLE_BUFFER_NS { now + IDLE_BUFFER_NS } else { filled + IDLE_BUFFER_NS }
+        uring_arm(mut l, i, idle_at)
+    }
+}
+
+fn uring_check_deadlines(mut l: UringLoop, broker: std.sync.Mutex<Broker>)
+    needs { std.sys.Net, std.sys.Fs, Edge }
+{
+    let now = std.perf.now_ns()
+    l.due.clear()
+    l.timers.take(now, mut l.due)
+    for n in 0u64..l.due.len() {
+        let due = l.due[n]
+        let .Some(i) = l.at.lookup(due.id) else { continue }
+        if l.clients[i].armed != due.tick { continue }
+        l.clients[i].armed = 0u64
+        uring_check_client(mut l, broker, i, now)
+    }
+}
+
+fn uring_turn_wait(l: UringLoop, slice: u64) -> u64 {
+    if l.more || !l.need_recv.is_empty() || !l.need_send.is_empty() { return 0u64 }
+    let base = if l.paused.is_empty() { slice } else { std.num.min(slice, READ_PAUSE_NS) }
+    std.num.max(base, URING_TIMEOUT_MIN_NS)
+}
+
+fn uring_send_wakes(mut l: UringLoop, wakes: [std.sys.UringWake]) {
+    if wakes.is_empty() {
+        l.wake.clear()
+        return
+    }
+    for i in 0u64..l.wake.len() {
+        let target = l.wake[i]
+        if target < wakes.len() { wakes[target].signal() }
+    }
+    l.wake.clear()
+}
+
+fn uring_wake_others(wakes: [std.sys.UringWake], own: u64) {
+    for i in 0u64..wakes.len() {
+        if i != own { wakes[i].signal() }
+    }
+}
+
+fn uring_drain_cqes(
+    mut l: UringLoop,
+    first: std.os.Fd,
+    rest: [std.os.Fd],
+    wires: [Wire],
+    tls: [blood_mqtt.transport.TlsContext],
+    broker: std.sync.Mutex<Broker>,
+    options: ServerOptions,
+    wakes: [std.sys.UringWake],
+    own: u64,
+) needs { std.sys.Net, std.sys.Fs, Edge, ExternalAuth } {
+    loop {
+        let cqe = l.ring.pop_cqe()
+        if !cqe.ok { break }
+        let kind = cqe.user_data & URING_KIND_MASK
+        let id = cqe.user_data & URING_ID_MASK
+        if kind == URING_KIND_TIME {
+            l.timeout_armed = false
+            continue
+        }
+        if kind == URING_KIND_CANCEL { continue }
+        if kind == URING_KIND_WAKE {
+            l.wake_armed = false
+            if own < wakes.len() { wakes[own].drain() }
+            continue
+        }
+        if kind == URING_KIND_ACCEPT {
+            if (cqe.flags & std.sys.URING_CQE_F_MORE) == 0u32 && id < l.accept_armed.len() {
+                l.accept_armed[id] = false
+            }
+            if cqe.res >= 0i32 {
+                if l.ring.take_accepted_fd() is .Some(socket) {
+                    uring_accept_one(mut l, move socket, wires[id], tls, options)
+                }
+                if l.listening && id < l.accept_armed.len() {
+                    if id == 0u64 { uring_arm_listener(mut l, first, id) } else { uring_arm_listener(mut l, rest[id - 1u64], id) }
+                }
+            } else if cqe.res == -std.os.EMFILE || cqe.res == -std.os.ENFILE || cqe.res == -std.os.ENOBUFS {
+                // Out of descriptors or buffers: pause until next slice.
+                uring_pause_listening(mut l)
+            } else if cqe.res != -std.os.ECANCELED && l.listening && id < l.accept_armed.len() {
+                if id == 0u64 { uring_arm_listener(mut l, first, id) } else { uring_arm_listener(mut l, rest[id - 1u64], id) }
+            }
+            continue
+        }
+        if kind == URING_KIND_RECV {
+            let has_buf = (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32
+            let more = (cqe.flags & std.sys.URING_CQE_F_MORE) != 0u32
+            let bid: u16 = (cqe.flags >> 16u32).to_u16()
+            l.scratch.clear()
+            if has_buf {
+                if cqe.res > 0i32 {
+                    l.ring.copy_buf_into(bid, cqe.res.to_u32(), mut l.scratch)
+                }
+                // Always return provided buffers immediately, even on error/close.
+                l.ring.recycle_buf(bid)
+            }
+            if !more {
+                if l.at.lookup(id) is .Some(i) {
+                    l.clients[i].recv_armed = false
+                    l.clients[i].recv_cancel_sent = false
+                }
+            }
+            if cqe.res > 0i32 && !l.scratch.is_empty() {
+                uring_process_scratch(mut l, broker, options, id)
+                if !wakes.is_empty() { uring_send_wakes(mut l, wakes) }
+                if !more {
+                    if l.at.lookup(id) is .Some(i) {
+                        if l.clients[i].dead {
+                            uring_try_reap_dead(mut l, i)
+                        } else if uring_can_read(l.clients[i]) {
+                            uring_arm_recv(mut l, i)
+                        }
+                    }
+                }
+                continue
+            }
+            if l.at.lookup(id) is .Some(i) {
+                if l.clients[i].dead {
+                    uring_try_reap_dead(mut l, i)
+                } else if cqe.res == 0i32 {
+                    uring_because(mut l, i, Why.PeerClosed)
+                    uring_leave(mut l, broker, i, false)
+                    uring_write_client(mut l, broker, i)
+                } else if cqe.res == -std.os.ENOBUFS || cqe.res == -std.os.EAGAIN || cqe.res == -std.os.EINTR {
+                    if !more && uring_can_read(l.clients[i]) { uring_mark_want_recv(mut l, i) }
+                } else if cqe.res == -std.os.ECANCELED {
+                    if !more && uring_can_read(l.clients[i]) { uring_mark_want_recv(mut l, i) }
+                } else {
+                    uring_because(mut l, i, Why.PeerClosed)
+                    uring_leave(mut l, broker, i, false)
+                    uring_write_client(mut l, broker, i)
+                }
+            }
+            continue
+        }
+        if kind == URING_KIND_SEND {
+            uring_on_send_done(mut l, broker, id, cqe.res, cqe.has_send_buf)
+            continue
+        }
+    }
+    l.ring.commit_cq()
+}
+
+fn uring_event_loop(
+    mut l: UringLoop,
+    first: std.os.Fd,
+    rest: [std.os.Fd],
+    wires: [Wire],
+    tls: [blood_mqtt.transport.TlsContext],
+    broker: std.sync.Mutex<Broker>,
+    options: ServerOptions,
+    stop: std.tasks.CancelSource,
+    wakes: [std.sys.UringWake],
+    own: u64,
+) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs, Edge, ExternalAuth } {
+    let redeliver_ns = options.redeliver_every_ms * 1_000_000u64
+    let slice: u64 = if options.poll_ns == 0u64 { SLICE_NS } else { options.poll_ns }
+    let checked_at = std.perf.now_ns()
+    let redelivered_at = checked_at
+    while !std.tasks.CancelToken.is_cancelled(std.tasks.CancelSource.token(stop)) && !std.tasks.scope_cancelled() {
+        if !wakes.is_empty() && !l.wake_armed && own < wakes.len() {
+            if l.ring.push_poll_wake(wakes[own], URING_KIND_WAKE) { l.wake_armed = true }
+        }
+        let wait_ns = uring_turn_wait(l, slice)
+        if wait_ns == 0u64 {
+            let _rc = l.ring.submit_and_wait(0u32)
+        } else {
+            if !l.timeout_armed {
+                if l.ring.push_timeout(wait_ns, URING_KIND_TIME) { l.timeout_armed = true }
+            }
+            let _rc = l.ring.submit_and_wait(1u32)
+        }
+        if own < wakes.len() { wakes[own].drain() }
+        uring_drain_cqes(mut l, first, rest, wires, tls, broker, options, wakes, own)
+        let now = std.perf.now_ns()
+        if (wakes.is_empty() || own == 0u64) && now - redelivered_at >= redeliver_ns {
+            redelivered_at = now
+            let _resent = broker.with { mut b => b.redeliver(now) }
+        }
+        if now - checked_at >= SLICE_NS {
+            checked_at = now
+            uring_check_deadlines(mut l, broker)
+            uring_arm_listeners(mut l, first, rest, options)
+        }
+        uring_deliver_ready(mut l, broker)
+        uring_resume_reading(mut l, broker)
+        uring_retry_pending(mut l, broker)
+        if !wakes.is_empty() { uring_send_wakes(mut l, wakes) }
+        if l.journaling { let _durable = uring_commit(mut l, broker) }
+    }
+}
+
+fn uring_shutdown(
+    mut l: UringLoop,
+    first: std.os.Fd,
+    rest: [std.os.Fd],
+    wires: [Wire],
+    tls: [blood_mqtt.transport.TlsContext],
+    broker: std.sync.Mutex<Broker>,
+    options: ServerOptions,
+    wakes: [std.sys.UringWake],
+    own: u64,
+) needs { std.sys.Net, std.sys.Fs, Edge, ExternalAuth } {
+    uring_pause_listening(mut l)
+    let i = l.clients.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if !l.clients[i].dead {
+            uring_leave(mut l, broker, i, false)
+            if !wakes.is_empty() { uring_wake_others(wakes, own) }
+            uring_kill_client(mut l, i)
+        }
+    }
+    if l.journaling { let _durable = uring_commit(mut l, broker) }
+    // Give the ring a few non-blocking passes to reap cancel CQEs cleanly; any
+    // remaining ops are cancelled & drained by `std.sys.Uring.close` before fds close.
+    for _ in 0u64..URING_SHUTDOWN_ROUNDS {
+        if l.clients.is_empty() { break }
+        let _rc = l.ring.submit_and_wait(0u32)
+        uring_drain_cqes(mut l, first, rest, wires, tls, broker, options, wakes, own)
+    }
+}
+
+/// Runs the single-loop broker on `std.sys.Uring`. Returns `false` if `io_uring`
+/// is unavailable so the caller can fall back to `std.sys.Poll`.
+fn try_run_uring_server(
+    first: std.os.Fd,
+    rest: [std.os.Fd],
+    wires: [Wire],
+    tls: [blood_mqtt.transport.TlsContext],
+    ws_origins: [str],
+    broker: std.sync.Mutex<Broker>,
+    options: ServerOptions,
+    stop: std.tasks.CancelSource,
+) -> bool needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs, Edge, ExternalAuth } {
+    let .Some(native) = std.sys.Net.native_fd(first) else {
+        Edge.log("level=warn event=io_uring_unavailable reason=non_native_socket fallback=epoll")
+        return false
+    }
+    let .Some(ring) = std.sys.Uring.open(native) else {
+        Edge.log("level=warn event=io_uring_unavailable reason=open_failed fallback=epoll")
+        return false
+    }
+    try {
+        std.sys.Net.set_nonblocking(first, true)?
+        for n in 0u64..rest.len() { std.sys.Net.set_nonblocking(rest[n], true)? }
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Uring.close(move ring)
+            Edge.log("level=warn event=io_uring_unavailable reason=nonblocking_failed fallback=epoll")
+            return false
+        }
+    }
+    let addresses = std.sync.Shared.new(std.sync.Mutex.new(PerAddress.new()))
+    let l = uring_new_loop(
+        move ring, 0u64, rest.len() + 1u64, ws_origins, broker.with { mut b => b.journaling() }, move addresses,
+    )
+    let no_wakes: Vec<std.sys.UringWake> = Vec.new_linear()
+    broker.with { mut b => b.watch(true) }
+    uring_arm_listeners(mut l, first, rest, options)
+    uring_event_loop(mut l, first, rest, wires, tls, broker, options, stop, Vec.view_linear(no_wakes), 0u64)
+    uring_shutdown(mut l, first, rest, wires, tls, broker, options, Vec.view_linear(no_wakes), 0u64)
+    broker.with { mut b => b.watch(false) }
+    uring_free_loop(move l)
+    Vec.drain_with(move no_wakes) { move w => std.sys.UringWake.close(move w) }
+    true
+}
+
+/// One `io_uring` shard. Opens its `Uring` on the shard's own thread to satisfy
+/// `IORING_SETUP_SINGLE_ISSUER`.
+fn run_uring_shard(
+    first: std.os.Fd,
+    rest: [std.os.Fd],
+    wires: [Wire],
+    tls: [blood_mqtt.transport.TlsContext],
+    ws_origins: [str],
+    broker: std.sync.Mutex<Broker>,
+    options: ServerOptions,
+    stop: std.tasks.CancelSource,
+    wakes: [std.sys.UringWake],
+    own: u64,
+    addresses: std.sync.Shared<std.sync.Mutex<PerAddress>>,
+) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs, Edge, ExternalAuth } {
+    let .Some(native) = std.sys.Net.native_fd(first) else { return }
+    let .Some(ring) = std.sys.Uring.open(native) else {
+        Edge.log("level=warn event=io_uring_shard_unavailable shard=$own")
+        return
+    }
+    let journaling = broker.with { mut b => b.journaling() }
+    let l = uring_new_loop(move ring, own, rest.len() + 1u64, ws_origins, journaling, std.sync.Shared.share(addresses))
+    uring_arm_listeners(mut l, first, rest, options)
+    uring_event_loop(mut l, first, rest, wires, tls, broker, options, stop, wakes, own)
+    uring_shutdown(mut l, first, rest, wires, tls, broker, options, wakes, own)
+    uring_free_loop(move l)
+}
+
+/// Whether `count` rings can be open at once. They are closed again.
+fn uring_probe(native: std.sys.NativeSocketFd, count: u64) -> bool needs { std.sys.Net } {
+    let rings: Vec<std.sys.Uring> = Vec.new_linear()
+    for _ in 0u64..count {
+        let .Some(ring) = std.sys.Uring.open(native) else { break }
+        Vec.push_linear(mut rings, move ring)
+    }
+    let all = Vec.len_linear(rings) == count
+    Vec.drain_with(move rings) { move ring => std.sys.Uring.close(move ring) }
+    all
+}
+
+/// Runs sharded `io_uring` event loops. Returns `false` before starting any
+/// shard if `io_uring` or `UringWake` cannot be opened on this host.
+fn try_run_uring_shards(
+    listeners: [std.os.Fd],
+    wires: [Wire],
+    tls: [blood_mqtt.transport.TlsContext],
+    ws_origins: [str],
+    broker: std.sync.Mutex<Broker>,
+    config: ShardConfig,
+    stop: std.tasks.CancelSource,
+) -> bool needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs, Edge, ExternalAuth } {
+    let each = wires.len()
+    let shards = listeners.len() / each
+    let .Some(native) = std.sys.Net.native_fd(listeners[0u64]) else {
+        Edge.log("level=warn event=io_uring_unavailable reason=non_native_socket fallback=epoll")
+        return false
+    }
+    // Each shard opens its ring on its own thread, too late to fall back, so a
+    // ring per shard is opened here first: a host that refuses `io_uring`, or
+    // not that many rings (locked-memory limit), is found out now.
+    if !uring_probe(native, shards) {
+        Edge.log("level=warn event=io_uring_unavailable reason=open_failed fallback=epoll")
+        return false
+    }
+    let wakes: Vec<std.sys.UringWake> = Vec.new_linear()
+    for _ in 0u64..shards {
+        let .Some(w) = std.sys.UringWake.open(native) else {
+            Vec.drain_with(move wakes) { move wake => std.sys.UringWake.close(move wake) }
+            Edge.log("level=warn event=io_uring_unavailable reason=wake_open_failed fallback=epoll")
+            return false
+        }
+        Vec.push_linear(mut wakes, move w)
+    }
+    try {
+        for n in 0u64..listeners.len() { std.sys.Net.set_nonblocking(listeners[n], true)? }
+    } catch {
+        std.sys.IoError { path, kind } => {
+            Vec.drain_with(move wakes) { move wake => std.sys.UringWake.close(move wake) }
+            Edge.log("level=warn event=io_uring_unavailable reason=nonblocking_failed fallback=epoll")
+            return false
+        }
+    }
+    broker.with { mut b => watch_shards(mut b, true, shards) }
+    let addresses = std.sync.Shared.new(std.sync.Mutex.new(PerAddress.new()))
+    scope {
+        let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for at in 0u64..shards {
+            Vec.push_linear(mut running, fork {
+                let options = shard_options(config.options, shards, at)
+                let from = at * each
+                run_uring_shard(
+                    listeners[from], listeners[from + 1u64..from + each], wires, tls,
+                    ws_origins, broker, options, stop, Vec.view_linear(wakes), at, addresses,
+                )
+            })
+        }
+        Vec.drain_with(move running) { move shard => std.tasks.Task.join_ok(move shard) }
+    }
+    std.sync.Shared.release_mutex(move addresses)
+    broker.with { mut b => b.watch(false) }
+    Vec.drain_with(move wakes) { move wake => std.sys.UringWake.close(move wake) }
+    true
+}

@@ -147,6 +147,7 @@ send no username, so they cannot connect to a broker started with `--users`.
 | `--rate-limit <n>` | off | `PUBLISH` packets a second per connection |
 | `--max-connections <n>` | 1,024,000 | Connections and sessions allowed |
 | `--shards <n>` | 1 | Event loops; `0` is one per CPU |
+| `--io-uring` | off | Linux `io_uring` event loop (kernel 6.0 or newer); falls back to `epoll` where unavailable |
 | `--data-dir <dir>` | off | Keep retained messages and sessions across restarts |
 | `--wal-sync <mode>` | batch | When the log is synced: `batch` or `always`; needs `--data-dir` |
 | `--peers <list>` | off | Seed nodes of a mesh, as `ip:port`, comma-separated |

@@ -1,0 +1,139 @@
+// `ServerOptions.io_uring`. Run: blood test -k "io_uring"
+//
+// Each test plays the clients of `server_test.blood` against a server that asks
+// for `io_uring`. Where the host has it, this drives `broker/net/uring.blood`;
+// where it is refused (an older kernel, a container's seccomp filter), the same
+// clients must be served by the `std.sys.Poll` fallback.
+namespace blood_mqtt.broker
+
+/// `against_server`, which asserts that the scenario passed.
+fn verify_served(move config: Config, move options: ServerOptions, scenario: Scenario)
+    needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs }
+{
+    against_server(move config, move options, scenario)
+}
+
+/// `against_shards`, which asserts the same.
+fn verify_shards(config: ShardConfig, scenario: ShardScenario) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs } {
+    against_shards(config, scenario)
+}
+
+@timeout(ms: 30000)
+test "io_uring: off unless asked for" {
+    assert !ServerOptions {}.io_uring
+    assert !ShardConfig {}.options.io_uring
+}
+
+@timeout(ms: 30000)
+test "io_uring: keep-alive, will, connect deadline and shutdown" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
+        let options = ServerOptions { max_connections: 4u64, connect_timeout_ms: 300u64, io_uring: true }
+        verify_served(Config {}, move options, Scenario.Deadlines)
+    }
+}
+
+@timeout(ms: 30000)
+test "io_uring: auth, redelivery, takeover and protocol errors" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
+        let users: Vec<User> = [User { name: "ann", password: [7u8] }]
+        let config = Config { users, retry_ns: 200_000_000u64 }
+        let options = ServerOptions { max_connections: 4u64, redeliver_every_ms: 50u64, io_uring: true }
+        verify_served(move config, move options, Scenario.Redelivery)
+    }
+}
+
+@timeout(ms: 30000)
+test "io_uring: 200 clients at once on one event loop" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
+        verify_served(Config {}, ServerOptions { io_uring: true }, Scenario.ManyClients { count: 200u64 })
+    }
+}
+
+@timeout(ms: 30000)
+test "io_uring: more pipelined QoS 1 publishes than the queue holds" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
+        verify_served(Config {}, ServerOptions { queue: 8u64, io_uring: true }, Scenario.Pipeline { count: 500u16 })
+    }
+}
+
+@timeout(ms: 30000)
+test "io_uring: every subscriber of a fan-out gets every byte in order" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
+        let options = ServerOptions { io_uring: true }
+        verify_served(Config {}, move options, Scenario.FanOut { subscribers: 4u64, count: 40u64 })
+    }
+}
+
+@timeout(ms: 30000)
+test "io_uring: subscribers that stopped reading do not silence a publisher" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
+        verify_served(Config {}, ServerOptions { io_uring: true }, Scenario.Stopped { subscribers: 3u64 })
+    }
+}
+
+@timeout(ms: 30000)
+test "io_uring: one publish reaches subscribers on every shard" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
+        let config = ShardConfig { shards: 4u64, options: ServerOptions { io_uring: true } }
+        verify_shards(config, ShardScenario.FanOut { count: 48u64 })
+    }
+}
+
+@timeout(ms: 30000)
+test "io_uring: takeover closes the old connection across shards" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
+        let config = ShardConfig { shards: 4u64, options: ServerOptions { io_uring: true } }
+        verify_shards(config, ShardScenario.TakeOver { times: 16u64 })
+    }
+}
+
+/// Publishes a retained message at QoS 1 and waits for its PUBACK.
+fn keep_one(port: u16) needs { std.sys.Net } fails { blood_mqtt.transport.TransportError } {
+    let fd = blood_mqtt.transport.dial(std.sys.SocketAddr.localhost(port), .None)?
+    provide { blood_mqtt.transport.TcpTransport(move fd) } {
+        let inbox = blood_mqtt.transport.Inbox.new()
+        say(blood_mqtt.codec.Packet.Connect { connect: hello_from("keeper", 0u16) })
+        assert accepted(mut inbox)
+        say(blood_mqtt.codec.Packet.Publish { publish: publication("kept", [1u8], 1u8, true) })
+        assert receive(mut inbox) is .Some(_) // PUBACK
+    }
+}
+
+fn play_journaled(port: u16) -> bool needs { std.sys.Net } {
+    try {
+        keep_one(port)?
+        pipeline(port, 500u16)?
+        true
+    } catch {
+        blood_mqtt.transport.TransportError.Closed
+        | blood_mqtt.transport.TransportError.Truncated
+        | blood_mqtt.transport.TransportError.TimedOut
+        | blood_mqtt.transport.TransportError.Failed { .. } => false,
+    }
+}
+
+@timeout(ms: 30000)
+test "io_uring: with a log, what was acknowledged is there after a restart" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = scratch()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let broker = std.sync.Mutex.new(started(dir))
+        let stop = std.tasks.CancelSource.new()
+        scope {
+            let options = ServerOptions { queue: 8u64, io_uring: true }
+            let server = fork { serve(listener, broker, options, stop) }
+            let passed = play_journaled(port)
+            std.tasks.CancelSource.cancel(stop)
+            std.tasks.Task.join_ok(move server)
+            assert passed
+        }
+        std.tasks.CancelSource.close(move stop)
+        Broker.close(std.sync.Mutex.into_inner(move broker))
+        let next = started(dir)
+        assert next.retained.len() == 1u64
+        next.close()
+        discard_dir(dir)
+    }
+}

@@ -70,6 +70,8 @@ broker flags:
   --no-plain             no plain TCP listener; needs --ws-port or --tls-cert
   --max-connections <n>  connections and sessions allowed (default 1024000)
   --shards <n>           event loops; 0 is one per CPU (default 1)
+  --io-uring             Linux io_uring event loop (kernel 6.0 or newer); falls
+                         back to epoll where unavailable (default off)
   --metrics-port <port>  Prometheus GET /metrics, and GET /health
   --ws-port <port>       MQTT over WebSocket
   --wss-port <port>      MQTT over WebSocket over TLS; needs --tls-cert
@@ -117,6 +119,8 @@ struct BrokerArgs {
     flap_guard: u64,
     /// 0 is no cap.
     max_per_ip: u64,
+    /// `--io-uring`: serve from `io_uring` where the host allows it.
+    io_uring: bool,
 }
 
 /// Runs an open broker (`blood_mqtt.broker`, default `Config`) on `listener`
@@ -189,6 +193,7 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
         allow_anonymous: false,
         flap_guard: 0u64,
         max_per_ip: DEFAULT_MAX_PER_IP,
+        io_uring: false,
     }
     let i = first
     if i < args.len() && !args[i].starts_with("--") {
@@ -204,6 +209,11 @@ fn broker_args(args: [str], first: u64) -> BrokerArgs fails { std.Malformed } {
             continue
         }
         // The other flags without a value.
+        if flag == "--io-uring" {
+            found.io_uring = true
+            i = value
+            continue
+        }
         if flag == "--no-plain" || flag == "--peer-tls" {
             if flag == "--no-plain" { found.no_plain = true } else { found.peer_tls = true }
             i = value
@@ -534,7 +544,7 @@ fn run_broker(asked: BrokerArgs)
     let in_mesh = !asked.peers.is_empty() || asked.peer_advertise.is_some()
     let poll_ns: u64 = if in_mesh { PEER_POLL_NS } else { 0u64 }
     let options = blood_mqtt.broker.ServerOptions {
-        max_connections: asked.max_connections, poll_ns, max_per_ip: asked.max_per_ip,
+        max_connections: asked.max_connections, poll_ns, max_per_ip: asked.max_per_ip, io_uring: asked.io_uring,
     }
     let shard_config = blood_mqtt.broker.ShardConfig { shards: asked.shards, options }
     let shards = blood_mqtt.broker.shard_count(shard_config)
@@ -625,6 +635,7 @@ fn run_broker(asked: BrokerArgs)
             "WARNING: anyone who can reach ${asked.bind} may connect without a login. Use --users <file>, --bind 127.0.0.1, or --allow-anonymous if this is meant.",
         )
     }
+    if asked.io_uring { say("io_uring requested (epoll if this host refuses it)") }
     if meshed { say("in a mesh, reached at ${advertise ?? "no address"}") }
     if asked.data_dir.is_some() { say("data in $snapshot") }
     if asked.metrics_port is .Some(port) { say("metrics on http://$host:$port/metrics, health on /health") }
@@ -865,6 +876,14 @@ test "broker flags: --flap-guard, --max-connections-per-ip and --allow-anonymous
     let zero: Vec<str> = ["--flap-guard", "0"]
     let refused = try { let _found = broker_args(zero.view_of(), 0u64)?; false } catch { std.Malformed { at } => at == 1u64 }
     assert refused
+}
+
+test "broker flags: --io-uring is off unless asked for, and takes no value" {
+    let none: Vec<str> = Vec.new()
+    assert !broker_args(none.view_of(), 0u64)?.io_uring
+    let asked: Vec<str> = ["--io-uring", "--shards", "2"]
+    let found = broker_args(asked.view_of(), 0u64)?
+    assert found.io_uring && found.shards == 2u64
 }
 
 test "broker flags: an anonymous broker beyond loopback is warned about" {

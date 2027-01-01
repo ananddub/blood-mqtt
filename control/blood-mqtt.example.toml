@@ -5,6 +5,7 @@ port = 8080
 [broker]
 port = 1883
 # public_bind = true   # MQTT only; it is plain TCP
+# io_uring = true      # Linux io_uring event loop; epoll where the host refuses it
 # [mqtt]
 # bind = "127.0.0.1"   # or "0.0.0.0"; overrides both public_bind settings for MQTT
 

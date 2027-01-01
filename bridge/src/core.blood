@@ -1,6 +1,6 @@
 // Core mode: the broker as a child of the Go control plane (`control/`).
 //
-//     blood_mqtt_core core <core.toml>
+//     blood_mqtt_core core <core.toml> [--io-uring]
 //
 // It serves MQTT, asks the parent about every login, and sends every published
 // message to the parent over loopback TCP: first a line holding the IPC token,
@@ -375,6 +375,7 @@ fn run_core(
     broker: std.sync.Mutex<blood_mqtt.broker.Broker>,
     policy: std.sync.Mutex<Policy>,
     stop: std.tasks.CancelSource,
+    options: blood_mqtt.broker.ServerOptions,
 ) -> bool
     needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, crypto.Crypto, blood_mqtt.broker.Sockets }
 {
@@ -384,7 +385,7 @@ fn run_core(
             let server = fork {
                 blood_mqtt.broker.serve_wires_with_auth(
                     mqtt, extra, [blood_mqtt.broker.Wire.Tcp], no_tls, [],
-                    broker, blood_mqtt.broker.ServerOptions {}, stop,
+                    broker, options, stop,
                 )
             }
             let feeder = fork {
@@ -414,7 +415,7 @@ fn run_core(
 }
 
 /// Runs the core until its parent goes away or the process is stopped.
-fn serve_core(path: str)
+fn serve_core(path: str, io_uring: bool)
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, crypto.Crypto, tls.Tls, blood_mqtt.broker.Sockets }
     fails { StartupError, std.sys.IoError, std.Malformed }
 {
@@ -446,6 +447,7 @@ fn serve_core(path: str)
     let no_tls: Vec<blood_mqtt.transport.TlsContext> = Vec.new_linear()
     let extra: Vec<std.os.Fd> = Vec.new_linear()
     let ctx = AdminContext { jwt: cfg.jwt.clone(), started: unix_now() }
+    let options = blood_mqtt.broker.ServerOptions { io_uring: io_uring || cfg.broker.io_uring }
 
     let failed = false
     // The parent is asked about logins over plain HTTP on loopback, which the
@@ -453,7 +455,7 @@ fn serve_core(path: str)
     provide { LiteralHost, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         failed = !run_core(
             mqtt, admin, extra.view_of(), no_tls.view_of(), ctx, IpcFeed { port, token }, auth_url,
-            events, broker, policy, stop,
+            events, broker, policy, stop, options,
         )
     }
 

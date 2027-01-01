@@ -23,6 +23,9 @@ type Config struct {
 	Broker struct {
 		Port       int  `toml:"port"`
 		PublicBind bool `toml:"public_bind"`
+		// IOUring serves MQTT from Linux io_uring; the core falls back to
+		// epoll where the host refuses it. Off unless set.
+		IOUring bool `toml:"io_uring"`
 	} `toml:"broker"`
 	MQTT struct {
 		Bind string `toml:"bind"`

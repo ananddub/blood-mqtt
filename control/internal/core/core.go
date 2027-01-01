@@ -175,7 +175,7 @@ func (c *Core) configure() error {
 	var out bytes.Buffer
 	if err := toml.NewEncoder(&out).Encode(map[string]any{
 		"admin":  map[string]any{"port": port},
-		"broker": map[string]any{"port": c.cfg.Broker.Port},
+		"broker": map[string]any{"port": c.cfg.Broker.Port, "io_uring": c.cfg.Broker.IOUring},
 		"mqtt":   map[string]any{"bind": c.cfg.MQTTBind()},
 		"jwt":    jwt,
 	}); err != nil {

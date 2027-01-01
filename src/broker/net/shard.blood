@@ -21,7 +21,6 @@
 // `SO_REUSEPORT` is POSIX only: `listen_shards` fails on Windows.
 namespace blood_mqtt.broker
 
-@derive(Copy)
 pub struct ShardConfig {
     /// Event loops to run; 0 means `std.tasks.Tasks.width()`, one per CPU.
     shards: u64 = 0u64,
@@ -290,6 +289,9 @@ fn run_shards(
     let shards = listeners.len() / each
     assert shards > 0u64 && shards <= std.num.max(config.options.max_connections, 1u64)
     seed_from_system(broker)
+    if config.options.io_uring && try_run_uring_shards(listeners, wires, tls, ws_origins, broker, config, stop) {
+        return
+    }
     provide { std.sys.Poll.Live } {
         let seats = std.sync.Channel.new<Seat>(shards)
         let wakers: Vec<std.sys.Waker> = Vec.new_linear()

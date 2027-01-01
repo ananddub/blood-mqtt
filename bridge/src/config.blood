@@ -22,6 +22,9 @@ pub struct BrokerConfig {
     /// `[mqtt] bind`: `.Some(true)` for `0.0.0.0`, `.Some(false)` for
     /// `127.0.0.1`, `.None` when the file does not say.
     pub bind_any: Option<bool>
+    /// `[broker] io_uring` (or `--io-uring`): serve MQTT from `io_uring`, or
+    /// from `epoll` where the host refuses it.
+    pub io_uring: bool
 }
 
 pub struct JwtConfig {
@@ -86,6 +89,7 @@ pub fn parse_config(toml: str, secret_override: Option<str>) -> AppConfig fails 
             port: parse_port(text_or(snap, "broker.port", "1883"), "broker.port")?,
             public_bind: text_or(snap, "broker.public_bind", "false") == "true",
             bind_any: parse_bind(text(snap, "mqtt.bind"))?,
+            io_uring: text_or(snap, "broker.io_uring", "false") == "true",
         },
         jwt: JwtConfig {
             secret,
@@ -114,6 +118,12 @@ test "a full file is read" {
     assert !cfg.admin.public_bind
     assert cfg.jwt.issuer == .Some("core-tests")
     assert cfg.jwt.audience is .None
+}
+
+test "io_uring is off unless the file turns it on" {
+    assert !parse_config(SAMPLE, .None)?.broker.io_uring
+    let on = "[broker]\nio_uring = true\n[jwt]\nsecret = \"0123456789abcdef0123456789abcdef\"\n"
+    assert parse_config(on, .None)?.broker.io_uring
 }
 
 test "the secret override wins" {

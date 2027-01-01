@@ -28,6 +28,7 @@
 //   connections.blood  the connection table: accepting and closing
 //   client_io.blood    reading packets from a socket and writing to it
 //   stream.blood       the TLS and WebSocket layers
+//   uring.blood        the optional `io_uring` event loop (`ServerOptions.io_uring`)
 //   edge.blood         the TLS engine and peer addresses, as a service
 //   timers.blood       deadline buckets
 namespace blood_mqtt.broker
@@ -58,6 +59,10 @@ pub struct ServerOptions {
     /// loops; 0 is no cap. Only `serve_wires` and `serve_sharded_wires` know
     /// addresses, so only they apply it.
     max_per_ip: u64 = 0u64,
+    /// Serve from `std.sys.Uring` (Linux `io_uring`) instead of `std.sys.Poll`.
+    /// Off by default. Where `io_uring` cannot be opened the server warns and
+    /// serves from the readiness queue.
+    io_uring: bool = false,
 }
 
 /// Ends connection `i` if it has been silent too long or cannot be flushed, frees
@@ -349,6 +354,9 @@ fn run_server(
     stop: std.tasks.CancelSource,
 ) needs { std.sys.Net, std.tasks.Tasks, std.sys.Fs, Edge, ExternalAuth } {
     seed_from_system(broker)
+    if options.io_uring && try_run_uring_server(first, rest, wires, tls, ws_origins, broker, options, stop) {
+        return
+    }
     provide { std.sys.Poll.Live } {
         try {
             std.sys.Net.set_nonblocking(first, true)?

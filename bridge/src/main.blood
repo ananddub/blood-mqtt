@@ -1,6 +1,8 @@
 // Blood MQTT core: the broker that `control/` runs as its child (core.blood).
 //
-//     blood_mqtt_core core <config.toml>
+//     blood_mqtt_core core <config.toml> [--io-uring]
+//
+// `--io-uring` does what `[broker] io_uring = true` does.
 namespace blood_mqtt_core
 
 pub struct StartupError {
@@ -33,15 +35,16 @@ pub fn main() fails { StartupError, std.sys.IoError, std.Malformed } {
     provide { std.sys.Host } {
         args = std.os.args()
     }
-    if args.len() != 2u64 || args[0] != "core" {
+    let io_uring = args.len() == 3u64 && args[2] == "--io-uring"
+    if args.len() < 2u64 || args.len() > 3u64 || args[0] != "core" || (args.len() == 3u64 && !io_uring) {
         provide { std.sys.Host } {
-            std.sys.Stdio.eprintln("usage: blood_mqtt_core core <config.toml>   (run by control/)")
+            std.sys.Stdio.eprintln("usage: blood_mqtt_core core <config.toml> [--io-uring]   (run by control/)")
         }
         fail StartupError { reason: "usage" }
     }
     provide { http.Client.Host, crypto.Unaudited, tls.Unaudited, blood_mqtt.broker.Sockets } {
         try {
-            serve_core(args[1])?
+            serve_core(args[1], io_uring)?
         } catch {
             StartupError { reason } => {
                 std.sys.Stdio.eprintln("error: $reason")

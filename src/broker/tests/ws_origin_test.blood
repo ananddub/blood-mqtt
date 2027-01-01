@@ -152,9 +152,11 @@ fn ask_securely(port: u16, context: blood_mqtt.transport.TlsContext, origin: str
     }
 }
 
-@timeout(ms: 30000)
-test "ws over tls: upgrade, ping and origin check" {
-    provide { std.sys.Host, std.tasks.PoolTasks, blood_mqtt.broker.Sockets } {
+/// Upgrades over TLS from a listed origin and from another, on a server with `options`.
+fn check_secure_websocket(move options: ServerOptions)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Random, std.sys.Clock, blood_mqtt.broker.Sockets }
+{
+    try {
         let temp = std.r#test.TempDir.with_prefix("wss")?
         let dir = temp.path().clone()
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -182,7 +184,7 @@ test "ws over tls: upgrade, ping and origin check" {
         let stop = std.tasks.CancelSource.new()
         scope {
             let server = fork {
-                serve_wires(listener, Vec.view_linear(rest), wires.view_of(), Vec.view_linear(contexts), listed.view_of(), broker, ServerOptions {}, stop)
+                serve_wires(listener, Vec.view_linear(rest), wires.view_of(), Vec.view_linear(contexts), listed.view_of(), broker, options, stop)
             }
             // 101 and a Pong; then 403.
             let (admitted, pong) = ask_securely(port, trusting, "https://app.example")
@@ -194,5 +196,28 @@ test "ws over tls: upgrade, ping and origin check" {
         }
         std.tasks.CancelSource.close(move stop)
         Broker.close(std.sync.Mutex.into_inner(move broker))
+    } catch {
+        std.sys.IoError { path, kind } => { assert false }
+        std.sys.Nonzero { .. } => { assert false }
+        blood_mqtt.transport.TlsError.Config { .. }
+        | blood_mqtt.transport.TlsError.Load { .. }
+        | blood_mqtt.transport.TlsError.CertificateRejected { .. }
+        | blood_mqtt.transport.TlsError.Protocol
+        | blood_mqtt.transport.TlsError.Socket { .. }
+        | blood_mqtt.transport.TlsError.Entropy => { assert false }
+    }
+}
+
+@timeout(ms: 30000)
+test "ws over tls: upgrade, ping and origin check" {
+    provide { std.sys.Host, std.tasks.PoolTasks, blood_mqtt.broker.Sockets } {
+        check_secure_websocket(ServerOptions {})
+    }
+}
+
+@timeout(ms: 30000)
+test "io_uring: ws over tls: upgrade, ping and origin check" {
+    provide { std.sys.Host, std.tasks.PoolTasks, blood_mqtt.broker.Sockets } {
+        check_secure_websocket(ServerOptions { io_uring: true })
     }
 }
