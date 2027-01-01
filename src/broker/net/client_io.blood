@@ -237,6 +237,7 @@ struct Handled {
     filling: bool,
     /// The `AUTH` exchange is still going on.
     waiting: bool,
+    congested: bool,
 }
 
 /// Tells the broker what the writers have taken since it was last told.
@@ -276,10 +277,11 @@ fn handle_burst(mut l: Loop, broker: std.sync.Mutex<Broker>, options: ServerOpti
         let taken = publish_burst(mut b, conn, topic, packets.view_of(), burst)
         b.end_batch()
         take_wakes(mut b, shard, mut l.wake)
-        Burnt { taken, filling: filling(b, shard, writes) }
+        Burnt { taken, filling: filling(b, shard, writes), congested: take_congested(mut b) }
     }
     l.drained.clear()
     l.filling = handled.filling
+    if handled.congested { l.congested = true }
     if !handled.taken { return false }
     l.clients[i].inbox.skip(burst.length)
     l.clients[i].last_packet_ns = std.perf.now_ns()
@@ -292,6 +294,7 @@ fn handle_burst(mut l: Loop, broker: std.sync.Mutex<Broker>, options: ServerOpti
 struct Burnt {
     taken: bool,
     filling: bool,
+    congested: bool,
 }
 
 /// Hands the broker one batch of the packets that follow CONNECT.
@@ -323,11 +326,12 @@ fn handle_packets(
             let next = handle_batch(mut b, conn, batch.view_of())
             take_wakes(mut b, shard, mut l.wake)
             let waiting = pending && b.enhanced.pending.get_view(conn).is_some()
-            Handled { next, filling: filling(b, shard, writes), waiting }
+            Handled { next, filling: filling(b, shard, writes), waiting, congested: take_congested(mut b) }
         }
         l.drained.clear()
         next = handled.next
         l.filling = handled.filling
+        if handled.congested { l.congested = true }
         l.clients[i].pending = handled.waiting
         // An exchange that ends the connection did not let the client in.
         if pending && next is .Violation {
@@ -367,6 +371,7 @@ fn read_client(
     let .Some(i) = l.at.lookup(id) else { return }
     if l.clients[i].closing_ns != 0u64 { return }
     if !read_bytes(mut l, broker, i) { return }
+    l.congested = false
 
     let batch: Vec<blood_mqtt.transport.Received> = Vec.new()
     loop {
@@ -392,6 +397,9 @@ fn read_client(
     }
     if l.at.lookup(id) is .Some(at) {
         l.clients[at].inbox.trim()
+        // Only after everything read has been handled: nothing else would wake
+        // the loop for what stayed behind.
+        if l.congested && !l.clients[at].ending { pause_reading(mut l, at) }
         if l.clients[at].ending {
             because(mut l, at, Why.PeerClosed)
             leave(mut l, broker, at, false)
@@ -590,6 +598,47 @@ fn write_client(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64) needs { std
             close_client(mut l, i)
         }
     }
+}
+
+/// How long the next wait for events may be.
+fn turn_wait(l: Loop, slice: u64) -> u64 {
+    if l.more { return 0u64 }
+    if l.paused.is_empty() { slice } else { std.num.min(slice, READ_PAUSE_NS) }
+}
+
+/// Reads again from the publishers whose subscribers have caught up, or have
+/// stopped taking anything.
+fn resume_reading(mut l: Loop, broker: std.sync.Mutex<Broker>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, Edge } {
+    if l.paused.is_empty() { return }
+    let seen = broker.with { mut b =>
+        report_drained(mut b, l.drained.view_of())
+        Backlog { crowded: still_crowded(b), drained: b.drained_total }
+    }
+    l.drained.clear()
+    let now = std.perf.now_ns()
+    if seen.drained != l.drain_seen {
+        l.drain_seen = seen.drained
+        l.drain_seen_ns = now
+    }
+    let all = !seen.crowded || now - l.drain_seen_ns >= STOPPED_NS
+    let waiting = std.mem.replace(mut l.paused, Vec.new())
+    for n in 0u64..waiting.len() {
+        let .Some(i) = l.at.lookup(waiting[n]) else { continue }
+        if !all && l.clients[i].paused_ns > now {
+            l.paused.push(waiting[n])
+            continue
+        }
+        l.clients[i].paused_ns = 0u64
+        // Watches for reading again.
+        write_client(mut l, broker, i)
+    }
+}
+
+/// What `resume_reading` asks the broker.
+@derive(Copy)
+struct Backlog {
+    crowded: bool,
+    drained: u64,
 }
 
 /// `deliver_ready`, but only once some connection has been given a quarter of

@@ -111,7 +111,7 @@ fn shard_loop(
     let redelivered_at = checked_at
     while !std.tasks.CancelToken.is_cancelled(std.tasks.CancelSource.token(stop)) && !std.tasks.scope_cancelled() {
         try {
-            let wait_ns: u64 = if l.more { 0u64 } else { SLICE_NS }
+            let wait_ns = turn_wait(l, SLICE_NS)
             let _count = std.sys.Poll.wait(mut l.poller, mut events, .Some(wait_ns))?
         } catch {
             std.sys.IoError { path, kind } => { break }
@@ -151,6 +151,7 @@ fn shard_loop(
             resume_listening(mut l, first, rest, options)
         }
         deliver_ready(mut l, broker)
+        resume_reading(mut l, broker)
         send_wakes(mut l, wakers)
         // What nothing was written for: departures and expiry.
         if l.journaling { let _durable = commit(mut l, broker) }

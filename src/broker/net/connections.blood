@@ -4,6 +4,13 @@ namespace blood_mqtt.broker
 
 /// Most connections accepted in one turn, so that a flood cannot starve the rest.
 const ACCEPT_BURST: u64 = 256u64
+/// How often the subscribers of an unread publisher are looked at.
+const READ_PAUSE_NS: u64 = 1_000_000u64
+/// Nothing written for this long means they have stopped, not merely fallen
+/// behind, and no publisher waits for those.
+const STOPPED_NS: u64 = 5_000_000u64
+/// The longest a publisher is left unread, well inside any keep-alive.
+const LONGEST_PAUSE_NS: u64 = 100_000_000u64
 /// The token of the first listener; the others follow it.
 const LISTENER: u64 = 0u64
 /// Listeners one loop can have. Connections are numbered from here and never
@@ -115,6 +122,9 @@ struct Client {
     /// The address it is counted under, when there is a cap per address.
     counted: Option<str>,
     why: Why,
+    /// Not read from, at the latest until then, because it publishes faster
+    /// than its subscribers take; 0 when it is read as usual.
+    paused_ns: u64,
 }
 
 /// Everything the event loop owns.
@@ -155,6 +165,13 @@ linear struct Loop {
     filling: bool,
     /// Something became ready while delivering, so the next turn must not wait.
     more: bool,
+    /// The broker found the subscribers of the read in hand behind.
+    congested: bool,
+    /// `Client.id` of the publishers not being read for the moment.
+    paused: Vec<u64>,
+    /// `Broker.drained_total` when it last moved, and when that was.
+    drain_seen: u64,
+    drain_seen_ns: u64,
     /// Connections by when a deadline of theirs may next be up.
     timers: Timers,
     /// What `check_deadlines` found to have come up.
@@ -188,6 +205,12 @@ fn interest_of(client: Client) -> std.sys.Interest {
     if client.closing_ns != 0u64 { return std.sys.Interest.of(.Writable) }
     if client.wire != Wire.Tcp && client.out.len() - client.sent > UNSENT_LIMIT {
         return std.sys.Interest.of(.Writable)
+    }
+    // Edge-triggered, so that an idle socket wakes the loop once at most. The
+    // set may not be empty.
+    if client.paused_ns != 0u64 {
+        let writing = std.sys.Interest.of(.Writable)
+        return if client.blocked { writing } else { writing.with(.Edge) }
     }
     let reading = std.sys.Interest.of(.Readable)
     if client.blocked { reading.with(.Writable) } else { reading }
@@ -304,6 +327,7 @@ fn accept_clients(
             pending: true,
             counted: move counted,
             why: Why.Unsaid,
+            paused_ns: 0u64,
         })
         arm(mut l, l.clients.len() - 1u64, std.perf.now_ns() + options.connect_timeout_ms * 1_000_000u64)
     }
@@ -356,6 +380,17 @@ fn leave(mut l: Loop, broker: std.sync.Mutex<Broker>, i: u64, goodbye: bool) {
         broker.with { mut b => if goodbye { b.disconnect(conn) } else { b.drop_connection(conn) } }
     }
     begin_close(mut l, i)
+}
+
+/// Stops reading connection `i` until its subscribers catch up.
+fn pause_reading(mut l: Loop, i: u64) needs { std.sys.Poll } {
+    if l.clients[i].paused_ns == 0u64 { l.paused.push(l.clients[i].id) }
+    let now = std.perf.now_ns()
+    l.clients[i].paused_ns = now + LONGEST_PAUSE_NS
+    l.drain_seen_ns = now
+    // Should the queue refuse, it goes on being read.
+    let wanted = interest_of(l.clients[i])
+    if wanted != l.clients[i].registered && rearm(mut l, i) { l.clients[i].registered = wanted }
 }
 
 /// Releases a channel and every reference still waiting in it.

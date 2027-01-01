@@ -206,6 +206,13 @@ pub linear struct Broker {
     priv events_dropped: u64,
     /// The QoS 0 burst being gathered (`run.blood`).
     priv run: Run,
+    /// Since it was last asked, most of the subscribers a fan-out reached had
+    /// much still waiting: its publisher should be read less often for a moment.
+    priv congested: bool,
+    /// The subscribers of the last fan-out found so.
+    priv crowd: Vec<u64>,
+    /// Bytes all writers have taken so far, to tell slow ones from stopped ones.
+    priv drained_total: u64,
 }
 
 /// What happened to one published message.
@@ -314,13 +321,16 @@ pub fn Broker.new(move config: Config) -> Broker {
         events: Vec.new_linear(),
         events_dropped: 0u64,
         run: Run.new(),
+        congested: false,
+        crowd: Vec.new(),
+        drained_total: 0u64,
     }
 }
 
 /// Releases every connection's sink.
 pub fn Broker.close(move b: Broker) {
     b.publish_metrics()
-    let Broker { config, sessions, links, link_at, session_at, key_on, name_at, router, targets, retained, retained_at, retained_bytes, qos1_bytes, last_number, batching, pending, pending_index, watched, outbound, joining, held, flaps, tally, held_total, metrics, chunk_hint, timers, stalled, changed, generation, journal, cluster, interest, interest_version, links_in, from_peer, gossip, enhanced, auth_failures, events, events_dropped, run } = move b
+    let Broker { config, sessions, links, link_at, session_at, key_on, name_at, router, targets, retained, retained_at, retained_bytes, qos1_bytes, last_number, batching, pending, pending_index, watched, outbound, joining, held, flaps, tally, held_total, metrics, chunk_hint, timers, stalled, changed, generation, journal, cluster, interest, interest_version, links_in, from_peer, gossip, enhanced, auth_failures, events, events_dropped, run, congested, crowd, drained_total } = move b
     Vec.drain_with(move links) { move link => release_link(move link) }
     release_event_sinks(move events)
     std.sync.Shared.release(move metrics)

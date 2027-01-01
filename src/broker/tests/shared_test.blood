@@ -93,3 +93,51 @@ test "shared: a full or closed queue and a lost connection let go of the buffer"
     shut(move full)
     Broker.close(move broker)
 }
+
+/// One batch of `count` publishes of 8 KiB. From 17 of them on, a subscriber has
+/// over an eighth of its byte budget waiting.
+fn publish_heavy(mut b: Broker, count: u64) {
+    let payload: Vec<u8> = Vec.new()
+    for i in 0u64..8192u64 { payload.push((i % 251u64).to_u8()) }
+    b.begin_batch()
+    for _ in 0u64..count {
+        let _sent = try b.publish(publication("s", payload.view_of(), 0u8, false))
+    }
+    b.end_batch()
+}
+
+/// Takes everything off a channel and tells the broker, as a writer would.
+fn write_out(mut b: Broker, conn: u64, inbox: std.sync.Channel<Chunk>) {
+    let all = std.bytes.Bytes.new()
+    let _lent = drain_chunks(inbox, mut all)
+    b.drained(conn, all.len())
+}
+
+test "shared: a publisher is slowed only while most of its subscribers are behind" {
+    let first: std.sync.Channel<Chunk> = std.sync.Channel.unbounded()
+    let second: std.sync.Channel<Chunk> = std.sync.Channel.unbounded()
+    let third: std.sync.Channel<Chunk> = std.sync.Channel.unbounded()
+    let broker = Broker.new(Config {})
+    broker.watch(true)
+    let a = join_chunked(mut broker, "a", blood_mqtt.codec.Version.V311, first)
+    let b = join_chunked(mut broker, "b", blood_mqtt.codec.Version.V311, second)
+    let c = join_chunked(mut broker, "c", blood_mqtt.codec.Version.V311, third)
+    publish_heavy(mut broker, 1u64)
+    assert !take_congested(mut broker)
+    publish_heavy(mut broker, 20u64)
+    assert take_congested(mut broker) && !take_congested(mut broker)
+    assert still_crowded(broker)
+    // One of three left behind holds nobody up.
+    write_out(mut broker, a, first)
+    assert still_crowded(broker)
+    write_out(mut broker, b, second)
+    assert !still_crowded(broker)
+    // Nor does it when more is published.
+    publish_heavy(mut broker, 1u64)
+    assert !take_congested(mut broker)
+    write_out(mut broker, c, third)
+    Broker.close(move broker)
+    shut(move first)
+    shut(move second)
+    shut(move third)
+}

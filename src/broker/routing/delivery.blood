@@ -30,6 +30,30 @@ fn enqueue(mut b: Broker, conn: u64, move wire: Vec<u8>) -> bool {
     queue_wire(mut b, conn, move wire)
 }
 
+/// A subscriber with over this part of `max_held_bytes` waiting is behind, and
+/// has caught up again at half of it.
+const BEHIND_PART: u64 = 8u64
+
+/// Whether `conn` has over `limit` bytes still waiting.
+fn behind(b: Broker, conn: u64, limit: u64) -> bool {
+    b.watched && (b.held.lookup(conn) ?? 0u64) > limit
+}
+
+/// Whether a publisher should be slowed, forgetting that it should.
+fn take_congested(mut b: Broker) -> bool {
+    std.mem.replace(mut b.congested, false)
+}
+
+/// Whether most of the subscribers of the fan-out that was found behind have
+/// not caught up.
+fn still_crowded(b: Broker) -> bool {
+    let full = 0u64
+    for n in 0u64..b.crowd.len() {
+        if behind(b, b.crowd[n], b.config.max_held_bytes / (2u64 * BEHIND_PART)) { full = full + 1u64 }
+    }
+    full > b.crowd.len() / 2u64
+}
+
 /// `enqueue` for a PUBLISH, which the connection's byte budget applies to.
 fn enqueue_publish(mut b: Broker, conn: u64, move wire: Vec<u8>) -> bool {
     flush(mut b, conn)
@@ -78,6 +102,7 @@ fn mark_ready(mut b: Broker, conn: u64, shard: u64, size: u64) {
 pub fn Broker.drained(mut b: Broker, conn: u64, size: u64) {
     let .Some(held) = b.held.lookup(conn) else { return }
     let taken = std.num.min(held, size)
+    b.drained_total = b.drained_total + taken
     b.held.insert(conn, held - taken)
     b.held_total = b.held_total - taken
 }

@@ -39,8 +39,9 @@
 | Binary (static `musl`, `--release --lto full`) | **2.5 MB** (zero `.so` dependencies) |
 | Container image (compressed / on disk) | **1.36 MB** (`4.02 MB` on disk, `FROM scratch`) |
 
-The native figures were measured on Blood `0.0.29` (`x86_64-unknown-linux-musl`
-static build with pure-Blood `pkg/tls` and `std.sync.Shared` zero-copy fan-out).
+The native figures were measured on Blood `0.0.30` (`x86_64-unknown-linux-musl`
+static build with pure-Blood `pkg/tls`, `std.sync.Shared` zero-copy fan-out, and
+publisher backpressure; 1 KiB fan-out reaches `2.32M msg/s` at `11 MiB` peak RAM).
 `docker stats` counts the memory charged to the container; `VmRSS` also includes
 read-only mapped binary pages.
 
@@ -53,7 +54,7 @@ depend on hardware, payload, and subscriber count.
 
 ## Requirements
 
-Building from source needs Blood 0.0.29 or later. TLS is Blood's own `pkg/tls`,
+Building from source needs Blood 0.0.30 or later. TLS is Blood's own `pkg/tls`,
 so no OpenSSL library is linked. **`pkg/tls` is early pre-alpha and unaudited: do
 not rely on it to protect production traffic.** The tests make their
 certificates with the `openssl` command.

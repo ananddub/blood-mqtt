@@ -241,6 +241,28 @@ fn fan_out_to(port: u16, left: u64, count: u64) needs { std.sys.Net } fails { bl
     }
 }
 
+/// Holds `left` subscribers to "fan" that never read, publishes far more than
+/// they may be owed, and expects the publisher still to be listened to.
+fn publish_past_the_stopped(port: u16, left: u64) needs { std.sys.Net } fails { blood_mqtt.transport.TransportError } {
+    let fd = blood_mqtt.transport.dial(std.sys.SocketAddr.localhost(port), .None)?
+    provide { blood_mqtt.transport.TcpTransport(move fd) } {
+        let inbox = blood_mqtt.transport.Inbox.new()
+        say(blood_mqtt.codec.Packet.Connect { connect: hello_from("stopped-$left", 0u16) })
+        assert accepted(mut inbox)
+        if left == 0u64 {
+            for n in 0u64..600u64 {
+                say(blood_mqtt.codec.Packet.Publish { publish: publication("fan", fan_payload(3u64).view_of(), 0u8, false) })
+            }
+            say(blood_mqtt.codec.Packet.Pingreq)
+            assert receive(mut inbox) is .Some(_) // PINGRESP
+        } else {
+            say(blood_mqtt.codec.Packet.Subscribe { packet_id: 1u16, subscriptions: wanting("fan", 0u8) })
+            assert receive(mut inbox) is .Some(_) // SUBACK
+            publish_past_the_stopped(port, left - 1u64)?
+        }
+    }
+}
+
 /// What the clients of one test do to a running server.
 @derive(Copy)
 enum Scenario {
@@ -249,6 +271,7 @@ enum Scenario {
     ManyClients { count: u64 },
     Pipeline { count: u16 },
     FanOut { subscribers: u64, count: u64 },
+    Stopped { subscribers: u64 },
 }
 
 /// Runs `scenario`; false when a connection failed under it.
@@ -263,6 +286,7 @@ fn play(scenario: Scenario, port: u16) -> bool needs { std.sys.Net } {
             Scenario.ManyClients { count } => hold_open(port, count)?,
             Scenario.Pipeline { count } => pipeline(port, count)?,
             Scenario.FanOut { subscribers, count } => fan_out_to(port, subscribers, count)?,
+            Scenario.Stopped { subscribers } => publish_past_the_stopped(port, subscribers)?,
         }
         true
     } catch {
@@ -332,6 +356,13 @@ test "mqtt 3.1.1: server tcp: more pipelined QoS 1 publishes than the queue hold
 test "shared: server tcp: every subscriber of a fan-out gets every byte in order" {
     provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
         against_server(Config {}, ServerOptions {}, Scenario.FanOut { subscribers: 4u64, count: 40u64 })
+    }
+}
+
+@timeout(ms: 30000)
+test "shared: server tcp: subscribers that stopped reading do not silence a publisher" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, std.sys.SystemFs } {
+        against_server(Config {}, ServerOptions {}, Scenario.Stopped { subscribers: 3u64 })
     }
 }
 
