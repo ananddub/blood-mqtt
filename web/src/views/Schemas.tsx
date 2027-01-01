@@ -1,8 +1,10 @@
-import { FileJson, Layers, Plus, Type } from 'lucide-react'
+import { Copy, FileJson, Layers, Pencil, Plus, Trash2, Type } from 'lucide-react'
 import { useState } from 'react'
 import { Table } from '@/components/DataTable'
-import { CodeBlock, CodeEditor, CopyButton, InlineCode } from '@/components/Code'
+import { CodeEditor, InlineCode, copyText } from '@/components/Code'
 import { Choice, FormSheet } from '@/components/FormSheet'
+import { DeleteSheet } from '@/components/DeleteSheet'
+import { ResourceCard } from '@/components/ResourceCard'
 import { useStoredView, ViewToggle } from '@/components/ViewToggle'
 import { EmptyState, PageHeader } from '@/components/Page'
 import { Button } from '@/components/ui/button'
@@ -24,17 +26,22 @@ const SAMPLE = {
 const language = (s: Schema): CodeLanguage => (s.type === 'protobuf' ? 'text' : 'json')
 const pretty = (s: Schema) => (s.type === 'protobuf' ? s.definition : formatJson(s.definition))
 
-function SchemaCard({ schema: s, onOpen }: { schema: Schema; onOpen: () => void }) {
+function SchemaCard({ schema: s, onOpen, onDelete }: { schema: Schema; onOpen: () => void; onDelete: () => void }) {
   return (
-    <article className="card-hover relative flex min-w-0 flex-col gap-3 rounded-xl border border-border/80 bg-card p-4">
-      <div className="flex items-center gap-3">
-        {/* The name's hit area stretches over the whole card. */}
-        <button type="button" onClick={onOpen} title={s.name} className="block min-w-0 flex-1 truncate text-left text-sm font-semibold after:absolute after:inset-0 after:rounded-xl">{s.name}</button>
-        <span className="shrink-0 text-xs text-muted-foreground">{TYPES[s.type]}</span>
-        <CopyButton text={s.definition} className="relative z-10" />
-      </div>
-      <CodeBlock label={`Definition of ${s.name}`} language={language(s)} code={pretty(s)} copy={false} className="[&_pre]:h-54 [&_pre]:overflow-hidden" />
-    </article>
+    <ResourceCard
+      icon={<FileJson className="size-5" />}
+      name={s.name}
+      subtitle={TYPES[s.type]}
+      onOpen={onOpen}
+      actions={[
+        { label: 'Edit', icon: Pencil, onSelect: onOpen },
+        // After the menu has closed, so it no longer holds the focus.
+        { label: 'Copy', icon: Copy, onSelect: () => setTimeout(() => copyText(s.definition), 200) },
+        { label: 'Delete', icon: Trash2, onSelect: onDelete, destructive: true },
+      ]}
+    >
+      <InlineCode code={s.definition} language={language(s)} />
+    </ResourceCard>
   )
 }
 
@@ -42,6 +49,7 @@ export function Schemas({ broker: { token } }: { broker: BrokerState }) {
   const { data: schemas, error, refresh } = useResource(api.schemas, token)
   const [draft, setDraft] = useState<Schema>()
   const [existing, setExisting] = useState(false)
+  const [removing, setRemoving] = useState<string>()
   const [view, setView] = useStoredView('schemas-view')
   const edit = (s?: Schema) => {
     setExisting(!!s)
@@ -59,8 +67,8 @@ export function Schemas({ broker: { token } }: { broker: BrokerState }) {
       {schemas?.length && view === 'grid' ? (
         // The negative margin and padding keep card shadows and focus rings inside the scroll box.
         <div className="-m-1 min-h-80 flex-1 overflow-y-auto p-1">
-          <div className="grid gap-4 lg:grid-cols-2 2xl:grid-cols-3">
-            {schemas.map((s) => <SchemaCard key={s.name} schema={s} onOpen={() => edit(s)} />)}
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+            {schemas.map((s) => <SchemaCard key={s.name} schema={s} onOpen={() => edit(s)} onDelete={() => setRemoving(s.name)} />)}
           </div>
         </div>
       ) : schemas?.length ? (
@@ -85,6 +93,7 @@ export function Schemas({ broker: { token } }: { broker: BrokerState }) {
       ) : (
         <EmptyState icon={FileJson} title={schemas ? 'No schemas yet' : 'No data yet'} text={schemas ? 'Register a schema and require it in a rule.' : 'Sign in and wait for the broker to answer.'} action={schemas && add} />
       )}
+      <DeleteSheet kind="schema" note="Rules that require it will stop matching." name={removing} remove={api.removeSchema} onClose={() => setRemoving(undefined)} onDeleted={refresh} />
       <FormSheet
         wide
         open={!!draft}

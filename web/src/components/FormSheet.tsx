@@ -1,3 +1,5 @@
+import * as Menu from '@radix-ui/react-dropdown-menu'
+import { Check, ChevronDown } from 'lucide-react'
 import { useEffect, useRef, useState, type ComponentProps, type FormEvent, type ReactNode } from 'react'
 import { cn } from '@/lib/utils'
 import { Button } from './ui/button'
@@ -10,15 +12,36 @@ export const TextArea = ({ className, ...props }: ComponentProps<'textarea'>) =>
   <textarea spellCheck={false} className={cn(BOX, 'py-2 font-mono text-xs leading-5', className)} {...props} />
 )
 
-export function Choice<T extends string>({ label, value, options, onChange, required, icon }: { icon?: ReactNode; required?: boolean; label: string; value: T; options: readonly (readonly [T, string])[]; onChange: (value: T) => void }) {
+/** A form's dropdown: a floating menu as wide as its trigger, in place of the browser's own list. */
+export function Choice<T extends string>({ label, value, options, onChange, required }: { required?: boolean; label: string; value: T; options: readonly (readonly [value: T, text: string, icon?: ReactNode])[]; onChange: (value: T) => void }) {
+  const [, text, icon] = options.find((o) => o[0] === value) ?? [value, value]
+  const trigger = useRef<HTMLButtonElement>(null)
   return (
     <Field label={label}>
       {(id) => (
         <span className="relative block">
-          {icon && <span className="pointer-events-none absolute top-1/2 left-2.5 flex -translate-y-1/2">{icon}</span>}
-          <select id={id} required={required} className={cn(BOX, 'h-9 px-2', icon && 'pl-8')} value={value} onChange={(e) => onChange(e.target.value as T)}>
-            {options.map(([v, text]) => <option key={v} value={v}>{text}</option>)}
-          </select>
+          <Menu.Root>
+            <Menu.Trigger ref={trigger} id={id} type="button" aria-label={`${label}: ${text}`} className={cn(BOX, 'group flex h-9 cursor-pointer items-center gap-2 text-left transition-colors duration-150 hover:border-foreground/30 data-[state=open]:border-primary data-[state=open]:ring-2 data-[state=open]:ring-primary/30')}>
+              {icon}
+              <span className={cn('min-w-0 flex-1 truncate', !value && 'text-muted-foreground')}>{text}</span>
+              <ChevronDown aria-hidden className="size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 group-data-[state=open]:rotate-180" />
+            </Menu.Trigger>
+            <Menu.Portal>
+              <Menu.Content align="start" sideOffset={6} collisionPadding={12} className="popup-pop z-[60] max-h-[min(18rem,var(--radix-dropdown-menu-content-available-height))] w-(--radix-dropdown-menu-trigger-width) overflow-y-auto rounded-xl border border-input bg-card p-1 shadow-[0_2px_4px_-1px_rgba(0,0,0,0.3),0_16px_32px_-8px_rgba(0,0,0,0.6)]">
+                <Menu.RadioGroup value={value} onValueChange={(next) => onChange(next as T)}>
+                  {options.map(([v, itemText, itemIcon]) => (
+                    <Menu.RadioItem key={v} value={v} className="flex min-h-8 cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13px] outline-none! select-none data-[highlighted]:bg-muted data-[state=checked]:bg-primary/10 data-[state=checked]:font-medium">
+                      {itemIcon}
+                      <span className="min-w-0 flex-1 truncate">{itemText}</span>
+                      <Menu.ItemIndicator><Check className="size-3.5 text-primary" /></Menu.ItemIndicator>
+                    </Menu.RadioItem>
+                  ))}
+                </Menu.RadioGroup>
+              </Menu.Content>
+            </Menu.Portal>
+          </Menu.Root>
+          {/* A button cannot be `required`, so this carries the browser's form validation. */}
+          {required && <input aria-hidden tabIndex={-1} required value={value} onChange={() => {}} onFocus={() => trigger.current?.focus()} className="pointer-events-none absolute inset-x-0 bottom-0 h-px opacity-0" />}
         </span>
       )}
     </Field>

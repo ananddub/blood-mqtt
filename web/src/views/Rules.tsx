@@ -1,8 +1,10 @@
-import { Activity, CircleX, Hash, Plus, Send, Type, Workflow } from 'lucide-react'
+import { Activity, CircleX, Copy, Hash, Pencil, Plus, Send, Trash2, Type, Workflow } from 'lucide-react'
 import { useState } from 'react'
 import { Table } from '@/components/DataTable'
-import { CodeBlock, CodeEditor, CopyButton, InlineCode } from '@/components/Code'
+import { CodeEditor, InlineCode, copyText } from '@/components/Code'
 import { Choice, FormSheet } from '@/components/FormSheet'
+import { DeleteSheet } from '@/components/DeleteSheet'
+import { ResourceCard } from '@/components/ResourceCard'
 import { RuleTester, type Sample } from '@/components/RuleTester'
 import { useStoredView, ViewToggle } from '@/components/ViewToggle'
 import { EmptyState, PageHeader } from '@/components/Page'
@@ -15,7 +17,7 @@ import { KINDS } from '@/lib/kinds'
 import { BrandIcon } from '@/components/BrandIcon'
 import type { BrokerState } from '@/lib/useBroker'
 import { useResource } from '@/lib/useResource'
-import { cn, fmt } from '@/lib/utils'
+import { fmt } from '@/lib/utils'
 
 const SAMPLE: Sample = { topic: 'sensors/kitchen', payload: '{ "temp": 42 }', clientid: 'device-1', username: 'alice' }
 
@@ -32,25 +34,31 @@ const NEW: Rule = { id: '', sql: TEMPLATES[0].sql, enabled: true, actions: [], f
 const failures = (r: RuleView) => r.failed + r.errors + r.invalid
 const status = (r: RuleView) => <DotLabel tone={r.enabled ? 'success' : 'muted'}>{r.enabled ? 'Enabled' : 'Disabled'}</DotLabel>
 
-function RuleCard({ rule: r, onOpen }: { rule: RuleView; onOpen: () => void }) {
+function RuleCard({ rule: r, onOpen, onDelete }: { rule: RuleView; onOpen: () => void; onDelete: () => void }) {
   return (
-    <article className="card-hover relative flex min-w-0 flex-col gap-3 rounded-xl border border-border/80 bg-card p-4">
-      <div className="flex items-center gap-3">
-        {/* The name's hit area stretches over the whole card. */}
-        <button type="button" onClick={onOpen} title={r.id} className="block min-w-0 flex-1 truncate text-left text-sm font-semibold after:absolute after:inset-0 after:rounded-xl">{r.id}</button>
-        <span className="shrink-0 text-xs">{status(r)}</span>
-        <CopyButton text={r.sql} className="relative z-10" />
-      </div>
-      <CodeBlock label={`SQL of ${r.id}`} language="sql" code={r.sql} copy={false} className="[&_pre]:h-34 [&_pre]:overflow-hidden" />
-      <dl className="mt-auto grid grid-cols-[minmax(0,1fr)_4rem_4rem] gap-2 border-t border-border/70 pt-3">
-        {([['Actions', summary(r), ''], ['Passed', fmt(r.passed), ''], ['Failed', fmt(failures(r)), failures(r) ? 'text-danger' : '']] as const).map(([label, value, tone]) => (
-          <div key={label} className="min-w-0">
-            <dt className="truncate text-[11px] text-muted-foreground">{label}</dt>
-            <dd className={cn('truncate text-sm font-medium', tone)} title={value}>{value}</dd>
-          </div>
-        ))}
-      </dl>
-    </article>
+    <ResourceCard
+      icon={<Workflow className="size-5" />}
+      name={r.id}
+      subtitle={r.actions?.length ? summary(r) : 'No actions'}
+      onOpen={onOpen}
+      actions={[
+        { label: 'Edit', icon: Pencil, onSelect: onOpen },
+        // After the menu has closed, so it no longer holds the focus.
+        { label: 'Copy SQL', icon: Copy, onSelect: () => setTimeout(() => copyText(r.sql), 200) },
+        { label: 'Delete', icon: Trash2, onSelect: onDelete, destructive: true },
+      ]}
+      footer={
+        <>
+          {status(r)}
+          <span className="truncate tabular-nums">
+            {fmt(r.passed)} passed
+            {failures(r) > 0 && <span className="text-danger" title={r.last_error}> · {fmt(failures(r))} failed</span>}
+          </span>
+        </>
+      }
+    >
+      <InlineCode code={r.sql} language="sql" />
+    </ResourceCard>
   )
 }
 
@@ -64,7 +72,7 @@ function Actions({ title, hint, value, bridges, onChange }: { title: string; hin
         <div key={i} className="flex flex-col gap-3 rounded-lg border border-border bg-card/60 p-3">
           <Choice label="Action" value={a.type} onChange={(type) => set(i, { type })} options={[['bridge', 'Send to a connector'], ['republish', 'Republish over MQTT']]} />
           {a.type === 'bridge' ? (
-            <Choice label="Connector" required icon={bridges.filter((b) => b.name === a.bridge).map((b) => <BrandIcon key={b.name} kind={b.kind} className="size-4" />)[0]} value={a.bridge ?? ''} onChange={(bridge) => set(i, { bridge })} options={[['', bridges.length ? 'Choose…' : 'Add a connector first'], ...bridges.map((b) => [b.name, `${b.name} (${KINDS[b.kind]?.label ?? b.kind})`] as const)]} />
+            <Choice label="Connector" required value={a.bridge ?? ''} onChange={(bridge) => set(i, { bridge })} options={[['', bridges.length ? 'Choose…' : 'Add a connector first'], ...bridges.map((b) => [b.name, `${b.name} (${KINDS[b.kind]?.label ?? b.kind})`, <BrandIcon kind={b.kind} className="size-4 shrink-0" />] as const)]} />
           ) : (
             <Field label="Topic" hint="${field} is replaced, e.g. alerts/${clientid}.">
               {(id) => <Input id={id} required className="font-mono text-xs" value={a.topic ?? ''} onChange={(e) => set(i, { topic: e.target.value })} />}
@@ -88,6 +96,7 @@ export function Rules({ broker: { token, bridges } }: { broker: BrokerState }) {
   const { data: schemas } = useResource(api.schemas, token)
   const [draft, setDraft] = useState<Rule>()
   const [existing, setExisting] = useState(false)
+  const [removing, setRemoving] = useState<string>()
   const [sample, setSample] = useState(SAMPLE)
   const [view, setView] = useStoredView('rules-view')
   const edit = (r: RuleView | undefined) => {
@@ -106,8 +115,8 @@ export function Rules({ broker: { token, bridges } }: { broker: BrokerState }) {
       {rules?.length && view === 'grid' ? (
         // The negative margin and padding keep card shadows and focus rings inside the scroll box.
         <div className="-m-1 min-h-80 flex-1 overflow-y-auto p-1">
-          <div className="grid gap-4 lg:grid-cols-2 2xl:grid-cols-3">
-            {rules.map((r) => <RuleCard key={r.id} rule={r} onOpen={() => edit(r)} />)}
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+            {rules.map((r) => <RuleCard key={r.id} rule={r} onOpen={() => edit(r)} onDelete={() => setRemoving(r.id)} />)}
           </div>
         </div>
       ) : rules?.length ? (
@@ -142,6 +151,7 @@ export function Rules({ broker: { token, bridges } }: { broker: BrokerState }) {
       ) : (
         <EmptyState icon={Workflow} title={rules ? 'No rules yet' : 'No data yet'} text={rules ? 'Create a rule to route messages with SQL.' : 'Sign in and wait for the broker to answer.'} action={rules && add} />
       )}
+      <DeleteSheet kind="rule" note="It stops matching messages at once." name={removing} remove={api.removeRule} onClose={() => setRemoving(undefined)} onDeleted={refresh} />
       <FormSheet
         wide
         open={!!draft}

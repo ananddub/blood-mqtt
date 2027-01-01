@@ -2,7 +2,7 @@ import { acceptCompletion, autocompletion, clearSnippet, closeCompletion, comple
 import { defaultKeymap, history, historyKeymap } from '@codemirror/commands'
 import { syntaxHighlighting } from '@codemirror/language'
 import { EditorState } from '@codemirror/state'
-import { drawSelection, EditorView, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers, placeholder as hint } from '@codemirror/view'
+import { drawSelection, EditorView, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers, placeholder as hint, tooltips } from '@codemirror/view'
 import { Check, Copy } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { highlight, highlighter, LANGUAGES, type CodeLanguage } from '@/lib/code'
@@ -12,6 +12,24 @@ import { cn } from '@/lib/utils'
 const NAMES = { sql: 'SQL', json: 'JSON', text: 'Text' }
 const ACTION = 'flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground'
 
+/** Resolves to whether the text reached the clipboard. */
+export async function copyText(text: string, anchor: Element = document.body.lastElementChild!) {
+  try {
+    await navigator.clipboard.writeText(text)
+    return true
+  } catch {
+    // Plain HTTP has no clipboard API. The helper sits next to `anchor` so an open sheet keeps focus.
+    const area = document.createElement('textarea')
+    area.value = text
+    anchor.after(area)
+    area.select()
+    const done = document.execCommand('copy')
+    area.remove()
+    if (anchor instanceof HTMLElement) anchor.focus()
+    return done
+  }
+}
+
 export function CopyButton({ text, className }: { text: string; className?: string }) {
   const [copied, setCopied] = useState(false)
   useEffect(() => {
@@ -19,24 +37,8 @@ export function CopyButton({ text, className }: { text: string; className?: stri
     const timer = setTimeout(() => setCopied(false), 1500)
     return () => clearTimeout(timer)
   }, [copied])
-  const copy = async (button: HTMLButtonElement) => {
-    try {
-      await navigator.clipboard.writeText(text)
-    } catch {
-      // Plain HTTP has no clipboard API. The helper stays next to the button so a sheet keeps focus.
-      const area = document.createElement('textarea')
-      area.value = text
-      button.after(area)
-      area.select()
-      const done = document.execCommand('copy')
-      area.remove()
-      button.focus()
-      if (!done) return
-    }
-    setCopied(true)
-  }
   return (
-    <button type="button" aria-label="Copy" title="Copy" className={cn(ACTION, copied && 'text-primary', className)} onClick={(e) => { e.stopPropagation(); copy(e.currentTarget) }}>
+    <button type="button" aria-label="Copy" title="Copy" className={cn(ACTION, copied && 'text-primary', className)} onClick={async (e) => { e.stopPropagation(); if (await copyText(text, e.currentTarget)) setCopied(true) }}>
       {copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
     </button>
   )
@@ -73,21 +75,27 @@ const theme = EditorView.theme(
   { dark: true },
 )
 
+// The suggestion list and its description card. CodeMirror's own rules are scoped, hence the long selectors.
+const LIST = '.cm-tooltip.cm-tooltip-autocomplete > ul'
+const WIDTH = 'min(380px, calc(100vw - 48px))'
+const SURFACE = { backgroundColor: '#111113', border: '1px solid rgb(255 255 255 / 0.12)', borderRadius: '10px', boxShadow: '0 2px 6px rgb(0 0 0 / 0.4), 0 18px 40px -8px rgb(0 0 0 / 0.7)' }
 const popupTheme = EditorView.theme(
   {
-    '.cm-tooltip': { backgroundColor: '#111113', border: '1px solid var(--color-input)', borderRadius: '10px', color: 'var(--color-foreground)', boxShadow: '0 12px 28px -6px rgb(0 0 0 / 0.6)', zIndex: '60' },
-    '.cm-tooltip.cm-tooltip-autocomplete > ul': { fontFamily: 'var(--font-mono)', fontSize: '12px', minWidth: 'min(300px, calc(100vw - 48px))', maxWidth: 'min(420px, calc(100vw - 48px))', maxHeight: '15rem', padding: '4px' },
-    '.cm-tooltip.cm-tooltip-autocomplete > ul > li': { display: 'flex', alignItems: 'center', gap: '8px', padding: '3px 6px', borderRadius: '6px', lineHeight: '20px' },
-    '.cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected]': { backgroundColor: 'rgb(16 185 129 / 0.18)', color: 'var(--color-foreground)', boxShadow: 'inset 2px 0 0 #10b981' },
-    '.cm-completionIcon': { display: 'flex', flexShrink: '0', alignItems: 'center', justifyContent: 'center', width: '16px', height: '16px', padding: '0', borderRadius: '4px', fontSize: '10px', fontWeight: '700', opacity: '1' },
+    '.cm-tooltip': { ...SURFACE, color: 'var(--color-foreground)', zIndex: '60' },
+    [LIST]: { fontFamily: 'var(--font-mono)', fontSize: '12px', width: WIDTH, minWidth: '0', maxWidth: 'none', maxHeight: '236px', padding: '4px', scrollPaddingBlock: '4px' },
+    [`${LIST} > li`]: { display: 'flex', alignItems: 'center', gap: '8px', height: '28px', padding: '0 8px', borderRadius: '6px', lineHeight: '28px', cursor: 'pointer' },
+    [`${LIST} > li:hover`]: { backgroundColor: 'rgb(255 255 255 / 0.05)' },
+    [`${LIST} > li[aria-selected]`]: { backgroundColor: 'rgb(16 185 129 / 0.2)', color: '#fff' },
+    '.cm-completionIcon': { display: 'flex', flexShrink: '0', alignItems: 'center', justifyContent: 'center', width: '18px', height: '18px', margin: '0', padding: '0', borderRadius: '5px', fontSize: '10px', lineHeight: '1', fontWeight: '700', opacity: '1' },
     '.cm-completionIcon-keyword': { color: '#34d399', backgroundColor: 'rgb(52 211 153 / 0.14)', '&:after': { content: "'K'" } },
     '.cm-completionIcon-variable': { color: '#5eead4', backgroundColor: 'rgb(94 234 212 / 0.14)', '&:after': { content: "'V'" } },
     '.cm-completionIcon-function': { color: '#7dd3fc', backgroundColor: 'rgb(125 211 252 / 0.14)', '&:after': { content: "'F'" } },
     '.cm-completionIcon-class': { color: '#c4b5fd', backgroundColor: 'rgb(196 181 253 / 0.14)', '&:after': { content: "'W'" } },
-    '.cm-completionLabel': { whiteSpace: 'nowrap' },
-    '.cm-completionMatchedText': { color: '#10b981', textDecoration: 'none', fontWeight: '700' },
-    '.cm-completionDetail': { marginLeft: 'auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontStyle: 'normal', fontSize: '11px', color: 'var(--color-muted-foreground)' },
-    '.cm-tooltip.cm-completionInfo': { padding: '6px 10px', maxWidth: 'min(260px, calc(100vw - 48px))', fontSize: '11px', lineHeight: '16px', color: 'var(--color-muted-foreground)' },
+    '.cm-completionLabel': { flexShrink: '0', whiteSpace: 'nowrap' },
+    '.cm-completionMatchedText': { color: '#34d399', textDecoration: 'none', fontWeight: '700' },
+    '.cm-completionDetail': { flex: '1', minWidth: '0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', textAlign: 'right', margin: '0', fontStyle: 'normal', fontSize: '11px', color: 'var(--color-muted-foreground)' },
+    // There is no room beside the list inside a sheet, and a floating card would cover it, so the description is a footer.
+    '.cm-tooltip.cm-completionInfo': { position: 'static !important', boxSizing: 'border-box', width: WIDTH, maxWidth: 'none !important', padding: '7px 10px', border: 'none', borderTop: '1px solid var(--color-border)', borderRadius: '0', boxShadow: 'none', backgroundColor: 'transparent', fontFamily: 'var(--font-sans)', fontSize: '11.5px', lineHeight: '17px', color: 'var(--color-muted-foreground)' },
     '.cm-snippetField': { backgroundColor: 'rgb(16 185 129 / 0.16)', borderRadius: '2px' },
   },
   { dark: true },
@@ -98,6 +106,14 @@ const sqlAssist = [
   // Tab accepts while the list is open, and otherwise still moves focus.
   keymap.of([{ key: 'Tab', run: acceptCompletion }]),
   popupTheme,
+  // Fixed, so the scrolling form cannot clip the list, and kept within the sheet's edges.
+  tooltips({
+    position: 'fixed',
+    tooltipSpace: (view) => {
+      const box = view.dom.closest('[role="dialog"]')?.getBoundingClientRect() ?? new DOMRect(0, 0, window.innerWidth, window.innerHeight)
+      return { top: box.top + 8, left: box.left + 8, bottom: box.bottom - 8, right: box.right - 8 }
+    },
+  }),
 ]
 
 /** A CodeMirror editor, so the caret and the colours can never drift apart. */

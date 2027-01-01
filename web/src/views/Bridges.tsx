@@ -1,52 +1,43 @@
-import { Activity, CircleX, Globe, Hash, Layers, Plug, Search, Send, Target, Trash2, Type } from 'lucide-react'
+import { Activity, CircleX, Eye, Globe, Hash, Layers, Plug, Search, Send, Target, Trash2, Type } from 'lucide-react'
 import { useState } from 'react'
 import { BridgeSheet } from '@/components/BridgeSheet'
 import { DeleteBridge } from '@/components/DeleteBridge'
 import { Table } from '@/components/DataTable'
 import { EmptyState, NewBridge, PageHeader } from '@/components/Page'
 import { useStoredView, ViewToggle } from '@/components/ViewToggle'
+import { ResourceCard } from '@/components/ResourceCard'
 import { Button } from '@/components/ui/button'
 import { DotLabel } from '@/components/ui/dot-label'
 import { useBridgeFilter } from '@/lib/bridgeFilter'
 import { KINDS, sourceLabel, sources } from '@/lib/kinds'
-import { BrandIcon, BrandTile } from '@/components/BrandIcon'
+import { BrandIcon } from '@/components/BrandIcon'
 import type { Bridge } from '@/lib/api'
 import type { BrokerState } from '@/lib/useBroker'
-import { cn, fmt } from '@/lib/utils'
+import { fmt } from '@/lib/utils'
 
 function ConnectorCard({ bridge: b, stale, onOpen, onDelete }: { bridge: Bridge; stale: boolean; onOpen: () => void; onDelete: () => void }) {
-  const route = sourceLabel(b)
   return (
-    <article className="card-hover relative flex min-w-0 flex-col gap-3 rounded-xl border border-border/80 bg-card p-4">
-      <div className="flex items-center gap-3">
-        <BrandTile kind={b.kind} />
-        <div className="min-w-0 flex-1">
-          {/* The name's hit area stretches over the whole card. */}
-          <button type="button" onClick={onOpen} title={b.name} className="block max-w-full truncate text-left text-sm font-semibold after:absolute after:inset-0 after:rounded-xl">
-            {b.name}
-          </button>
-          <p className="truncate text-xs text-muted-foreground">{KINDS[b.kind]?.label ?? b.kind}</p>
-        </div>
-        <DotLabel className="shrink-0 text-xs" tone={stale ? 'muted' : b.active ? 'success' : 'warning'}>{stale ? 'Unknown' : b.active ? 'Active' : 'Disabled'}</DotLabel>
-      </div>
-      <dl className="grid grid-cols-[4.5rem_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-xs">
-        <dt className="text-muted-foreground">Route</dt>
-        <dd className="truncate" title={route}>{sources(b).length ? <code>{route}</code> : route}</dd>
-        <dt className="text-muted-foreground">Endpoint</dt>
-        <dd className="truncate" title={b.endpoint}>{b.endpoint}</dd>
-      </dl>
-      <div className="mt-auto flex items-end gap-2 border-t border-border/70 pt-3">
-        <dl className="grid min-w-0 flex-1 grid-cols-3 gap-2">
-          {([['Matched', b.matched], ['Forwarded', b.forwarded], ['Failed', b.failed]] as const).map(([label, value]) => (
-            <div key={label} className="min-w-0">
-              <dt className="truncate text-[11px] text-muted-foreground">{label}</dt>
-              <dd className={cn('truncate text-sm font-medium tabular-nums', label === 'Failed' && value > 0 && 'text-danger')}>{fmt(value)}</dd>
-            </div>
-          ))}
-        </dl>
-        <Button size="icon" variant="ghost" className="relative shrink-0" aria-label={`Delete ${b.name}`} title="Delete" onClick={onDelete}><Trash2 /></Button>
-      </div>
-    </article>
+    <ResourceCard
+      icon={<BrandIcon kind={b.kind} className="size-7" />}
+      name={b.name}
+      subtitle={KINDS[b.kind]?.label ?? b.kind}
+      onOpen={onOpen}
+      actions={[
+        { label: 'Inspect', icon: Eye, onSelect: onOpen },
+        { label: 'Delete', icon: Trash2, onSelect: onDelete, destructive: true },
+      ]}
+      footer={
+        <>
+          <DotLabel tone={stale ? 'muted' : b.active ? 'success' : 'warning'}>{stale ? 'Unknown' : b.active ? 'Active' : 'Disabled'}</DotLabel>
+          <span className="truncate tabular-nums">
+            {fmt(b.forwarded)} forwarded
+            {b.failed > 0 && <span className="text-danger" title={b.last_error}> · {fmt(b.failed)} failed</span>}
+          </span>
+        </>
+      }
+    >
+      <code title={`${sourceLabel(b)} → ${b.endpoint}`}>{b.endpoint}</code>
+    </ResourceCard>
   )
 }
 
